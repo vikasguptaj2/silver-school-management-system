@@ -1,0 +1,342 @@
+'use client';
+
+import React, { useEffect, useState } from 'react';
+import { PortalLayout } from '../../../components/layouts/PortalLayout';
+import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
+import { Button } from '../../../components/ui/Button';
+import { Badge } from '../../../components/ui/Badge';
+import { Input } from '../../../components/ui/Input';
+import { Select } from '../../../components/ui/Select';
+import { Modal } from '../../../components/ui/Modal';
+import { api } from '../../../lib/api';
+import { formatDate } from '../../../lib/utils';
+import { Award, Plus, Calendar, BookOpen, Trash2, Pencil, CheckCircle2 } from 'lucide-react';
+import { EXAM_TYPES, type ExamType } from '@sdicusasa/shared';
+
+export default function AdminResultsPage() {
+  const [exams, setExams] = useState<any[]>([]);
+  const [sessions, setSessions] = useState<any[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+
+  const [newExam, setNewExam] = useState({
+    academicSessionId: '',
+    name: 'Mid-Term Examinations 2026',
+    examType: 'Mid Term / Half Yearly' as ExamType,
+    startDate: '2026-09-20',
+    endDate: '2026-09-30',
+    isPublished: true,
+  });
+
+  const [editingExam, setEditingExam] = useState<any | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const loadExams = async () => {
+    setIsLoading(true);
+    try {
+      const [examRes, sessRes] = await Promise.all([
+        api.results.getExams(),
+        api.classes.getSessions(),
+      ]);
+
+      if (examRes.data) setExams(examRes.data);
+      if (sessRes.data) {
+        setSessions(sessRes.data);
+        const current = sessRes.data.find((s: any) => s.isCurrent) || sessRes.data[0];
+        if (current) setNewExam((prev) => ({ ...prev, academicSessionId: current.id }));
+      }
+    } catch (err) {
+      console.error('Failed to load exams', err);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadExams();
+  }, []);
+
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const showToast = (msg: string) => {
+    setToastMessage(msg);
+    setTimeout(() => setToastMessage(null), 4000);
+  };
+
+  const handleCreateExam = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsSubmitting(true);
+    try {
+      await api.results.createExam(newExam as any);
+      setIsModalOpen(false);
+      showToast('Examination schedule created & subjects mapped for all classes!');
+      loadExams();
+    } catch (err: any) {
+      alert(err?.message || 'Failed to schedule exam');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleOpenEdit = (exam: any) => {
+    setEditingExam({
+      id: exam.id,
+      name: exam.name,
+      examType: exam.examType,
+      startDate: exam.startDate ? exam.startDate.split('T')[0] : '',
+      endDate: exam.endDate ? exam.endDate.split('T')[0] : '',
+      academicSessionId: exam.academicSessionId || sessions[0]?.id || '',
+      isPublished: Boolean(exam.isPublished),
+    });
+    setIsEditModalOpen(true);
+  };
+
+  const handleUpdateExam = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingExam) return;
+
+    setIsSubmitting(true);
+    try {
+      const payload = {
+        name: editingExam.name,
+        examType: editingExam.examType,
+        startDate: editingExam.startDate,
+        endDate: editingExam.endDate,
+        academicSessionId: editingExam.academicSessionId,
+        isPublished: editingExam.isPublished,
+      };
+
+      await api.results.updateExam(editingExam.id, payload);
+      setIsEditModalOpen(false);
+      showToast('Examination schedule updated successfully!');
+      loadExams();
+    } catch (err: any) {
+      alert(err?.message || 'Failed to update exam');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleDeleteExam = async (id: string) => {
+    setExams((prev) => prev.filter((e) => e.id !== id));
+    try {
+      const res = await api.results.deleteExam(id);
+      showToast(res?.message || 'Exam schedule deleted successfully.');
+      loadExams();
+    } catch (err: any) {
+      console.error('Failed to delete exam:', err);
+      loadExams();
+    }
+  };
+
+  return (
+    <PortalLayout role="admin" title="Examinations & Results" subtitle="Manage School Examination Schedules & Result Publishing">
+      {/* Toast */}
+      {toastMessage && (
+        <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center justify-between shadow-xs animate-in fade-in">
+          <span>{toastMessage}</span>
+          <button onClick={() => setToastMessage(null)} className="text-emerald-700 hover:text-emerald-900 cursor-pointer font-bold">✕</button>
+        </div>
+      )}
+
+      <div className="flex items-center justify-between">
+        <div className="text-xs text-slate-500 font-medium">
+          U.P. Board Assessment & Grading System (Classes 1 to 12)
+        </div>
+        <Button onClick={() => setIsModalOpen(true)} className="gap-2 shrink-0">
+          <Plus className="w-4 h-4" /> Schedule New Examination
+        </Button>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        {isLoading ? (
+          <div className="col-span-full py-16 text-center text-slate-400">
+            <div className="w-8 h-8 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>
+            <p className="text-xs font-semibold">Loading examinations...</p>
+          </div>
+        ) : exams.length === 0 ? (
+          <div className="col-span-full py-16 text-center text-slate-500">
+            <Award className="w-10 h-10 mx-auto text-slate-300 mb-2" />
+            <h4 className="font-bold text-slate-700">No exams configured</h4>
+          </div>
+        ) : (
+          exams.map((exam) => (
+            <Card key={exam.id} className="p-6 bg-white border-slate-200 hover:border-indigo-200 transition-all flex flex-col justify-between space-y-4 shadow-xs">
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <Badge variant="info">{exam.examType}</Badge>
+                  <div className="flex items-center gap-1.5">
+                    <Badge variant={exam.isPublished ? 'success' : 'warning'}>
+                      {exam.isPublished ? 'Published' : 'Draft'}
+                    </Badge>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenEdit(exam)}
+                      className="p-1 rounded-md text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 transition-colors cursor-pointer"
+                      title="Edit Examination Schedule"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteExam(exam.id)}
+                      className="p-1 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
+                      title="Delete Examination Schedule"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+                <h4 className="font-bold text-lg text-slate-900 leading-tight">{exam.name}</h4>
+                <p className="text-xs text-slate-500 mt-1">Session: {exam.academicSession?.name || '2026–27'}</p>
+              </div>
+
+              <div className="pt-3 border-t border-slate-100 space-y-1.5 text-xs text-slate-600">
+                <p className="flex items-center gap-2">
+                  <Calendar className="w-3.5 h-3.5 text-slate-400" />
+                  <strong>Schedule:</strong> {formatDate(exam.startDate)} – {formatDate(exam.endDate)}
+                </p>
+                <p className="flex items-center gap-2">
+                  <BookOpen className="w-3.5 h-3.5 text-slate-400" />
+                  <strong>Subjects Mapped:</strong> {exam.subjects?.length || 12}
+                </p>
+              </div>
+            </Card>
+          ))
+        )}
+      </div>
+
+      {/* 1. Schedule Exam Modal */}
+      <Modal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} title="Schedule School Examination">
+        <form onSubmit={handleCreateExam} className="space-y-4 text-xs">
+          <Input
+            label="Exam Title"
+            required
+            placeholder="e.g. Annual Final Examinations 2027"
+            value={newExam.name}
+            onChange={(e) => setNewExam({ ...newExam, name: e.target.value })}
+          />
+
+          <Select
+            label="Exam Category"
+            required
+            value={newExam.examType}
+            onChange={(e) => setNewExam({ ...newExam, examType: e.target.value as any })}
+            options={EXAM_TYPES.map((t) => ({ label: t, value: t }))}
+          />
+
+          <div className="grid grid-cols-2 gap-3">
+            <Input
+              label="Start Date"
+              type="date"
+              required
+              value={newExam.startDate}
+              onChange={(e) => setNewExam({ ...newExam, startDate: e.target.value })}
+            />
+            <Input
+              label="End Date"
+              type="date"
+              required
+              value={newExam.endDate}
+              onChange={(e) => setNewExam({ ...newExam, endDate: e.target.value })}
+            />
+          </div>
+
+          <Select
+            label="Academic Session"
+            required
+            value={newExam.academicSessionId}
+            onChange={(e) => setNewExam({ ...newExam, academicSessionId: e.target.value })}
+            options={sessions.map((s) => ({ label: s.name, value: s.id }))}
+          />
+
+          <div className="flex items-center gap-2 pt-2">
+            <input
+              type="checkbox"
+              id="isPublishedNew"
+              checked={newExam.isPublished}
+              onChange={(e) => setNewExam({ ...newExam, isPublished: e.target.checked })}
+              className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500"
+            />
+            <label htmlFor="isPublishedNew" className="text-xs font-bold text-slate-700">
+              Publish Term for Teacher Marks Entry
+            </label>
+          </div>
+
+          <div className="pt-3 flex justify-end gap-2 border-t border-slate-100">
+            <Button type="button" variant="outline" onClick={() => setIsModalOpen(false)}>Cancel</Button>
+            <Button type="submit" isLoading={isSubmitting}>Schedule Exam</Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* 2. Edit Exam Modal */}
+      <Modal isOpen={isEditModalOpen} onClose={() => setIsEditModalOpen(false)} title="Edit Examination Schedule">
+        {editingExam && (
+          <form onSubmit={handleUpdateExam} className="space-y-4 text-xs">
+            <Input
+              label="Exam Title"
+              required
+              placeholder="e.g. Annual Final Examinations 2027"
+              value={editingExam.name}
+              onChange={(e) => setEditingExam({ ...editingExam, name: e.target.value })}
+            />
+
+            <Select
+              label="Exam Category"
+              required
+              value={editingExam.examType}
+              onChange={(e) => setEditingExam({ ...editingExam, examType: e.target.value as any })}
+              options={EXAM_TYPES.map((t) => ({ label: t, value: t }))}
+            />
+
+            <div className="grid grid-cols-2 gap-3">
+              <Input
+                label="Start Date"
+                type="date"
+                required
+                value={editingExam.startDate}
+                onChange={(e) => setEditingExam({ ...editingExam, startDate: e.target.value })}
+              />
+              <Input
+                label="End Date"
+                type="date"
+                required
+                value={editingExam.endDate}
+                onChange={(e) => setEditingExam({ ...editingExam, endDate: e.target.value })}
+              />
+            </div>
+
+            <Select
+              label="Academic Session"
+              required
+              value={editingExam.academicSessionId}
+              onChange={(e) => setEditingExam({ ...editingExam, academicSessionId: e.target.value })}
+              options={sessions.map((s) => ({ label: s.name, value: s.id }))}
+            />
+
+            <div className="flex items-center gap-2 pt-2">
+              <input
+                type="checkbox"
+                id="isPublishedEdit"
+                checked={editingExam.isPublished}
+                onChange={(e) => setEditingExam({ ...editingExam, isPublished: e.target.checked })}
+                className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500"
+              />
+              <label htmlFor="isPublishedEdit" className="text-xs font-bold text-slate-700">
+                Published & Active for Grading
+              </label>
+            </div>
+
+            <div className="pt-3 flex justify-end gap-2 border-t border-slate-100">
+              <Button type="button" variant="outline" onClick={() => setIsEditModalOpen(false)}>Cancel</Button>
+              <Button type="submit" isLoading={isSubmitting} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold">
+                Save Changes
+              </Button>
+            </div>
+          </form>
+        )}
+      </Modal>
+    </PortalLayout>
+  );
+}

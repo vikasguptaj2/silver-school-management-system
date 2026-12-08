@@ -1,0 +1,351 @@
+'use client';
+
+import React, { useEffect, useState } from 'react';
+import { PortalLayout } from '../../../components/layouts/PortalLayout';
+import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
+import { Button } from '../../../components/ui/Button';
+import { Badge } from '../../../components/ui/Badge';
+import { Input } from '../../../components/ui/Input';
+import { Select } from '../../../components/ui/Select';
+import { api } from '../../../lib/api';
+import { Award, Save, CheckCircle2, AlertCircle, Layers, BookOpen } from 'lucide-react';
+
+export default function TeacherResultsPage() {
+  const [exams, setExams] = useState<any[]>([]);
+  const [selectedExamId, setSelectedExamId] = useState('');
+  const [examSubjects, setExamSubjects] = useState<any[]>([]);
+  const [selectedExamSubId, setSelectedExamSubId] = useState('');
+  const [students, setStudents] = useState<any[]>([]);
+  const [marksMap, setMarksMap] = useState<Record<string, number>>({});
+  const [remarksMap, setRemarksMap] = useState<Record<string, string>>({});
+  const [isLoading, setIsLoading] = useState(true);
+  const [isSaving, setIsSaving] = useState(false);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // 1. Load active exams
+  useEffect(() => {
+    async function loadExams() {
+      setIsLoading(true);
+      try {
+        const res = await api.results.getExams();
+        if (res.data && res.data.length > 0) {
+          setExams(res.data);
+          setSelectedExamId(res.data[0].id);
+        }
+      } catch (err) {
+        console.error('Failed to load exams', err);
+      } finally {
+        setIsLoading(false);
+      }
+    }
+    loadExams();
+  }, []);
+
+  // 2. Load teacher's assigned exam subjects for the selected exam
+  useEffect(() => {
+    if (!selectedExamId) return;
+
+    async function loadAssignedExamSubjects() {
+      setIsLoading(true);
+      try {
+        const res = await api.results.getSubjects(selectedExamId);
+        if (res.data && res.data.length > 0) {
+          setExamSubjects(res.data);
+          setSelectedExamSubId(res.data[0].id);
+        } else {
+          setExamSubjects([]);
+          setSelectedExamSubId('');
+        }
+      } catch (err) {
+        console.error('Failed to load exam subjects', err);
+      } finally {
+        setIsLoading(false);
+      }
+    }
+    loadAssignedExamSubjects();
+  }, [selectedExamId]);
+
+  const currentExamSub = examSubjects.find((s) => s.id === selectedExamSubId) || null;
+
+  // 3. Load enrolled students and existing marks for this exam subject
+  useEffect(() => {
+    if (!currentExamSub) {
+      setStudents([]);
+      return;
+    }
+
+    async function loadStudentsAndMarks() {
+      setIsLoading(true);
+      setSuccessMsg(null);
+      setErrorMsg(null);
+
+      try {
+        const stuRes = await api.students.list({
+          classId: currentExamSub.classId,
+          limit: 100,
+        });
+
+        const studentList = stuRes.data || [];
+        setStudents(studentList);
+
+        // Map existing marks
+        const existingMarks: Record<string, number> = {};
+        const existingRemarks: Record<string, string> = {};
+        const marksList = currentExamSub.marks || [];
+
+        marksList.forEach((m: any) => {
+          existingMarks[m.studentId] = parseFloat(m.marksObtained);
+          if (m.remarks) existingRemarks[m.studentId] = m.remarks;
+        });
+
+        setMarksMap(existingMarks);
+        setRemarksMap(existingRemarks);
+      } catch (err) {
+        console.error('Failed to load students for marks entry', err);
+      } finally {
+        setIsLoading(false);
+      }
+    }
+
+    loadStudentsAndMarks();
+  }, [selectedExamSubId]);
+
+  const handleMarkChange = (studentId: string, val: string) => {
+    const num = Math.min(100, Math.max(0, parseFloat(val) || 0));
+    setMarksMap((prev) => ({
+      ...prev,
+      [studentId]: num,
+    }));
+  };
+
+  const handleRemarkChange = (studentId: string, val: string) => {
+    setRemarksMap((prev) => ({
+      ...prev,
+      [studentId]: val,
+    }));
+  };
+
+  const calculateGrade = (score: number) => {
+    if (score >= 91) return 'A1';
+    if (score >= 81) return 'A2';
+    if (score >= 71) return 'B1';
+    if (score >= 61) return 'B2';
+    if (score >= 51) return 'C1';
+    if (score >= 41) return 'C2';
+    if (score >= 33) return 'D';
+    return 'E';
+  };
+
+  const handleSaveMarks = async () => {
+    if (!currentExamSub) return;
+    setIsSaving(true);
+    setSuccessMsg(null);
+    setErrorMsg(null);
+
+    try {
+      const records = students.map((s) => {
+        const marks = marksMap[s.id] !== undefined ? marksMap[s.id] : 0;
+        return {
+          studentId: s.id,
+          marksObtained: marks,
+          grade: calculateGrade(marks),
+          remarks: remarksMap[s.id] || undefined,
+        };
+      });
+
+      await api.results.submitMarks({
+        examSubjectId: currentExamSub.id,
+        records,
+      });
+
+      setSuccessMsg(`Marks for ${currentExamSub.subject?.name} (${currentExamSub.class?.name}) recorded successfully!`);
+      setTimeout(() => setSuccessMsg(null), 4000);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to submit marks');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  return (
+    <PortalLayout
+      role="teacher"
+      title="Examination Marks Entry"
+      subtitle="Enter & Review Examination Scores for Your Assigned Subjects"
+    >
+      {/* Notifications */}
+      {successMsg && (
+        <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center gap-2 shadow-xs">
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          <span>{successMsg}</span>
+        </div>
+      )}
+
+      {errorMsg && (
+        <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2 shadow-xs">
+          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+
+      {/* Selectors Strip */}
+      <Card className="p-5 border-slate-200">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          {/* Exam Selector */}
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5 flex items-center gap-1.5">
+              <Award className="w-3.5 h-3.5 text-indigo-600" />
+              Examination Term
+            </label>
+            <select
+              value={selectedExamId}
+              onChange={(e) => setSelectedExamId(e.target.value)}
+              className="w-full text-xs font-semibold border border-slate-200 rounded-xl px-3 py-2.5 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 text-slate-900"
+            >
+              {exams.map((exam) => (
+                <option key={exam.id} value={exam.id}>
+                  {exam.name} ({exam.examType})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Assigned Subject Selector */}
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5 flex items-center gap-1.5">
+              <BookOpen className="w-3.5 h-3.5 text-indigo-600" />
+              Your Assigned Subject & Class
+            </label>
+            <select
+              value={selectedExamSubId}
+              onChange={(e) => setSelectedExamSubId(e.target.value)}
+              disabled={examSubjects.length === 0}
+              className="w-full text-xs font-semibold border border-slate-200 rounded-xl px-3 py-2.5 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 text-slate-900 disabled:bg-slate-100 disabled:text-slate-400"
+            >
+              {examSubjects.length === 0 ? (
+                <option value="">No assigned subjects configured for this exam</option>
+              ) : (
+                examSubjects.map((sub) => (
+                  <option key={sub.id} value={sub.id}>
+                    {sub.subject?.name} • {sub.class?.name} (Max: {sub.maxMarks})
+                  </option>
+                ))
+              )}
+            </select>
+          </div>
+        </div>
+      </Card>
+
+      {/* Marks Table */}
+      {currentExamSub ? (
+        <Card className="border-slate-200">
+          <div className="p-4 bg-slate-50 border-b border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div>
+              <h4 className="font-bold text-slate-900 text-sm">
+                {currentExamSub.subject?.name} — {currentExamSub.class?.name}
+              </h4>
+              <p className="text-xs text-slate-500">
+                Max Marks: <strong className="text-slate-800">{currentExamSub.maxMarks}</strong> • Pass Marks: <strong className="text-slate-800">{currentExamSub.passMarks}</strong>
+              </p>
+            </div>
+
+            <Button
+              onClick={handleSaveMarks}
+              isLoading={isSaving}
+              className="gap-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs"
+            >
+              <Save className="w-4 h-4" /> Save Marks
+            </Button>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-100/75 text-slate-500 font-bold uppercase tracking-wider text-[11px] border-b border-slate-200">
+                <tr>
+                  <th className="py-3 px-4">Roll No</th>
+                  <th className="py-3 px-4">Student Name</th>
+                  <th className="py-3 px-4">Admission No</th>
+                  <th className="py-3 px-4 w-32">Marks Obtained</th>
+                  <th className="py-3 px-4 text-center">Calculated Grade</th>
+                  <th className="py-3 px-4">Teacher Remarks</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {isLoading ? (
+                  <tr>
+                    <td colSpan={6} className="py-12 text-center text-slate-400">
+                      <div className="w-6 h-6 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>
+                      Loading students...
+                    </td>
+                  </tr>
+                ) : students.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-12 text-center text-slate-400">
+                      No enrolled students found for this class.
+                    </td>
+                  </tr>
+                ) : (
+                  students.map((student) => {
+                    const score = marksMap[student.id] !== undefined ? marksMap[student.id] : 0;
+                    const grade = calculateGrade(score);
+                    return (
+                      <tr key={student.id} className="hover:bg-slate-50/80 transition-colors">
+                        <td className="py-3.5 px-4 font-mono font-bold text-slate-900">
+                          {student.rollNumber || '--'}
+                        </td>
+                        <td className="py-3.5 px-4 font-bold text-slate-900">
+                          {student.firstName} {student.lastName}
+                        </td>
+                        <td className="py-3.5 px-4 font-mono text-slate-500">
+                          {student.admissionNumber}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <input
+                            type="number"
+                            min={0}
+                            max={currentExamSub.maxMarks || 100}
+                            step="0.5"
+                            value={marksMap[student.id] !== undefined ? marksMap[student.id] : ''}
+                            onChange={(e) => handleMarkChange(student.id, e.target.value)}
+                            placeholder="0.0"
+                            className="w-24 text-xs font-mono font-bold border border-slate-200 rounded-lg px-2.5 py-1.5 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600"
+                          />
+                        </td>
+                        <td className="py-3.5 px-4 text-center">
+                          <Badge
+                            variant={score >= 33 ? (score >= 75 ? 'success' : 'info') : 'danger'}
+                            className="font-mono text-xs"
+                          >
+                            {grade}
+                          </Badge>
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <input
+                            type="text"
+                            placeholder="Optional performance note..."
+                            value={remarksMap[student.id] || ''}
+                            onChange={(e) => handleRemarkChange(student.id, e.target.value)}
+                            className="w-full text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600"
+                          />
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      ) : (
+        <Card className="p-8 text-center bg-slate-50 rounded-2xl border border-dashed border-slate-200 text-slate-500 space-y-2">
+          <AlertCircle className="w-10 h-10 text-amber-500 mx-auto" />
+          <h4 className="font-bold text-slate-800 text-sm">No Examination Subjects Assigned</h4>
+          <p className="text-xs text-slate-500 max-w-md mx-auto">
+            You can only enter marks for classes and subjects officially assigned to you by the School Administration.
+          </p>
+        </Card>
+      )}
+    </PortalLayout>
+  );
+}

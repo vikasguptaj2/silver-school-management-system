@@ -1,0 +1,433 @@
+'use client';
+
+import React, { useEffect, useState } from 'react';
+import { PortalLayout } from '../../../components/layouts/PortalLayout';
+import { Card } from '../../../components/ui/Card';
+import { Button } from '../../../components/ui/Button';
+import { Badge } from '../../../components/ui/Badge';
+import { Modal } from '../../../components/ui/Modal';
+import { Select } from '../../../components/ui/Select';
+import { Input } from '../../../components/ui/Input';
+import { api } from '../../../lib/api';
+import { formatDate } from '../../../lib/utils';
+import { SCHOOL_CLASSES, type AdmissionStatus } from '@sdicusasa/shared';
+import {
+  ClipboardList,
+  CheckCircle,
+  XCircle,
+  Clock,
+  Eye,
+  Search,
+  FileText,
+  Phone,
+  Mail,
+  User,
+  Calendar,
+  AlertCircle,
+  ExternalLink,
+  ShieldCheck,
+  Check,
+} from 'lucide-react';
+
+export default function AdminAdmissionsPage() {
+  const [admissions, setAdmissions] = useState<any[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [classFilter, setClassFilter] = useState('all');
+
+  const [selectedAdmission, setSelectedAdmission] = useState<any | null>(null);
+  const [reviewStatus, setReviewStatus] = useState<AdmissionStatus>('approved');
+  const [adminRemarks, setAdminRemarks] = useState('Application and documents verified. Approved for enrollment.');
+  const [isUpdating, setIsUpdating] = useState(false);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  const loadAdmissions = async () => {
+    setIsLoading(true);
+    try {
+      const res = await api.admissions.list({
+        search: search.trim() || undefined,
+        status: statusFilter === 'all' ? undefined : statusFilter,
+        classId: classFilter === 'all' ? undefined : classFilter,
+        limit: 50,
+      });
+      if (res.data) setAdmissions(res.data);
+    } catch (err) {
+      console.error('Failed to load admissions', err);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      loadAdmissions();
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [search, statusFilter, classFilter]);
+
+  const showToast = (msg: string) => {
+    setToastMessage(msg);
+    setTimeout(() => setToastMessage(null), 4000);
+  };
+
+  const handleOpenReview = (adm: any) => {
+    setSelectedAdmission(adm);
+    setReviewStatus(adm.status as AdmissionStatus);
+    setAdminRemarks(adm.adminRemarks || (adm.status === 'approved' ? 'Verified and approved.' : ''));
+    setStatusError(null);
+  };
+
+  const handleUpdateStatus = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedAdmission) return;
+
+    if (reviewStatus === 'rejected' && (!adminRemarks || adminRemarks.trim().length < 3)) {
+      setStatusError('A specific rejection reason is mandatory (minimum 3 characters).');
+      return;
+    }
+
+    setIsUpdating(true);
+    setStatusError(null);
+
+    try {
+      const res = await api.admissions.updateStatus(selectedAdmission.id, {
+        status: reviewStatus,
+        adminRemarks: adminRemarks.trim() || null,
+      });
+
+      if (res.success) {
+        showToast(`Application ${selectedAdmission.applicationNumber} updated to ${reviewStatus.toUpperCase()}`);
+        setSelectedAdmission(null);
+        loadAdmissions();
+      }
+    } catch (err: any) {
+      setStatusError(err?.message || 'Failed to update admission status');
+    } finally {
+      setIsUpdating(false);
+    }
+  };
+
+  const getStatusBadge = (status: string) => {
+    switch (status) {
+      case 'approved':
+        return <Badge variant="success">Approved</Badge>;
+      case 'rejected':
+        return <Badge variant="danger">Rejected</Badge>;
+      case 'under_review':
+        return <Badge variant="warning">Under Review</Badge>;
+      case 'waitlisted':
+        return <Badge variant="info">Waitlisted</Badge>;
+      default:
+        return <Badge variant="default">Pending</Badge>;
+    }
+  };
+
+  return (
+    <PortalLayout role="admin" title="Admissions Desk" subtitle="Review Public Admission Applications, Verify Documents & Enrollment Status">
+      {/* Toast */}
+      {toastMessage && (
+        <div className="fixed top-5 right-5 z-50 p-4 rounded-xl bg-emerald-600 text-white shadow-xl flex items-center gap-3 animate-in fade-in slide-in-from-top-4 duration-300">
+          <Check className="w-5 h-5 shrink-0" />
+          <span className="text-sm font-semibold">{toastMessage}</span>
+        </div>
+      )}
+
+      {/* Filter & Search Bar */}
+      <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
+          <div className="relative w-full sm:w-72">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              placeholder="Search by app no, student, parent..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="w-full pl-9 pr-4 py-2 text-xs border border-slate-200 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600"
+            />
+          </div>
+
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+            aria-label="Filter by application status"
+            className="text-xs border border-slate-200 rounded-xl px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 text-slate-700"
+          >
+            <option value="all">All Statuses</option>
+            <option value="pending">Pending</option>
+            <option value="under_review">Under Review</option>
+            <option value="approved">Approved</option>
+            <option value="waitlisted">Waitlisted</option>
+            <option value="rejected">Rejected</option>
+          </select>
+
+          <select
+            value={classFilter}
+            onChange={(e) => setClassFilter(e.target.value)}
+            aria-label="Filter by class"
+            className="text-xs border border-slate-200 rounded-xl px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 text-slate-700"
+          >
+            <option value="all">All Classes</option>
+            {SCHOOL_CLASSES.map((c) => (
+              <option key={c} value={c}>{c}</option>
+            ))}
+          </select>
+        </div>
+
+        <span className="text-xs text-slate-400 font-semibold self-end sm:self-center">
+          {admissions.length} Applications Shown
+        </span>
+      </div>
+
+      {/* Applications Table Card */}
+      <Card className="p-0 overflow-hidden bg-white border-slate-200">
+        {isLoading ? (
+          <div className="py-16 text-center text-slate-400">
+            <div className="w-8 h-8 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>
+            <p className="text-xs font-semibold">Loading applications...</p>
+          </div>
+        ) : admissions.length === 0 ? (
+          <div className="py-16 text-center text-slate-500">
+            <ClipboardList className="w-12 h-12 mx-auto text-slate-300 mb-2" />
+            <h4 className="font-bold text-slate-700">No applications found</h4>
+            <p className="text-xs text-slate-400 mt-1">Try adjusting your search criteria or filters.</p>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 text-slate-500 font-semibold uppercase tracking-wider border-b border-slate-200">
+                <tr>
+                  <th className="px-6 py-3.5">Application No.</th>
+                  <th className="px-6 py-3.5">Student Applicant</th>
+                  <th className="px-6 py-3.5">Applying For</th>
+                  <th className="px-6 py-3.5">Parent / Contact</th>
+                  <th className="px-6 py-3.5">Docs</th>
+                  <th className="px-6 py-3.5">Status</th>
+                  <th className="px-6 py-3.5 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {admissions.map((adm) => (
+                  <tr key={adm.id} className="hover:bg-slate-50/80 transition-colors">
+                    <td className="px-6 py-4 font-mono font-bold text-indigo-600">
+                      {adm.applicationNumber}
+                    </td>
+                    <td className="px-6 py-4">
+                      <span className="font-bold text-slate-900 block">
+                        {adm.studentFirstName} {adm.studentLastName}
+                      </span>
+                      <span className="text-[11px] text-slate-400">DOB: {formatDate(adm.dateOfBirth)} ({adm.gender})</span>
+                    </td>
+                    <td className="px-6 py-4 font-semibold text-slate-700">
+                      {adm.applyingForClass} {adm.stream ? <span className="text-[11px] text-indigo-600 block">({adm.stream})</span> : ''}
+                    </td>
+                    <td className="px-6 py-4">
+                      <span className="text-slate-800 font-medium block">{adm.parentName} ({adm.parentRelationship})</span>
+                      <span className="text-[11px] text-slate-400">{adm.phone} • {adm.email}</span>
+                    </td>
+                    <td className="px-6 py-4">
+                      <span className="px-2 py-1 rounded-md bg-slate-100 text-[11px] font-semibold text-slate-600">
+                        {adm.documents?.length || 0} Files
+                      </span>
+                    </td>
+                    <td className="px-6 py-4">
+                      {getStatusBadge(adm.status)}
+                    </td>
+                    <td className="px-6 py-4 text-right">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => handleOpenReview(adm)}
+                        className="gap-1.5 text-xs py-1 px-2.5 cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5 text-indigo-600" /> Review Application
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      {/* ========================================================================= */}
+      {/* REVIEW APPLICATION MODAL */}
+      {/* ========================================================================= */}
+      <Modal
+        isOpen={Boolean(selectedAdmission)}
+        onClose={() => setSelectedAdmission(null)}
+        title={`Review Application: ${selectedAdmission?.applicationNumber}`}
+        maxWidth="xl"
+      >
+        {selectedAdmission && (
+          <form onSubmit={handleUpdateStatus} className="space-y-6 max-h-[80vh] overflow-y-auto pr-1">
+            {statusError && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 flex items-center gap-2 text-xs text-rose-700">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{statusError}</span>
+              </div>
+            )}
+
+            {/* Section 1: Student Information */}
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200/80 space-y-3">
+              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-2">
+                <User className="w-4 h-4 text-indigo-600" /> 1. Student Details
+              </h4>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                <div>
+                  <span className="text-slate-400 block font-medium">Full Name</span>
+                  <strong className="text-slate-900">{selectedAdmission.studentFirstName} {selectedAdmission.studentMiddleName || ''} {selectedAdmission.studentLastName}</strong>
+                </div>
+                <div>
+                  <span className="text-slate-400 block font-medium">Date of Birth</span>
+                  <span className="text-slate-800 font-semibold">{formatDate(selectedAdmission.dateOfBirth)}</span>
+                </div>
+                <div>
+                  <span className="text-slate-400 block font-medium">Gender / Blood Group</span>
+                  <span className="text-slate-800 font-semibold">{selectedAdmission.gender} / {selectedAdmission.bloodGroup || 'N/A'}</span>
+                </div>
+                <div>
+                  <span className="text-slate-400 block font-medium">Applying Class</span>
+                  <strong className="text-indigo-600">{selectedAdmission.applyingForClass} {selectedAdmission.stream ? `(${selectedAdmission.stream})` : ''}</strong>
+                </div>
+              </div>
+            </div>
+
+            {/* Section 2: Parent / Guardian */}
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200/80 space-y-3">
+              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-2">
+                <Phone className="w-4 h-4 text-indigo-600" /> 2. Parent & Contact Details
+              </h4>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
+                <div>
+                  <span className="text-slate-400 block font-medium">Primary Guardian</span>
+                  <strong className="text-slate-900">{selectedAdmission.parentName} ({selectedAdmission.parentRelationship})</strong>
+                </div>
+                <div>
+                  <span className="text-slate-400 block font-medium">Contact Phone</span>
+                  <span className="text-slate-800 font-semibold">{selectedAdmission.phone}</span>
+                </div>
+                <div>
+                  <span className="text-slate-400 block font-medium">Email</span>
+                  <span className="text-slate-800 font-semibold">{selectedAdmission.email}</span>
+                </div>
+                {selectedAdmission.fatherName && (
+                  <div>
+                    <span className="text-slate-400 block font-medium">Father Name</span>
+                    <span className="text-slate-800">{selectedAdmission.fatherName}</span>
+                  </div>
+                )}
+                {selectedAdmission.motherName && (
+                  <div>
+                    <span className="text-slate-400 block font-medium">Mother Name</span>
+                    <span className="text-slate-800">{selectedAdmission.motherName}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Section 3: Residential Address */}
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200/80 text-xs space-y-1">
+              <span className="text-slate-400 block font-medium">3. Residential Address</span>
+              <p className="text-slate-800 font-medium">
+                {selectedAdmission.addressLine1}, {selectedAdmission.addressLine2 ? `${selectedAdmission.addressLine2}, ` : ''}{selectedAdmission.city}, {selectedAdmission.state} - {selectedAdmission.pincode}
+              </p>
+            </div>
+
+            {/* Section 4: Academic History */}
+            {(selectedAdmission.previousSchool || selectedAdmission.previousClassMarks) && (
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200/80 text-xs space-y-1">
+                <span className="text-slate-400 block font-medium">4. Previous Academic Background</span>
+                <p className="text-slate-800">
+                  <strong>School:</strong> {selectedAdmission.previousSchool || 'N/A'} • <strong>Class / Board:</strong> {selectedAdmission.previousClass || 'N/A'} ({selectedAdmission.previousBoard || 'N/A'}) • <strong>Marks:</strong> {selectedAdmission.previousClassMarks || 'N/A'}
+                </p>
+              </div>
+            )}
+
+            {/* Section 5: Uploaded Documents */}
+            <div className="space-y-3">
+              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider">
+                5. Uploaded Verification Documents ({selectedAdmission.documents?.length || 0})
+              </h4>
+              {selectedAdmission.documents && selectedAdmission.documents.length > 0 ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {selectedAdmission.documents.map((doc: any, i: number) => (
+                    <div
+                      key={i}
+                      className="p-3 rounded-xl border border-slate-200 bg-white flex items-center justify-between gap-3 shadow-2xs"
+                    >
+                      <div className="flex items-center gap-2.5 truncate">
+                        <FileText className="w-4 h-4 text-indigo-600 shrink-0" />
+                        <div className="truncate">
+                          <p className="text-xs font-bold text-slate-800 capitalize truncate">
+                            {doc.documentType?.replace('_', ' ')}
+                          </p>
+                          <p className="text-[10px] text-slate-400 truncate">{doc.fileName}</p>
+                        </div>
+                      </div>
+                      <a
+                        href={doc.secureUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 text-xs font-semibold hover:bg-indigo-100 transition-colors shrink-0"
+                      >
+                        View <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-400 italic">No document attachments uploaded.</p>
+              )}
+            </div>
+
+            {/* Decision Controls */}
+            <div className="p-4 rounded-xl bg-indigo-50/50 border border-indigo-200 space-y-4">
+              <h4 className="text-xs font-bold text-indigo-900 uppercase tracking-wider">
+                Admission Committee Decision
+              </h4>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <Select
+                  label="Application Status"
+                  required
+                  value={reviewStatus}
+                  onChange={(e) => setReviewStatus(e.target.value as AdmissionStatus)}
+                  options={[
+                    { value: 'approved', label: 'Approve Admission' },
+                    { value: 'under_review', label: 'Mark Under Review' },
+                    { value: 'waitlisted', label: 'Place on Waitlist' },
+                    { value: 'rejected', label: 'Reject Application' },
+                  ]}
+                />
+
+                <Input
+                  label={reviewStatus === 'rejected' ? 'Rejection Reason *' : 'Committee Remarks / Notes'}
+                  required={reviewStatus === 'rejected'}
+                  placeholder={reviewStatus === 'rejected' ? 'State reason for rejection...' : 'Verification comments...'}
+                  value={adminRemarks}
+                  onChange={(e) => setAdminRemarks(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="pt-2 flex justify-end gap-3 border-t border-slate-100">
+              <Button type="button" variant="outline" onClick={() => setSelectedAdmission(null)}>
+                Close
+              </Button>
+              <Button
+                type="submit"
+                isLoading={isUpdating}
+                className={reviewStatus === 'rejected' ? 'bg-rose-600 hover:bg-rose-700' : 'bg-emerald-600 hover:bg-emerald-700'}
+              >
+                Save Decision & Status
+              </Button>
+            </div>
+          </form>
+        )}
+      </Modal>
+    </PortalLayout>
+  );
+}
