@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import { cookies } from 'next/headers';
 import { ERROR_CODES, isAdminPortalRole, resolvePortalPath } from '@sdicusasa/shared';
-import { getCookieSecret, getServerEnv, isSupabaseAuthConfigured } from '../config/env';
+import {
+  assertAuthRuntimeConfigured,
+  getCookieSecret,
+  getServerEnv,
+  isSupabaseAuthConfigured,
+} from '../config/env';
 import {
   dbQuery,
   enforceRateLimit,
@@ -247,7 +252,8 @@ export async function loginWithIdentifier(params: {
   // SEC-11: Distributed DB rate limit — 5 attempts/minute per normalized identifier + IP
   await enforceRateLimit(`login:${school.id}:${normalized}:${params.ip}`, 10, 60);
 
-  const useSupabase = isSupabaseAuthConfigured();
+  const authMode = assertAuthRuntimeConfigured();
+  const useSupabase = authMode === 'supabase';
   const aliasRes = await dbQuery<{
     user_id: string;
     identifier_type: string;
@@ -349,6 +355,7 @@ export async function loginWithIdentifier(params: {
 }
 
 export async function getSessionActor(): Promise<AuthenticatedActor | null> {
+  assertAuthRuntimeConfigured();
   const cookieStore = await cookies();
   const sessionCookie = cookieStore.get(SESSION_COOKIE_NAME)?.value;
 
@@ -452,9 +459,11 @@ export async function logoutCurrentSession(requestId: string): Promise<void> {
     await supabase?.auth.signOut({ scope: 'local' }).catch(() => undefined);
   }
 
+  const env = getServerEnv();
   cookieStore.set(SESSION_COOKIE_NAME, '', {
     httpOnly: true,
     sameSite: 'lax',
+    secure: env.APP_ENV === 'production' || env.APP_ENV === 'staging',
     path: '/',
     maxAge: 0,
   });
@@ -466,7 +475,8 @@ export async function changePasswordForActor(params: {
   newPassword: string;
   requestId: string;
 }): Promise<void> {
-  const useSupabase = isSupabaseAuthConfigured();
+  const authMode = assertAuthRuntimeConfigured();
+  const useSupabase = authMode === 'supabase';
 
   if (useSupabase) {
     const supabase = await createSupabaseServerClient();
@@ -552,7 +562,8 @@ export async function adminSetPasswordForUser(params: {
   resourceId: string;
   requestId: string;
 }): Promise<void> {
-  const useSupabase = isSupabaseAuthConfigured();
+  const authMode = assertAuthRuntimeConfigured();
+  const useSupabase = authMode === 'supabase';
 
   if (useSupabase) {
     const admin = createSupabaseAdminClient();

@@ -205,6 +205,20 @@ export function toErrorResponse(
     domainErr = err;
   } else if (err instanceof ZodError) {
     domainErr = zodToDomainError(err);
+  } else if (
+    err instanceof Error &&
+    'httpStatus' in err &&
+    'code' in err &&
+    typeof (err as { httpStatus?: unknown }).httpStatus === 'number' &&
+    typeof (err as { code?: unknown }).code === 'string'
+  ) {
+    const e = err as Error & { httpStatus: number; code: string; retryable?: boolean };
+    domainErr = new DomainError({
+      code: e.code,
+      message: e.message,
+      httpStatus: e.httpStatus,
+      retryable: Boolean(e.retryable),
+    });
   } else {
     const mapped = mapPgError(err);
     domainErr =

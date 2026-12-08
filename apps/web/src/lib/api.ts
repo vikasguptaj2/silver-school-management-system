@@ -134,6 +134,7 @@ class ApiClient {
       width?: number;
       height?: number;
       secureUrl: string;
+      uploadToken?: string;
     }) =>
       this.request<ApiResponse<any>>('/media/finalize', {
         method: 'POST',
@@ -419,7 +420,8 @@ class ApiClient {
       if (params?.limit) qs.set('limit', String(params.limit));
       return this.request<ApiResponse<any[]>>(`/fees?${qs.toString()}`, { signal });
     },
-    getStats: (_month?: string, _classId?: string) => this.request<ApiResponse<any>>('/fees/stats'),
+    getStats: (_month?: string, _classId?: string, signal?: AbortSignal) =>
+      this.request<ApiResponse<any>>('/fees/stats', { signal }),
     getCategories: () => this.request<ApiResponse<any[]>>('/fees/categories'),
     createCategory: (body: { code: string; name: string; description?: string }) =>
       this.request<ApiResponse<any>>('/fees/categories', {
@@ -565,11 +567,12 @@ class ApiClient {
       this.request<ApiResponse<any>>(`/results/exams/${id}`, {
         method: 'DELETE',
       }),
-    getSubjects: (examId: string) =>
-      this.request<ApiResponse<any[]>>(`/results/subjects?examId=${encodeURIComponent(examId)}`),
-    getSubjectRoster: (examSubjectId: string, sectionId?: string) =>
+    getSubjects: (examId: string, signal?: AbortSignal) =>
+      this.request<ApiResponse<any[]>>(`/results/subjects?examId=${encodeURIComponent(examId)}`, { signal }),
+    getSubjectRoster: (examSubjectId: string, sectionId?: string, signal?: AbortSignal) =>
       this.request<ApiResponse<any>>(
-        `/results/subjects?examSubjectId=${encodeURIComponent(examSubjectId)}${sectionId ? `&sectionId=${encodeURIComponent(sectionId)}` : ''}`
+        `/results/subjects?examSubjectId=${encodeURIComponent(examSubjectId)}${sectionId ? `&sectionId=${encodeURIComponent(sectionId)}` : ''}`,
+        { signal }
       ),
     submitMarks: (body: any) =>
       this.request<ApiResponse<any>>('/results/marks', {

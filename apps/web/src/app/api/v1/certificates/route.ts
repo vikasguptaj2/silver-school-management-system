@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { certificateRequestSchema } from '@sdicusasa/shared';
-import { requireActor } from '@/server/auth/guards';
-import { camelizeRow, camelizeRows, dbQuery } from '@/server/db/pool';
+import { requireActor, requirePermission } from '@/server/auth/guards';
+import { camelizeRow, camelizeRows, withRlsTransaction } from '@/server/db/pool';
 import { issueCertificate } from '@/server/modules/operations/ops.service';
 import { getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
@@ -13,16 +13,21 @@ export async function GET(req: NextRequest) {
       const ids = actor.activeRole === 'student'
         ? [actor.studentId ?? '00000000-0000-0000-0000-000000000000']
         : Array.from(actor.linkedStudentIds);
-      const res = await dbQuery(
-        `SELECT * FROM public.certificates WHERE school_id = $1 AND student_id = ANY($2::uuid[]) ORDER BY created_at DESC`,
-        [actor.schoolId, ids]
+      const res = await withRlsTransaction({ userId: actor.userId, role: 'authenticated' }, (client) =>
+        client.query(
+          `SELECT * FROM public.certificates WHERE school_id = $1 AND student_id = ANY($2::uuid[]) ORDER BY created_at DESC`,
+          [actor.schoolId, ids]
+        )
       );
       return jsonOk(camelizeRows(res.rows), requestId);
     }
 
-    const res = await dbQuery(
-      `SELECT * FROM public.certificates WHERE school_id = $1 ORDER BY created_at DESC LIMIT 100`,
-      [actor.schoolId]
+    requirePermission(actor, 'students.read');
+    const res = await withRlsTransaction({ userId: actor.userId, role: 'authenticated' }, (client) =>
+      client.query(
+        `SELECT * FROM public.certificates WHERE school_id = $1 ORDER BY created_at DESC LIMIT 100`,
+        [actor.schoolId]
+      )
     );
     return jsonOk(camelizeRows(res.rows), requestId);
   } catch (err) {

@@ -1,7 +1,7 @@
 import { ERROR_CODES } from '@sdicusasa/shared';
 import { type AuthenticatedActor } from '../../auth/auth.service';
-import { assertStudentScopeAccess, assertTeacherSectionScope, hasPermission, requirePermission } from '../../auth/guards';
-import { dbQuery, withTransaction, writeAuditLog } from '../../db/pool';
+import { assertStudentAcademicAccess, assertTeacherSectionScope, hasPermission, requirePermission } from '../../authorization';
+import { dbQuery, withRlsTransaction, withTransaction, writeAuditLog } from '../../db/pool';
 import { DomainError } from '../../observability/http';
 
 export async function getSectionAttendanceRoster(params: {
@@ -174,22 +174,43 @@ export async function getStudentAttendanceSummary(params: {
     params.actor.activeRole === 'student' ||
     params.actor.activeRole === 'guardian'
   ) {
-    assertStudentScopeAccess(params.actor, params.studentId, 'academics_only');
+    await assertStudentAcademicAccess(params.actor, params.studentId);
   } else {
     requirePermission(params.actor, 'attendance.read');
   }
 
-  const enrRes = await dbQuery<{ id: string; academic_session_id: string; session_name: string }>(
-    `SELECT se.id, se.academic_session_id, sess.name AS session_name
-     FROM public.student_enrollments se
-     JOIN public.academic_sessions sess ON sess.id = se.academic_session_id
-     WHERE se.school_id = $1 AND se.student_id = $2
-       ${params.academicSessionId ? 'AND se.academic_session_id = $3' : 'AND sess.is_default = true'}
-     LIMIT 1`,
-    params.academicSessionId ? [params.actor.schoolId, params.studentId, params.academicSessionId] : [params.actor.schoolId, params.studentId]
+  const { enr, records } = await withRlsTransaction(
+    { userId: params.actor.userId, role: 'authenticated' },
+    async (client) => {
+      const enrRes = await client.query<{ id: string; academic_session_id: string; session_name: string }>(
+        `SELECT se.id, se.academic_session_id, sess.name AS session_name
+         FROM public.student_enrollments se
+         JOIN public.academic_sessions sess ON sess.id = se.academic_session_id
+         WHERE se.school_id = $1 AND se.student_id = $2
+           ${params.academicSessionId ? 'AND se.academic_session_id = $3' : 'AND sess.is_default = true'}
+         LIMIT 1`,
+        params.academicSessionId
+          ? [params.actor.schoolId, params.studentId, params.academicSessionId]
+          : [params.actor.schoolId, params.studentId]
+      );
+
+      const enrRow = enrRes.rows[0];
+      if (!enrRow) {
+        return { enr: null, records: [] as { id: string; attendance_date: string; status: string; remarks: string | null }[] };
+      }
+
+      const recordsRes = await client.query<{ id: string; attendance_date: string; status: string; remarks: string | null }>(
+        `SELECT id, attendance_date::text, status, remarks
+         FROM public.attendance
+         WHERE school_id = $1 AND enrollment_id = $2
+         ORDER BY attendance_date DESC`,
+        [params.actor.schoolId, enrRow.id]
+      );
+
+      return { enr: enrRow, records: recordsRes.rows };
+    }
   );
 
-  const enr = enrRes.rows[0];
   if (!enr) {
     return {
       studentId: params.studentId,
@@ -204,16 +225,6 @@ export async function getStudentAttendanceSummary(params: {
       records: [],
     };
   }
-
-  const recordsRes = await dbQuery<{ id: string; attendance_date: string; status: string; remarks: string | null }>(
-    `SELECT id, attendance_date::text, status, remarks
-     FROM public.attendance
-     WHERE school_id = $1 AND enrollment_id = $2
-     ORDER BY attendance_date DESC`,
-    [params.actor.schoolId, enr.id]
-  );
-
-  const records = recordsRes.rows;
   let presentDays = 0;
   let absentDays = 0;
   let lateDays = 0;

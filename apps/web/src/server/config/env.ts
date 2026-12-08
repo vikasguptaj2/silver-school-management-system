@@ -1,5 +1,16 @@
 import { z } from 'zod';
 
+export class AuthConfigurationError extends Error {
+  readonly code = 'PROVIDER_UNAVAILABLE';
+  readonly httpStatus = 503;
+  readonly retryable = true;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'AuthConfigurationError';
+  }
+}
+
 const envSchema = z.object({
   APP_ENV: z.enum(['local', 'staging', 'demo', 'production']).default('local'),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -21,6 +32,7 @@ const envSchema = z.object({
   RAZORPAY_WEBHOOK_SECRET: z.string().optional(),
   RAZORPAY_PREVIOUS_WEBHOOK_SECRET: z.string().optional(),
   CRON_SECRET: z.string().optional(),
+  ALLOW_LOCAL_PG_AUTH_FALLBACK: z.string().optional(),
 });
 
 export type ServerEnv = z.infer<typeof envSchema>;
@@ -62,6 +74,26 @@ export function isSupabaseAuthConfigured(): boolean {
     !isPlaceholder(e.NEXT_PUBLIC_SUPABASE_URL) &&
     !isPlaceholder(e.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY) &&
     !isPlaceholder(e.SUPABASE_SECRET_KEY)
+  );
+}
+
+export function isLocalPgAuthFallbackAllowed(): boolean {
+  const e = getServerEnv();
+  if (e.APP_ENV !== 'local' || e.ALLOW_LOCAL_PG_AUTH_FALLBACK === 'false') {
+    return false;
+  }
+  return !isSupabaseAuthConfigured();
+}
+
+export function assertAuthRuntimeConfigured(): 'supabase' | 'local_pg_fallback' {
+  if (isSupabaseAuthConfigured()) {
+    return 'supabase';
+  }
+  if (isLocalPgAuthFallbackAllowed()) {
+    return 'local_pg_fallback';
+  }
+  throw new AuthConfigurationError(
+    'Supabase authentication is required in hosted environments and is not configured.'
   );
 }
 

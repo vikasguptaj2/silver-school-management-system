@@ -1,12 +1,14 @@
 import { ERROR_CODES } from '@sdicusasa/shared';
 import { type AuthenticatedActor, adminSetPasswordForUser } from '../../auth/auth.service';
 import {
-  assertStudentScopeAccess,
+  assertStudentAcademicAccess,
   assertTeacherSectionScope,
+  hasAnyPermission,
   hasPermission,
+  requireAdminPortal,
   requirePermission,
 } from '../../auth/guards';
-import { dbQuery, withTransaction, writeAuditLog } from '../../db/pool';
+import { dbQuery, withRlsTransaction, withTransaction, writeAuditLog } from '../../db/pool';
 import { DomainError } from '../../observability/http';
 import { provisionAuthProfileIfNeeded } from '../admissions/admissions.service';
 
@@ -427,22 +429,26 @@ export async function listHomework(params: {
     if (!targetStudentId) {
       throw new DomainError({ code: ERROR_CODES.VALIDATION_FAILED, message: 'Student context required.', httpStatus: 400 });
     }
-    assertStudentScopeAccess(params.actor, targetStudentId, 'academics_only');
+    await assertStudentAcademicAccess(params.actor, targetStudentId);
 
-    const res = await dbQuery(
-      `SELECT h.id, h.title, h.instructions, h.due_date::text, h.attachment_asset_id, h.created_at,
-              sub.name AS subject_name, (t.first_name || ' ' || t.last_name) AS teacher_name,
-              hs.status AS submission_status, hs.submission_text, hs.teacher_feedback, hs.submitted_at
-       FROM public.student_enrollments se
-       JOIN public.academic_sessions sess ON sess.id = se.academic_session_id
-       JOIN public.homework h ON h.school_id = se.school_id AND h.academic_session_id = se.academic_session_id AND h.section_id = se.section_id
-       JOIN public.subjects sub ON sub.id = h.subject_id
-       JOIN public.teachers t ON t.id = h.teacher_id
-       LEFT JOIN public.homework_submissions hs ON hs.homework_id = h.id AND hs.enrollment_id = se.id
-       WHERE se.school_id = $1 AND se.student_id = $2 AND h.status = 'published'
-         ${params.academicSessionId ? 'AND se.academic_session_id = $3' : 'AND sess.is_default = true'}
-       ORDER BY h.due_date DESC`,
-      params.academicSessionId ? [params.actor.schoolId, targetStudentId, params.academicSessionId] : [params.actor.schoolId, targetStudentId]
+    const res = await withRlsTransaction(
+      { userId: params.actor.userId, role: 'authenticated' },
+      (client) =>
+        client.query(
+          `SELECT h.id, h.title, h.instructions, h.due_date::text, h.attachment_asset_id, h.created_at,
+                  sub.name AS subject_name, (t.first_name || ' ' || t.last_name) AS teacher_name,
+                  hs.status AS submission_status, hs.submission_text, hs.teacher_feedback, hs.submitted_at
+           FROM public.student_enrollments se
+           JOIN public.academic_sessions sess ON sess.id = se.academic_session_id
+           JOIN public.homework h ON h.school_id = se.school_id AND h.academic_session_id = se.academic_session_id AND h.section_id = se.section_id
+           JOIN public.subjects sub ON sub.id = h.subject_id
+           JOIN public.teachers t ON t.id = h.teacher_id
+           LEFT JOIN public.homework_submissions hs ON hs.homework_id = h.id AND hs.enrollment_id = se.id
+           WHERE se.school_id = $1 AND se.student_id = $2 AND h.status = 'published'
+             ${params.academicSessionId ? 'AND se.academic_session_id = $3' : 'AND sess.is_default = true'}
+           ORDER BY h.due_date DESC`,
+          params.academicSessionId ? [params.actor.schoolId, targetStudentId, params.academicSessionId] : [params.actor.schoolId, targetStudentId]
+        )
     );
     return res.rows;
   }
@@ -591,7 +597,7 @@ export async function issueCertificate(params: {
 // Admin Real Dashboard Summary & Audit Logs & Outbox Processing
 // -----------------------------------------------------------------------------
 export async function getAdminDashboardMetrics(actor: AuthenticatedActor, academicSessionId?: string) {
-  requirePermission(actor, 'students.read');
+  requireAdminPortal(actor);
 
   const sessRes = await dbQuery<{ id: string; name: string }>(
     academicSessionId
@@ -613,28 +619,43 @@ export async function getAdminDashboardMetrics(actor: AuthenticatedActor, academ
     };
   }
 
+  const canReadStudents = hasAnyPermission(actor, ['students.read', 'students.manage']);
+  const canReadTeachers = hasPermission(actor, 'teachers.manage');
+  const canReadAdmissions = hasPermission(actor, 'admissions.manage');
+  const canReadFinance = hasAnyPermission(actor, ['finance.read', 'finance.manage']);
+
   const [stuCount, teachCount, admPending, feeSummary, reconOpen] = await Promise.all([
-    dbQuery<{ c: string }>(
-      `SELECT count(*)::text AS c FROM public.student_enrollments WHERE school_id = $1 AND academic_session_id = $2 AND status IN ('active', 'prepared')`,
-      [actor.schoolId, sess.id]
-    ),
-    dbQuery<{ c: string }>(
-      `SELECT count(*)::text AS c FROM public.teachers WHERE school_id = $1 AND status = 'active'`,
-      [actor.schoolId]
-    ),
-    dbQuery<{ c: string }>(
-      `SELECT count(*)::text AS c FROM public.admissions WHERE school_id = $1 AND academic_session_id = $2 AND status IN ('received', 'under_review', 'correction_requested')`,
-      [actor.schoolId, sess.id]
-    ),
-    dbQuery<{ due_paise: string; paid_paise: string }>(
-      `SELECT COALESCE(SUM(amount_paise - discount_paise), 0)::text AS due_paise, COALESCE(SUM(paid_paise), 0)::text AS paid_paise
-       FROM public.student_fees WHERE school_id = $1 AND academic_session_id = $2`,
-      [actor.schoolId, sess.id]
-    ),
-    dbQuery<{ c: string }>(
-      `SELECT count(*)::text AS c FROM public.payment_reconciliations WHERE school_id = $1 AND state = 'open'`,
-      [actor.schoolId]
-    ),
+    canReadStudents
+      ? dbQuery<{ c: string }>(
+          `SELECT count(*)::text AS c FROM public.student_enrollments WHERE school_id = $1 AND academic_session_id = $2 AND status IN ('active', 'prepared')`,
+          [actor.schoolId, sess.id]
+        )
+      : Promise.resolve({ rows: [{ c: '0' }] }),
+    canReadTeachers
+      ? dbQuery<{ c: string }>(
+          `SELECT count(*)::text AS c FROM public.teachers WHERE school_id = $1 AND status = 'active'`,
+          [actor.schoolId]
+        )
+      : Promise.resolve({ rows: [{ c: '0' }] }),
+    canReadAdmissions
+      ? dbQuery<{ c: string }>(
+          `SELECT count(*)::text AS c FROM public.admissions WHERE school_id = $1 AND academic_session_id = $2 AND status IN ('received', 'under_review', 'correction_requested')`,
+          [actor.schoolId, sess.id]
+        )
+      : Promise.resolve({ rows: [{ c: '0' }] }),
+    canReadFinance
+      ? dbQuery<{ due_paise: string; paid_paise: string }>(
+          `SELECT COALESCE(SUM(amount_paise - discount_paise), 0)::text AS due_paise, COALESCE(SUM(paid_paise), 0)::text AS paid_paise
+           FROM public.student_fees WHERE school_id = $1 AND academic_session_id = $2`,
+          [actor.schoolId, sess.id]
+        )
+      : Promise.resolve({ rows: [{ due_paise: '0', paid_paise: '0' }] }),
+    canReadFinance
+      ? dbQuery<{ c: string }>(
+          `SELECT count(*)::text AS c FROM public.payment_reconciliations WHERE school_id = $1 AND state = 'open'`,
+          [actor.schoolId]
+        )
+      : Promise.resolve({ rows: [{ c: '0' }] }),
   ]);
 
   return {

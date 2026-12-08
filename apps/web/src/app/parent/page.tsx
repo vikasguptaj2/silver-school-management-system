@@ -85,7 +85,7 @@ export default function ParentPortalPage() {
       setHomework([]);
 
       try {
-        const [attRes, feeRes, repRes, hwRes] = await Promise.all([
+        const [attRes, feeRes, repRes, hwRes] = await Promise.allSettled([
           api.attendance.getSummary(selectedChildId, selectedSessionId || undefined, controller.signal),
           api.fees.getStudentStatement(selectedChildId, selectedSessionId || undefined, controller.signal),
           api.results.getReportCards(selectedChildId, selectedSessionId || undefined, controller.signal),
@@ -94,10 +94,29 @@ export default function ParentPortalPage() {
 
         if (gen !== generationRef.current || controller.signal.aborted) return;
 
-        if (attRes.data) setAttendance(attRes.data);
-        if (feeRes.data) setFees(feeRes.data);
-        if (Array.isArray(repRes.data)) setReportCards(repRes.data);
-        if (Array.isArray(hwRes.data)) setHomework(hwRes.data);
+        if (attRes.status === 'fulfilled' && attRes.value.data) {
+          setAttendance(attRes.value.data);
+        }
+        if (feeRes.status === 'fulfilled' && feeRes.value.data) {
+          setFees(feeRes.value.data);
+        }
+        if (repRes.status === 'fulfilled' && Array.isArray(repRes.value.data)) {
+          setReportCards(repRes.value.data);
+        }
+        if (hwRes.status === 'fulfilled' && Array.isArray(hwRes.value.data)) {
+          setHomework(hwRes.value.data);
+        }
+
+        const unexpectedFailures = [attRes, feeRes, repRes, hwRes].filter(
+          (r): r is PromiseRejectedResult =>
+            r.status === 'rejected' &&
+            (r.reason as { name?: string; status?: number })?.name !== 'AbortError' &&
+            (r.reason as { status?: number })?.status !== 403
+        );
+        if (unexpectedFailures.length > 0 && unexpectedFailures.length === 4) {
+          const firstErr = unexpectedFailures[0]?.reason;
+          setErrorMsg(firstErr instanceof Error ? firstErr.message : 'Unable to load records for selected child.');
+        }
       } catch (err: unknown) {
         if ((err as Error)?.name === 'AbortError' || gen !== generationRef.current) return;
         setErrorMsg(err instanceof Error ? err.message : 'Unable to load records for selected child.');

@@ -27,6 +27,7 @@ export interface AuthState {
   isAuthenticated: boolean;
   isLoading: boolean;
   contextGeneration: number;
+  logoutError: string | null;
 }
 
 const AUTH_BROADCAST_CHANNEL = 'sms_auth_sync';
@@ -37,19 +38,23 @@ export function useAuth() {
     isAuthenticated: false,
     isLoading: true,
     contextGeneration: 1,
+    logoutError: null,
   });
 
   const router = useRouter();
   const mountedRef = useRef(true);
   const verifyGenerationRef = useRef(0);
+  const verifyAbortRef = useRef<AbortController | null>(null);
 
   const verifySession = useCallback(async () => {
-    const gen = ++verifyGenerationRef.current;
+    verifyAbortRef.current?.abort();
     const controller = new AbortController();
+    verifyAbortRef.current = controller;
+    const gen = ++verifyGenerationRef.current;
 
     try {
       const res = await api.auth.me(controller.signal);
-      if (!mountedRef.current || gen !== verifyGenerationRef.current) return;
+      if (!mountedRef.current || controller.signal.aborted || gen !== verifyGenerationRef.current) return;
 
       if (res.success && res.data?.user) {
         setState((prev) => ({
@@ -57,6 +62,7 @@ export function useAuth() {
           isAuthenticated: true,
           isLoading: false,
           contextGeneration: prev.contextGeneration + 1,
+          logoutError: null,
         }));
       } else {
         setState((prev) => ({
@@ -64,15 +70,18 @@ export function useAuth() {
           isAuthenticated: false,
           isLoading: false,
           contextGeneration: prev.contextGeneration + 1,
+          logoutError: null,
         }));
       }
-    } catch {
+    } catch (err: unknown) {
+      if ((err as Error)?.name === 'AbortError' || controller.signal.aborted) return;
       if (!mountedRef.current || gen !== verifyGenerationRef.current) return;
       setState((prev) => ({
         user: null,
         isAuthenticated: false,
         isLoading: false,
         contextGeneration: prev.contextGeneration + 1,
+        logoutError: null,
       }));
     }
   }, []);
@@ -84,12 +93,14 @@ export function useAuth() {
     }, 0);
 
     const handleExpired = () => {
+      verifyAbortRef.current?.abort();
       verifyGenerationRef.current++;
       setState((prev) => ({
         user: null,
         isAuthenticated: false,
         isLoading: false,
         contextGeneration: prev.contextGeneration + 1,
+        logoutError: null,
       }));
       router.push('/login');
     };
@@ -123,6 +134,7 @@ export function useAuth() {
     return () => {
       clearTimeout(initTimer);
       mountedRef.current = false;
+      verifyAbortRef.current?.abort();
       window.removeEventListener('auth-session-expired', handleExpired);
       window.removeEventListener('pageshow', handlePageShow);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -137,6 +149,7 @@ export function useAuth() {
         if (res.success && res.data?.user) {
           const authUser = res.data.user as unknown as AuthUser;
           const targetPath = res.data.portalPath || '/';
+          verifyAbortRef.current?.abort();
           verifyGenerationRef.current++;
 
           setState((prev) => ({
@@ -144,6 +157,7 @@ export function useAuth() {
             isAuthenticated: true,
             isLoading: false,
             contextGeneration: prev.contextGeneration + 1,
+            logoutError: null,
           }));
 
           if (typeof BroadcastChannel !== 'undefined') {
@@ -170,12 +184,14 @@ export function useAuth() {
         const res = await api.auth.switchRole(role);
         if (res.success && res.data?.user) {
           const authUser = res.data.user as unknown as AuthUser;
+          verifyAbortRef.current?.abort();
           verifyGenerationRef.current++;
           setState((prev) => ({
             user: authUser,
             isAuthenticated: true,
             isLoading: false,
             contextGeneration: prev.contextGeneration + 1,
+            logoutError: null,
           }));
           if (typeof BroadcastChannel !== 'undefined') {
             const ch = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
@@ -193,19 +209,33 @@ export function useAuth() {
     [router]
   );
 
-  const logout = useCallback(async () => {
+  const logout = useCallback(async (): Promise<{ success: boolean; error?: string }> => {
+    verifyAbortRef.current?.abort();
     verifyGenerationRef.current++;
-    setState((prev) => ({
-      user: null,
-      isAuthenticated: false,
-      isLoading: false,
-      contextGeneration: prev.contextGeneration + 1,
-    }));
+    setState((prev) => ({ ...prev, logoutError: null }));
 
     try {
       await api.auth.logout();
-    } catch {
-      // Clear client state even if server logout encountered transient network error (SW logout rule)
+    } catch (err: unknown) {
+      const apiErr = err as { status?: number; message?: string };
+      // Only treat 401/expired session as already logged out; fail cleanly on 5xx / network errors
+      if (apiErr?.status !== 401) {
+        const message = apiErr?.message || 'Sign out failed cleanly on server. Session may still be active — please retry.';
+        if (mountedRef.current) {
+          setState((prev) => ({ ...prev, logoutError: message }));
+        }
+        return { success: false, error: message };
+      }
+    }
+
+    if (mountedRef.current) {
+      setState((prev) => ({
+        user: null,
+        isAuthenticated: false,
+        isLoading: false,
+        contextGeneration: prev.contextGeneration + 1,
+        logoutError: null,
+      }));
     }
 
     if (typeof BroadcastChannel !== 'undefined') {
@@ -215,6 +245,7 @@ export function useAuth() {
     }
 
     router.push('/login');
+    return { success: true };
   }, [router]);
 
   return {

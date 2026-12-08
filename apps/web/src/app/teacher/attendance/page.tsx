@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
@@ -21,16 +21,20 @@ export default function TeacherAttendancePage() {
   const [isSaving, setIsSaving] = useState(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const rosterGenRef = useRef(0);
 
   // 1. Load teacher's assigned classes from auth/me profile
   useEffect(() => {
+    const controller = new AbortController();
     async function loadTeacherAllocations() {
       setIsLoading(true);
+      setErrorMsg(null);
       try {
         const [meRes, sessRes] = await Promise.all([
-          api.auth.me(),
-          api.classes.getSessions(),
+          api.auth.me(controller.signal),
+          api.classes.getSessions(controller.signal),
         ]);
+        if (controller.signal.aborted) return;
 
         if (meRes.data?.profile?.allocations) {
           const allocs = meRes.data.profile.allocations;
@@ -41,13 +45,16 @@ export default function TeacherAttendancePage() {
           const current = sessRes.data.find((s: any) => s.isCurrent) || sessRes.data[0];
           setSession(current);
         }
-      } catch (err) {
-        console.error('Failed to load teacher allocations', err);
+      } catch (err: unknown) {
+        if ((err as Error)?.name !== 'AbortError') {
+          setErrorMsg(err instanceof Error ? err.message : 'Failed to load assigned classes.');
+        }
       } finally {
-        setIsLoading(false);
+        if (!controller.signal.aborted) setIsLoading(false);
       }
     }
-    loadTeacherAllocations();
+    void loadTeacherAllocations();
+    return () => controller.abort();
   }, []);
 
   const currentAlloc = allocations[selectedAllocIndex] || null;
@@ -56,8 +63,11 @@ export default function TeacherAttendancePage() {
   useEffect(() => {
     if (!currentAlloc) {
       setStudents([]);
+      setAttendanceMap({});
       return;
     }
+    const gen = ++rosterGenRef.current;
+    const controller = new AbortController();
 
     async function loadClassAttendance() {
       setIsLoading(true);
@@ -70,7 +80,13 @@ export default function TeacherAttendancePage() {
           setStudents([]);
           return;
         }
-        const attRes = await api.attendance.getRoster(targetSessionId, currentAlloc.sectionId, selectedDate);
+        const attRes = await api.attendance.getRoster(
+          targetSessionId,
+          currentAlloc.sectionId,
+          selectedDate,
+          controller.signal
+        );
+        if (gen !== rosterGenRef.current || controller.signal.aborted) return;
         const rosterList = attRes.data || [];
         setStudents(rosterList);
 
@@ -82,15 +98,18 @@ export default function TeacherAttendancePage() {
           }
         });
         setAttendanceMap(existingMap);
-      } catch (err) {
-        console.error('Failed to load attendance details', err);
+      } catch (err: unknown) {
+        if ((err as Error)?.name !== 'AbortError' && gen === rosterGenRef.current) {
+          setErrorMsg(err instanceof Error ? err.message : 'Failed to load class attendance roster.');
+        }
       } finally {
-        setIsLoading(false);
+        if (gen === rosterGenRef.current && !controller.signal.aborted) setIsLoading(false);
       }
     }
 
-    loadClassAttendance();
-  }, [selectedAllocIndex, selectedDate, allocations]);
+    void loadClassAttendance();
+    return () => controller.abort();
+  }, [currentAlloc?.academicSessionId, currentAlloc?.sectionId, selectedDate, session?.id, currentAlloc]);
 
   const handleStatusChange = (studentId: string, status: 'present' | 'absent' | 'late' | 'half_day') => {
     setAttendanceMap((prev) => ({

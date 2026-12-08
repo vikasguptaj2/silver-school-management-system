@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import crypto from 'node:crypto';
 import {
   assertPositivePaise,
@@ -12,9 +12,15 @@ import {
   upiOrderCreateSchema,
   promotionExecuteSchema,
   mediaSignUploadSchema,
+  mediaFinalizeSchema,
 } from '@sdicusasa/shared';
-import { getServerEnv, resetServerEnvCacheForTests } from '../config/env';
-import { validateUploadPolicy } from '../integrations/cloudinary';
+import {
+  assertAuthRuntimeConfigured,
+  getCookieSecret,
+  getServerEnv,
+  resetServerEnvCacheForTests,
+} from '../config/env';
+import { validateUploadPolicy, verifyUploadedResource } from '../integrations/cloudinary';
 import {
   verifyRazorpayCheckoutSignature,
   verifyRazorpayWebhookSignature,
@@ -22,8 +28,14 @@ import {
 import { redactSensitiveData } from '../observability/logger';
 import { escapeCsvCell } from '../modules/operations/ops.service';
 import { REPORT_DEFINITIONS, renderReportCsv } from '../modules/reports/reports.service';
-import { getCookieSecret } from '../config/env';
-import { verifySignedSessionToken } from '../auth/auth.service';
+import { type AuthenticatedActor, verifySignedSessionToken } from '../auth/auth.service';
+import {
+  assertStudentAcademicAccess,
+  assertStudentDocumentAccess,
+  assertStudentFinanceAccess,
+  assertStudentProfileAccess,
+} from '../authorization';
+import { signAdmissionUploadToken, verifyAdmissionUploadToken } from '../modules/media/media.service';
 
 describe('Integer-Paise Financial Arithmetic (PAY-01)', () => {
   it('converts rupee strings cleanly without float precision drift', () => {
@@ -284,5 +296,192 @@ describe('Log Redaction & CSV Formula Sanitization (SEC-12)', () => {
         studentFeeIds: [],
       })
     ).toThrow();
+  });
+});
+
+function makeActorFixture(overrides: Partial<AuthenticatedActor> = {}): AuthenticatedActor {
+  return {
+    userId: 'aaaaaaaa-0001-0001-0001-000000000099',
+    email: 'fixture@sdicusasa.test',
+    fullName: 'Fixture User',
+    schoolId: '11111111-1111-1111-1111-111111111111',
+    schoolCode: 'SDICUSASA',
+    activeRole: 'student',
+    availableRoles: ['student'],
+    permissions: new Set<string>(),
+    mustChangePassword: false,
+    studentId: null,
+    teacherId: null,
+    guardianId: null,
+    linkedStudentIds: new Set<string>(),
+    linkedStudentScopes: new Map<string, string>(),
+    sessionId: 'sess-fixture',
+    ...overrides,
+  };
+}
+
+describe('Fail-Closed Auth Runtime & Cloudinary Verification', () => {
+  const savedEnv = { ...process.env };
+
+  beforeEach(() => {
+    resetServerEnvCacheForTests();
+    process.env.APP_ENV = 'local';
+    process.env.DEMO_MODE = 'false';
+    process.env.AUTH_COOKIE_SECRET = 'test_cookie_secret_32_characters_minimum_001';
+    delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    delete process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    delete process.env.SUPABASE_SECRET_KEY;
+    delete process.env.ALLOW_LOCAL_PG_AUTH_FALLBACK;
+    delete process.env.CLOUDINARY_CLOUD_NAME;
+    delete process.env.CLOUDINARY_API_KEY;
+    delete process.env.CLOUDINARY_API_SECRET;
+  });
+
+  afterEach(() => {
+    process.env = { ...savedEnv };
+    resetServerEnvCacheForTests();
+  });
+
+  it('requires Supabase Auth in production, staging, and demo runtimes (fail closed)', () => {
+    expect(assertAuthRuntimeConfigured()).toBe('local_pg_fallback');
+
+    process.env.APP_ENV = 'production';
+    resetServerEnvCacheForTests();
+    expect(() => assertAuthRuntimeConfigured()).toThrow(/Supabase authentication is required/i);
+
+    process.env.APP_ENV = 'staging';
+    resetServerEnvCacheForTests();
+    expect(() => assertAuthRuntimeConfigured()).toThrow(/Supabase authentication is required/i);
+
+    process.env.APP_ENV = 'demo';
+    resetServerEnvCacheForTests();
+    expect(() => assertAuthRuntimeConfigured()).toThrow(/Supabase authentication is required/i);
+
+    process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://example.supabase.co';
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_valid_key_12345';
+    process.env.SUPABASE_SECRET_KEY = 'sb_secret_valid_key_12345';
+    resetServerEnvCacheForTests();
+    expect(assertAuthRuntimeConfigured()).toBe('supabase');
+  });
+
+  it('fails closed when verifying Cloudinary uploads without configuration and binds admission upload tokens', async () => {
+    await expect(
+      verifyUploadedResource('sdicusasa/admissions/doc-1', 'raw', 'authenticated')
+    ).rejects.toThrow(/not configured/i);
+
+    const token = signAdmissionUploadToken({
+      assetId: 'asset-1',
+      schoolId: 'school-1',
+      publicId: 'sdicusasa/admissions/asset-1',
+      ttlSeconds: 300,
+    });
+
+    expect(() =>
+      verifyAdmissionUploadToken(token, {
+        assetId: 'asset-1',
+        schoolId: 'school-1',
+        publicId: 'sdicusasa/admissions/asset-1',
+      })
+    ).not.toThrow();
+
+    expect(() =>
+      verifyAdmissionUploadToken(token, {
+        assetId: 'asset-2',
+        schoolId: 'school-1',
+        publicId: 'sdicusasa/admissions/asset-1',
+      })
+    ).toThrow(/Invalid upload authorization token/i);
+
+    expect(() =>
+      verifyAdmissionUploadToken(undefined, {
+        assetId: 'asset-1',
+        schoolId: 'school-1',
+        publicId: 'sdicusasa/admissions/asset-1',
+      })
+    ).toThrow(/required/i);
+
+    const parsed = mediaFinalizeSchema.safeParse({
+      assetId: '11111111-1111-4111-8111-111111111111',
+      publicId: 'sdicusasa/admissions/1111',
+      resourceType: 'raw',
+      format: 'pdf',
+      bytes: 12345,
+      secureUrl: 'https://res.cloudinary.com/demo/raw/upload/v1/doc.pdf',
+      uploadToken: token,
+    });
+    expect(parsed.success).toBe(true);
+  });
+});
+
+describe('Resource-Specific Student Authorization Guards', () => {
+  const targetStudentId = 'b2000001-0000-0000-0000-000000000001';
+  const otherStudentId = 'b2000001-0000-0000-0000-000000000002';
+
+  it('restricts accountant strictly to finance operations', async () => {
+    const accountant = makeActorFixture({
+      activeRole: 'accountant',
+      availableRoles: ['accountant'],
+      permissions: new Set(['finance.read', 'finance.manage', 'finance.refund']),
+    });
+
+    expect(() => assertStudentFinanceAccess(accountant, targetStudentId)).not.toThrow();
+    await expect(assertStudentProfileAccess(accountant, targetStudentId)).rejects.toThrow(/Access denied/i);
+    await expect(assertStudentAcademicAccess(accountant, targetStudentId)).rejects.toThrow(/denied/i);
+    await expect(assertStudentDocumentAccess(accountant, targetStudentId, 'admission_document')).rejects.toThrow(/not authorized/i);
+  });
+
+  it('restricts exam_officer to academics/report cards and denies finance/profile/admission docs', async () => {
+    const examOfficer = makeActorFixture({
+      activeRole: 'exam_officer',
+      availableRoles: ['exam_officer'],
+      permissions: new Set(['exams.manage', 'academics.manage']),
+    });
+
+    await expect(assertStudentAcademicAccess(examOfficer, targetStudentId)).resolves.toBeUndefined();
+    await expect(assertStudentDocumentAccess(examOfficer, targetStudentId, 'report_card')).resolves.toBeUndefined();
+    expect(() => assertStudentFinanceAccess(examOfficer, targetStudentId)).toThrow(/denied/i);
+    await expect(assertStudentProfileAccess(examOfficer, targetStudentId)).rejects.toThrow(/denied/i);
+    await expect(assertStudentDocumentAccess(examOfficer, targetStudentId, 'admission_document')).rejects.toThrow(/not authorized/i);
+  });
+
+  it('restricts admission_officer to admissions/profiles and denies academic/finance ledgers', async () => {
+    const admissionOfficer = makeActorFixture({
+      activeRole: 'admission_officer',
+      availableRoles: ['admission_officer'],
+      permissions: new Set(['admissions.manage', 'students.read', 'students.manage']),
+    });
+
+    await expect(assertStudentProfileAccess(admissionOfficer, targetStudentId)).resolves.toBeUndefined();
+    await expect(assertStudentDocumentAccess(admissionOfficer, targetStudentId, 'admission_document')).resolves.toBeUndefined();
+    expect(() => assertStudentFinanceAccess(admissionOfficer, targetStudentId)).toThrow(/denied/i);
+    await expect(assertStudentAcademicAccess(admissionOfficer, targetStudentId)).rejects.toThrow(/denied/i);
+  });
+
+  it('enforces guardian scope separation (academics_only vs fees_only vs full) and cross-child isolation', async () => {
+    const academicsGuardian = makeActorFixture({
+      activeRole: 'guardian',
+      availableRoles: ['guardian'],
+      guardianId: 'g-1',
+      linkedStudentIds: new Set([targetStudentId]),
+      linkedStudentScopes: new Map([[targetStudentId, 'academics_only']]),
+    });
+
+    await expect(assertStudentProfileAccess(academicsGuardian, targetStudentId)).resolves.toBeUndefined();
+    await expect(assertStudentAcademicAccess(academicsGuardian, targetStudentId)).resolves.toBeUndefined();
+    await expect(assertStudentDocumentAccess(academicsGuardian, targetStudentId, 'report_card')).resolves.toBeUndefined();
+    expect(() => assertStudentFinanceAccess(academicsGuardian, targetStudentId)).toThrow(/denied/i);
+    await expect(assertStudentDocumentAccess(academicsGuardian, targetStudentId, 'admission_document')).rejects.toThrow(/not authorized/i);
+    await expect(assertStudentProfileAccess(academicsGuardian, otherStudentId)).rejects.toThrow(/denied/i);
+
+    const feesGuardian = makeActorFixture({
+      activeRole: 'guardian',
+      availableRoles: ['guardian'],
+      guardianId: 'g-2',
+      linkedStudentIds: new Set([targetStudentId]),
+      linkedStudentScopes: new Map([[targetStudentId, 'fees_only']]),
+    });
+
+    expect(() => assertStudentFinanceAccess(feesGuardian, targetStudentId)).not.toThrow();
+    await expect(assertStudentAcademicAccess(feesGuardian, targetStudentId)).rejects.toThrow(/denied/i);
   });
 });

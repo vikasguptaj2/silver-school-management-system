@@ -1,6 +1,6 @@
 import { ERROR_CODES } from '@sdicusasa/shared';
 import { type AuthenticatedActor, adminSetPasswordForUser } from '../../auth/auth.service';
-import { assertStudentScopeAccess, requirePermission } from '../../auth/guards';
+import { assertStudentProfileAccess, requirePermission } from '../../auth/guards';
 import { dbQuery, enqueueOutboxEvent, withTransaction, writeAuditLog } from '../../db/pool';
 import { DomainError } from '../../observability/http';
 import { provisionAuthProfileIfNeeded } from '../admissions/admissions.service';
@@ -110,7 +110,7 @@ export async function listScopedStudents(
 }
 
 export async function getStudentWithEnrollmentHistory(actor: AuthenticatedActor, studentId: string) {
-  assertStudentScopeAccess(actor, studentId);
+  await assertStudentProfileAccess(actor, studentId);
 
   const stuRes = await dbQuery(
     `SELECT s.id, s.school_id, s.admission_number, s.first_name, s.middle_name, s.last_name,

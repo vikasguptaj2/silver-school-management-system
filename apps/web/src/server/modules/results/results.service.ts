@@ -1,12 +1,12 @@
 import { ERROR_CODES } from '@sdicusasa/shared';
 import { type AuthenticatedActor } from '../../auth/auth.service';
 import {
-  assertStudentScopeAccess,
+  assertStudentAcademicAccess,
   assertTeacherExamSubjectScope,
   hasPermission,
   requirePermission,
 } from '../../auth/guards';
-import { dbQuery, enqueueOutboxEvent, withTransaction, writeAuditLog } from '../../db/pool';
+import { dbQuery, enqueueOutboxEvent, withRlsTransaction, withTransaction, writeAuditLog } from '../../db/pool';
 import { DomainError } from '../../observability/http';
 
 function computeLetterGrade(marks: number | null, maxMarks: number, assessmentStatus: string): string {
@@ -371,24 +371,30 @@ export async function getStudentReportCards(params: {
   studentId: string;
   academicSessionId?: string;
 }) {
-  assertStudentScopeAccess(params.actor, params.studentId, 'academics_only');
+  await assertStudentAcademicAccess(params.actor, params.studentId);
 
   const isPrivilegedAdmin = hasPermission(params.actor, 'exams.manage');
 
-  // Fixes BUG-005 / EXAM-02: Students and guardians strictly receive published results only
-  const res = await dbQuery(
-    `SELECT rc.id, rc.exam_id, e.name AS exam_name, e.exam_type, rc.publish_version,
-            rc.snapshot_json, rc.published_at, se.academic_session_id, sess.name AS session_name
-     FROM public.report_cards rc
-     JOIN public.exams e ON e.id = rc.exam_id
-     JOIN public.student_enrollments se ON se.id = rc.enrollment_id
-     JOIN public.academic_sessions sess ON sess.id = se.academic_session_id
-     WHERE rc.school_id = $1
-       AND se.student_id = $2
-       ${params.academicSessionId ? 'AND se.academic_session_id = $3' : ''}
-       ${isPrivilegedAdmin ? '' : 'AND e.is_published = true'}
-     ORDER BY sess.start_date DESC, e.start_date DESC, rc.publish_version DESC`,
-    params.academicSessionId ? [params.actor.schoolId, params.studentId, params.academicSessionId] : [params.actor.schoolId, params.studentId]
+  // Fixes BUG-005 / EXAM-02: Enforced by BOTH application guard and Postgres RLS (`report_cards_read`)
+  const res = await withRlsTransaction(
+    { userId: params.actor.userId, role: 'authenticated' },
+    (client) =>
+      client.query(
+        `SELECT rc.id, rc.exam_id, e.name AS exam_name, e.exam_type, rc.publish_version,
+                rc.snapshot_json, rc.published_at, se.academic_session_id, sess.name AS session_name
+         FROM public.report_cards rc
+         JOIN public.exams e ON e.id = rc.exam_id
+         JOIN public.student_enrollments se ON se.id = rc.enrollment_id
+         JOIN public.academic_sessions sess ON sess.id = se.academic_session_id
+         WHERE rc.school_id = $1
+           AND se.student_id = $2
+           ${params.academicSessionId ? 'AND se.academic_session_id = $3' : ''}
+           ${isPrivilegedAdmin ? '' : 'AND e.is_published = true'}
+         ORDER BY sess.start_date DESC, e.start_date DESC, rc.publish_version DESC`,
+        params.academicSessionId
+          ? [params.actor.schoolId, params.studentId, params.academicSessionId]
+          : [params.actor.schoolId, params.studentId]
+      )
   );
 
   return res.rows;

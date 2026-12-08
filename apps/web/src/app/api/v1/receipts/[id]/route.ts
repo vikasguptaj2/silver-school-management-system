@@ -1,11 +1,10 @@
 import { NextRequest } from 'next/server';
-import { ERROR_CODES, isAdminPortalRole } from '@sdicusasa/shared';
+import { ERROR_CODES } from '@sdicusasa/shared';
 import {
-  assertStudentScopeAccess,
+  assertStudentFinanceAccess,
   requireActor,
-  requirePermission,
 } from '@/server/auth/guards';
-import { dbQuery } from '@/server/db/pool';
+import { withRlsTransaction } from '@/server/db/pool';
 import {
   DomainError,
   getRequestId,
@@ -30,92 +29,94 @@ export async function GET(
       });
     }
 
-    const receiptRes = await dbQuery<{
-      id: string;
-      receipt_number: string;
-      issued_at: string;
-      snapshot_json: Record<string, unknown>;
-      payment_id: string;
-      student_id: string;
-      academic_session_id: string | null;
-      amount_paise: string | number;
-      method: string;
-      status: string;
-      collection_date: string;
-      remarks: string | null;
-      razorpay_payment_id: string | null;
-      admission_number: string;
-      first_name: string;
-      last_name: string;
-      school_name: string;
-      school_code: string | null;
-      board_affiliation: string | null;
-      school_address: string | null;
-      school_phone: string | null;
-    }>(
-      `SELECT r.id,
-              r.receipt_number,
-              r.issued_at::text,
-              r.snapshot_json,
-              fp.id AS payment_id,
-              fp.student_id,
-              fp.academic_session_id,
-              fp.amount_paise,
-              fp.method,
-              fp.status,
-              fp.collection_date::text,
-              fp.remarks,
-              fp.razorpay_payment_id,
-              st.admission_number,
-              st.first_name,
-              st.last_name,
-              s.name AS school_name,
-              s.school_code,
-              s.board_affiliation,
-              s.address AS school_address,
-              s.phone AS school_phone
-       FROM public.receipts r
-       JOIN public.fee_payments fp ON fp.id = r.payment_id AND fp.school_id = r.school_id
-       JOIN public.students st ON st.id = fp.student_id AND st.school_id = r.school_id
-       JOIN public.schools s ON s.id = r.school_id
-       WHERE r.school_id = $1
-         AND (r.id::text = $2 OR r.payment_id::text = $2 OR r.receipt_number = $2)
-       LIMIT 1`,
-      [actor.schoolId, lookup]
-    );
+    const { row, allocRows } = await withRlsTransaction(
+      { userId: actor.userId, role: 'authenticated' },
+      async (client) => {
+        const receiptRes = await client.query<{
+          id: string;
+          receipt_number: string;
+          issued_at: string;
+          snapshot_json: Record<string, unknown>;
+          payment_id: string;
+          student_id: string;
+          amount_paise: string | number;
+          method: string;
+          status: string;
+          collection_date: string;
+          remarks: string | null;
+          provider_payment_id: string | null;
+          admission_number: string;
+          first_name: string;
+          last_name: string;
+          school_name: string;
+          school_code: string | null;
+          board_affiliation: string | null;
+          school_address: string | null;
+          school_phone: string | null;
+        }>(
+          `SELECT r.id,
+                  r.receipt_number,
+                  r.issued_at::text,
+                  r.snapshot_json,
+                  fp.id AS payment_id,
+                  fp.student_id,
+                  fp.amount_paise,
+                  fp.method,
+                  fp.status,
+                  fp.collection_date::text,
+                  fp.remarks,
+                  fp.provider_payment_id,
+                  st.admission_number,
+                  st.first_name,
+                  st.last_name,
+                  s.name AS school_name,
+                  s.code AS school_code,
+                  s.board_affiliation,
+                  NULLIF(ss.settings_json->>'address', '') AS school_address,
+                  NULLIF(ss.settings_json->>'phone', '') AS school_phone
+           FROM public.receipts r
+           JOIN public.fee_payments fp ON fp.id = r.payment_id AND fp.school_id = r.school_id
+           JOIN public.students st ON st.id = fp.student_id AND st.school_id = r.school_id
+           JOIN public.schools s ON s.id = r.school_id
+           LEFT JOIN public.school_settings ss ON ss.school_id = r.school_id
+           WHERE r.school_id = $1
+             AND (r.id::text = $2 OR r.payment_id::text = $2 OR r.receipt_number = $2)
+           LIMIT 1`,
+          [actor.schoolId, lookup]
+        );
 
-    if (receiptRes.rowCount === 0) {
-      throw new DomainError({
-        code: ERROR_CODES.RESOURCE_NOT_FOUND,
-        message: 'Official receipt not found.',
-        httpStatus: 404,
-      });
-    }
+        const found = receiptRes.rows[0];
+        if (!found) {
+          throw new DomainError({
+            code: ERROR_CODES.RESOURCE_NOT_FOUND,
+            message: 'Official receipt not found.',
+            httpStatus: 404,
+          });
+        }
 
-    const row = receiptRes.rows[0];
-    if (isAdminPortalRole(actor.activeRole)) {
-      requirePermission(actor, 'finance.read');
-    } else {
-      assertStudentScopeAccess(actor, row.student_id, 'fees_only');
-    }
+        assertStudentFinanceAccess(actor, found.student_id);
 
-    const allocRes = await dbQuery<{
-      student_fee_id: string;
-      allocated_paise: string | number;
-      description_snapshot: string;
-      period_key: string;
-      month_label: string | null;
-    }>(
-      `SELECT pa.student_fee_id,
-              pa.allocated_paise,
-              sf.description_snapshot,
-              sf.period_key,
-              sf.month_label
-       FROM public.payment_allocations pa
-       JOIN public.student_fees sf ON sf.id = pa.student_fee_id AND sf.school_id = pa.school_id
-       WHERE pa.school_id = $1 AND pa.payment_id = $2
-       ORDER BY sf.due_date ASC`,
-      [actor.schoolId, row.payment_id]
+        const allocRes = await client.query<{
+          student_fee_id: string;
+          allocated_paise: string | number;
+          description_snapshot: string;
+          period_key: string;
+          month_label: string | null;
+        }>(
+          `SELECT pa.student_fee_id,
+                  pa.allocated_paise,
+                  sf.description_snapshot,
+                  sf.period_key,
+                  sf.month_label
+           FROM public.payment_allocations pa
+           JOIN public.student_fees sf ON sf.id = pa.student_fee_id AND sf.school_id = pa.school_id
+           WHERE pa.school_id = $1 AND pa.payment_id = $2
+           ORDER BY sf.due_date ASC`,
+          [actor.schoolId, found.payment_id]
+        );
+
+        return { row: found, allocRows: allocRes.rows };
+      }
     );
 
     return jsonOk(
@@ -129,7 +130,7 @@ export async function GET(
         collectionDate: row.collection_date,
         amountPaise: Number(row.amount_paise || 0),
         remarks: row.remarks,
-        razorpayPaymentId: row.razorpay_payment_id,
+        razorpayPaymentId: row.provider_payment_id,
         school: {
           name: row.school_name,
           code: row.school_code,
@@ -142,7 +143,7 @@ export async function GET(
           admissionNumber: row.admission_number,
           fullName: `${row.first_name} ${row.last_name}`.trim(),
         },
-        allocations: allocRes.rows.map((a) => ({
+        allocations: allocRows.map((a) => ({
           studentFeeId: a.student_fee_id,
           description: a.description_snapshot,
           periodKey: a.period_key,

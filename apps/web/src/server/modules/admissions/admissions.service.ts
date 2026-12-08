@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { ERROR_CODES } from '@sdicusasa/shared';
 import { type AuthenticatedActor, hashToken, resolveDefaultSchool } from '../../auth/auth.service';
 import { requirePermission } from '../../auth/guards';
-import { isSupabaseAuthConfigured } from '../../config/env';
+import { assertAuthRuntimeConfigured, isSupabaseAuthConfigured } from '../../config/env';
 import {
   claimIdempotencyKey,
   completeIdempotencyKey,
@@ -14,6 +14,7 @@ import {
 } from '../../db/pool';
 import { createSupabaseAdminClient } from '../../integrations/supabase';
 import { DomainError } from '../../observability/http';
+import { verifyAdmissionUploadToken } from '../media/media.service';
 
 export interface SubmitAdmissionParams {
   schoolCode?: string;
@@ -46,6 +47,7 @@ export interface SubmitAdmissionParams {
   transferCertificateNumber?: string;
   notes?: string;
   documentAssetIds?: string[];
+  documentUploadTokens?: Record<string, string>;
   clientIp: string;
   requestId: string;
 }
@@ -142,20 +144,41 @@ export async function submitPublicAdmission(params: SubmitAdmissionParams) {
     );
     const admissionId = admRes.rows[0]!.id;
 
-    // Attach only verified uploaded admission documents (MEDIA-04)
+    // Attach only verified, unlinked uploaded admission documents (MEDIA-04)
     if (params.documentAssetIds && params.documentAssetIds.length > 0) {
+      const seenAssetIds = new Set<string>();
       for (const assetId of params.documentAssetIds) {
-        const assetCheck = await client.query<{ id: string }>(
-          `SELECT id FROM public.media_assets
-           WHERE id = $1 AND school_id = $2 AND purpose = 'admission_document' AND status = 'verified'
+        if (seenAssetIds.has(assetId)) continue;
+        seenAssetIds.add(assetId);
+
+        const assetCheck = await client.query<{ id: string; school_id: string; public_id: string }>(
+          `SELECT m.id, m.school_id, m.public_id
+           FROM public.media_assets m
+           WHERE m.id = $1
+             AND m.school_id = $2
+             AND m.purpose = 'admission_document'
+             AND m.status = 'verified'
+             AND NOT EXISTS (
+               SELECT 1 FROM public.admission_documents ad WHERE ad.media_asset_id = m.id
+             )
+           FOR UPDATE OF m
            LIMIT 1`,
           [assetId, school.id]
         );
-        if (assetCheck.rowCount === 0) {
+        const verifiedAsset = assetCheck.rows[0];
+        if (!verifiedAsset) {
           throw new DomainError({
             code: ERROR_CODES.UPLOAD_REJECTED,
-            message: 'One or more admission documents could not be verified.',
+            message: 'One or more admission documents could not be verified or were already attached.',
             httpStatus: 422,
+          });
+        }
+        const docToken = params.documentUploadTokens?.[assetId];
+        if (docToken) {
+          verifyAdmissionUploadToken(docToken, {
+            assetId: verifiedAsset.id,
+            schoolId: verifiedAsset.school_id,
+            publicId: verifiedAsset.public_id,
           });
         }
         await client.query(
@@ -400,7 +423,8 @@ export async function provisionAuthProfileIfNeeded(params: {
   let userId = existingProfile.rows[0]?.id;
 
   if (!userId) {
-    if (isSupabaseAuthConfigured()) {
+    const authMode = assertAuthRuntimeConfigured();
+    if (authMode === 'supabase' && isSupabaseAuthConfigured()) {
       const admin = createSupabaseAdminClient();
       if (!admin) {
         throw new Error('Supabase admin client unavailable');

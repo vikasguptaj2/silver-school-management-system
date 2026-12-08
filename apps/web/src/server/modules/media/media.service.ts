@@ -1,18 +1,77 @@
 import crypto from 'node:crypto';
 import { ERROR_CODES } from '@sdicusasa/shared';
 import { type AuthenticatedActor } from '../../auth/auth.service';
-import { assertStudentScopeAccess, requirePermission } from '../../auth/guards';
-import { isCloudinaryConfigured } from '../../config/env';
+import {
+  assertStudentAcademicAccess,
+  assertStudentDocumentAccess,
+  hasPermission,
+  requireAnyPermission,
+  requirePermission,
+} from '../../authorization';
+import { getCookieSecret } from '../../config/env';
 import { dbQuery, enforceRateLimit, withTransaction, writeAuditLog } from '../../db/pool';
 import {
   destroyCloudinaryAsset,
   generateProtectedDeliveryUrl,
+  getUploadPolicyRule,
   type MediaPurpose,
   signCloudinaryUpload,
   validateUploadPolicy,
   verifyUploadedResource,
 } from '../../integrations/cloudinary';
 import { DomainError } from '../../observability/http';
+
+export function signAdmissionUploadToken(params: {
+  assetId: string;
+  schoolId: string;
+  publicId: string;
+  ttlSeconds?: number;
+}): string {
+  const exp = Math.floor(Date.now() / 1000) + (params.ttlSeconds ?? 3600);
+  const payload = `admission-upload:${params.assetId}:${params.schoolId}:${params.publicId}:${exp}`;
+  const sig = crypto.createHmac('sha256', getCookieSecret()).update(payload).digest('base64url');
+  return `${exp}.${sig}`;
+}
+
+export function verifyAdmissionUploadToken(
+  token: string | undefined,
+  expected: { assetId: string; schoolId: string; publicId: string }
+): void {
+  if (!token) {
+    throw new DomainError({
+      code: ERROR_CODES.ACCESS_DENIED,
+      message: 'Valid upload authorization token is required.',
+      httpStatus: 403,
+    });
+  }
+  const parts = token.split('.');
+  if (parts.length !== 2) {
+    throw new DomainError({
+      code: ERROR_CODES.ACCESS_DENIED,
+      message: 'Malformed upload authorization token.',
+      httpStatus: 403,
+    });
+  }
+  const exp = Number(parts[0]);
+  if (!Number.isInteger(exp) || exp < Math.floor(Date.now() / 1000)) {
+    throw new DomainError({
+      code: ERROR_CODES.SESSION_EXPIRED,
+      message: 'Upload authorization token has expired. Please upload the document again.',
+      httpStatus: 401,
+    });
+  }
+  const payload = `admission-upload:${expected.assetId}:${expected.schoolId}:${expected.publicId}:${exp}`;
+  const expectedSig = crypto.createHmac('sha256', getCookieSecret()).update(payload).digest('base64url');
+  const providedBuf = Buffer.from(parts[1]!, 'utf8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+  if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+    throw new DomainError({
+      code: ERROR_CODES.ACCESS_DENIED,
+      message: 'Invalid upload authorization token.',
+      httpStatus: 403,
+    });
+  }
+}
 
 export async function signUploadRequest(params: {
   actor: AuthenticatedActor | null;
@@ -63,8 +122,22 @@ export async function signUploadRequest(params: {
           httpStatus: 403,
         });
       }
+      if (params.ownerId) {
+        await assertStudentAcademicAccess(params.actor, params.ownerId);
+      }
     }
   }
+
+  const effectiveOwnerType =
+    params.ownerType ??
+    (params.purpose === 'homework_submission' && params.actor?.activeRole === 'student' && params.actor.studentId
+      ? 'student'
+      : undefined);
+  const effectiveOwnerId =
+    params.ownerId ??
+    (params.purpose === 'homework_submission' && params.actor?.activeRole === 'student'
+      ? (params.actor.studentId ?? undefined)
+      : undefined);
 
   const policy = validateUploadPolicy(params.purpose, params.mimeType, params.bytes);
   const assetId = crypto.randomUUID();
@@ -88,12 +161,22 @@ export async function signUploadRequest(params: {
       policy.resourceType,
       policy.ext,
       params.bytes,
-      params.ownerType ?? null,
-      params.ownerId ?? null,
+      effectiveOwnerType ?? null,
+      effectiveOwnerId ?? null,
       params.actor?.userId ?? null,
       JSON.stringify({ originalFileName: params.fileName.replace(/[^\w.\- ]+/g, '_').slice(0, 120) }),
     ]
   );
+
+  const uploadToken =
+    params.purpose === 'admission_document'
+      ? signAdmissionUploadToken({
+          assetId,
+          schoolId: params.schoolId,
+          publicId: signed.fullPublicId,
+          ttlSeconds: 3600,
+        })
+      : undefined;
 
   return {
     assetId,
@@ -101,6 +184,7 @@ export async function signUploadRequest(params: {
     resourceType: policy.resourceType,
     maxBytes: policy.maxBytes,
     allowedFormats: policy.formats,
+    ...(uploadToken ? { uploadToken } : {}),
   };
 }
 
@@ -115,6 +199,7 @@ export async function finalizeUploadedAsset(params: {
   width?: number;
   height?: number;
   secureUrl: string;
+  uploadToken?: string;
   requestId: string;
 }) {
   const assetRes = await dbQuery<{
@@ -124,9 +209,11 @@ export async function finalizeUploadedAsset(params: {
     delivery_mode: 'public' | 'authenticated';
     uploaded_by: string | null;
     purpose: MediaPurpose;
+    resource_type: 'image' | 'raw' | 'video';
+    format: string;
     status: string;
   }>(
-    `SELECT id, school_id, public_id, delivery_mode, uploaded_by, purpose, status
+    `SELECT id, school_id, public_id, delivery_mode, uploaded_by, purpose, resource_type, format, status
      FROM public.media_assets
      WHERE id = $1 AND school_id = $2
      LIMIT 1`,
@@ -142,11 +229,38 @@ export async function finalizeUploadedAsset(params: {
     });
   }
 
-  if (asset.uploaded_by && params.actor?.userId !== asset.uploaded_by) {
-    if (!params.actor) {
+  if (asset.status !== 'pending') {
+    throw new DomainError({
+      code: ERROR_CODES.VERSION_CONFLICT,
+      message: 'Media asset is no longer pending verification.',
+      httpStatus: 409,
+    });
+  }
+
+  if (!params.actor) {
+    if (asset.purpose !== 'admission_document' || asset.uploaded_by !== null) {
       throw new DomainError({ code: ERROR_CODES.AUTH_REQUIRED, message: 'Authentication required.', httpStatus: 401 });
     }
-    requirePermission(params.actor, 'content.manage');
+    verifyAdmissionUploadToken(params.uploadToken, {
+      assetId: asset.id,
+      schoolId: asset.school_id,
+      publicId: asset.public_id,
+    });
+  } else if (asset.uploaded_by && params.actor.userId !== asset.uploaded_by) {
+    requirePermission(
+      params.actor,
+      asset.purpose === 'admission_document' ? 'admissions.manage' : 'content.manage'
+    );
+  } else if (!asset.uploaded_by) {
+    if (asset.purpose !== 'admission_document') {
+      requirePermission(params.actor, 'content.manage');
+    } else if (!hasPermission(params.actor, 'admissions.manage')) {
+      verifyAdmissionUploadToken(params.uploadToken, {
+        assetId: asset.id,
+        schoolId: asset.school_id,
+        publicId: asset.public_id,
+      });
+    }
   }
 
   if (asset.public_id !== params.publicId) {
@@ -157,42 +271,79 @@ export async function finalizeUploadedAsset(params: {
     });
   }
 
-  let verifiedMeta = {
-    bytes: params.bytes,
-    format: params.format,
-    width: params.width,
-    height: params.height,
-    secureUrl: params.secureUrl,
-  };
-
-  if (isCloudinaryConfigured()) {
-    const cloudInfo = await verifyUploadedResource(asset.public_id, params.resourceType, asset.delivery_mode);
-    verifiedMeta = {
-      bytes: cloudInfo.bytes,
-      format: cloudInfo.format,
-      width: cloudInfo.width,
-      height: cloudInfo.height,
-      secureUrl: cloudInfo.secureUrl,
-    };
+  if (params.resourceType !== asset.resource_type) {
+    throw new DomainError({
+      code: ERROR_CODES.UPLOAD_REJECTED,
+      message: 'Uploaded resource type does not match signed upload policy.',
+      httpStatus: 422,
+    });
   }
 
-  const storedUrl = asset.delivery_mode === 'public' ? verifiedMeta.secureUrl : null;
+  const rule = getUploadPolicyRule(asset.purpose);
+  // Fail closed: always verify with authoritative Cloudinary resource metadata
+  const cloudInfo = await verifyUploadedResource(asset.public_id, asset.resource_type, asset.delivery_mode);
 
-  await dbQuery(
+  if (!Number.isFinite(cloudInfo.bytes) || cloudInfo.bytes <= 0) {
+    throw new DomainError({
+      code: ERROR_CODES.UPLOAD_REJECTED,
+      message: 'Uploaded asset is empty or failed Cloudinary verification.',
+      httpStatus: 422,
+    });
+  }
+  if (cloudInfo.bytes > rule.maxBytes) {
+    throw new DomainError({
+      code: ERROR_CODES.FILE_TOO_LARGE,
+      message: `Uploaded file exceeds maximum allowed size of ${Math.round(rule.maxBytes / (1024 * 1024))}MB.`,
+      httpStatus: 413,
+    });
+  }
+
+  const cloudFormat = cloudInfo.format.trim().toLowerCase();
+  const effectiveFormat = (cloudFormat || asset.format || '').toLowerCase();
+  if (asset.resource_type === 'image') {
+    if (!cloudFormat || !(rule.formats as readonly string[]).includes(cloudFormat)) {
+      throw new DomainError({
+        code: ERROR_CODES.UPLOAD_REJECTED,
+        message: `Uploaded image format (${cloudFormat || 'unknown'}) is not permitted for ${asset.purpose}.`,
+        httpStatus: 422,
+      });
+    }
+  } else if (
+    !(rule.formats as readonly string[]).includes(effectiveFormat) ||
+    (cloudFormat && !(rule.formats as readonly string[]).includes(cloudFormat))
+  ) {
+    throw new DomainError({
+      code: ERROR_CODES.UPLOAD_REJECTED,
+      message: `Uploaded file format (${effectiveFormat || 'unknown'}) is not permitted for ${asset.purpose}.`,
+      httpStatus: 422,
+    });
+  }
+
+  const storedUrl = asset.delivery_mode === 'public' ? cloudInfo.secureUrl : null;
+
+  const updateRes = await dbQuery(
     `UPDATE public.media_assets
      SET resource_type = $3, format = $4, bytes = $5, width = $6, height = $7, secure_url = $8, status = 'verified', updated_at = now()
-     WHERE id = $1 AND school_id = $2`,
+     WHERE id = $1 AND school_id = $2 AND status = 'pending'`,
     [
       asset.id,
       asset.school_id,
-      params.resourceType,
-      verifiedMeta.format,
-      verifiedMeta.bytes,
-      verifiedMeta.width ?? null,
-      verifiedMeta.height ?? null,
+      asset.resource_type,
+      effectiveFormat,
+      cloudInfo.bytes,
+      cloudInfo.width ?? null,
+      cloudInfo.height ?? null,
       storedUrl,
     ]
   );
+
+  if ((updateRes.rowCount ?? 0) === 0) {
+    throw new DomainError({
+      code: ERROR_CODES.VERSION_CONFLICT,
+      message: 'Media asset was already finalized concurrently.',
+      httpStatus: 409,
+    });
+  }
 
   return {
     id: asset.id,
@@ -257,24 +408,27 @@ export async function authorizeAssetDownload(params: {
     });
   }
 
-  const isPrivileged =
+  const isSuperOrUploader =
     params.actor.permissions.has('*') ||
-    params.actor.permissions.has('admissions.manage') ||
-    params.actor.permissions.has('students.read') ||
-    params.actor.permissions.has('content.manage') ||
-    params.actor.userId === asset.uploaded_by;
+    (asset.uploaded_by !== null && params.actor.userId === asset.uploaded_by);
 
-  if (!isPrivileged) {
+  if (!isSuperOrUploader) {
     if (asset.owner_type === 'student' && asset.owner_id) {
-      assertStudentScopeAccess(params.actor, asset.owner_id);
+      await assertStudentDocumentAccess(params.actor, asset.owner_id, asset.purpose);
+    } else if (asset.purpose === 'admission_document') {
+      requirePermission(params.actor, 'admissions.manage');
+    } else if (asset.purpose === 'student_photo' || asset.purpose === 'certificate') {
+      requireAnyPermission(params.actor, ['students.read', 'students.manage']);
+    } else if (asset.purpose === 'report_card') {
+      requirePermission(params.actor, 'exams.manage');
+    } else if (asset.purpose === 'homework_submission') {
+      if (params.actor.activeRole !== 'teacher') {
+        requirePermission(params.actor, 'academics.manage');
+      }
     } else if (asset.purpose === 'homework_attachment' || asset.purpose === 'teacher_photo') {
       // School member read check already verified by actor.schoolId === asset.school_id
     } else {
-      throw new DomainError({
-        code: ERROR_CODES.ACCESS_DENIED,
-        message: 'You are not authorized to access this protected document.',
-        httpStatus: 403,
-      });
+      requirePermission(params.actor, 'content.manage');
     }
   }
 
@@ -301,8 +455,9 @@ export async function deleteMediaAsset(params: {
     public_id: string;
     resource_type: 'image' | 'raw' | 'video';
     delivery_mode: 'public' | 'authenticated';
+    status: string;
   }>(
-    `SELECT id, public_id, resource_type, delivery_mode
+    `SELECT id, public_id, resource_type, delivery_mode, status
      FROM public.media_assets
      WHERE id = $1 AND school_id = $2 AND status <> 'deleted'
      LIMIT 1`,
@@ -314,7 +469,9 @@ export async function deleteMediaAsset(params: {
     throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Media asset not found.', httpStatus: 404 });
   }
 
-  await destroyCloudinaryAsset(asset.public_id, asset.resource_type, asset.delivery_mode);
+  if (asset.status === 'verified') {
+    await destroyCloudinaryAsset(asset.public_id, asset.resource_type, asset.delivery_mode);
+  }
 
   await withTransaction(async (client) => {
     await client.query(`UPDATE public.media_assets SET status = 'deleted', updated_at = now() WHERE id = $1`, [asset.id]);

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { PortalLayout } from '../../components/layouts/PortalLayout';
 import { StatCard } from '../../components/ui/StatCard';
@@ -59,6 +59,7 @@ export default function StudentDashboardPage() {
   } | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const dataGenRef = useRef(0);
 
   useEffect(() => {
     if (!user) return;
@@ -107,6 +108,7 @@ export default function StudentDashboardPage() {
 
   useEffect(() => {
     if (!targetStudentId) return;
+    const gen = ++dataGenRef.current;
     const controller = new AbortController();
 
     async function loadStudentData() {
@@ -114,6 +116,7 @@ export default function StudentDashboardPage() {
       setLoadError(null);
       try {
         const histRes = await api.students.getHistory(targetStudentId, controller.signal);
+        if (gen !== dataGenRef.current || controller.signal.aborted) return;
         const histData = histRes.data as { student?: StudentProfileSummary; enrollments?: EnrollmentItem[] };
         if (histData?.student) setStudent(histData.student);
         const enrList = histData?.enrollments || [];
@@ -130,26 +133,45 @@ export default function StudentDashboardPage() {
           setSelectedSessionId(activeSession);
         }
 
-        const [attRes, repRes, feeRes] = await Promise.all([
+        const [attRes, repRes, feeRes] = await Promise.allSettled([
           api.attendance.getSummary(targetStudentId, activeSession || undefined, controller.signal),
           api.results.getReportCards(targetStudentId, activeSession || undefined, controller.signal),
           api.fees.getStudentStatement(targetStudentId, activeSession || undefined, controller.signal),
         ]);
 
-        if (attRes.data) setAttendanceSummary(attRes.data);
-        if (Array.isArray(repRes.data) && repRes.data.length > 0) {
-          setLatestReportCard(repRes.data[0]);
+        if (gen !== dataGenRef.current || controller.signal.aborted) return;
+
+        if (attRes.status === 'fulfilled' && attRes.value.data) {
+          setAttendanceSummary(attRes.value.data);
+        } else {
+          setAttendanceSummary(null);
+        }
+        if (repRes.status === 'fulfilled' && Array.isArray(repRes.value.data) && repRes.value.data.length > 0) {
+          setLatestReportCard(repRes.value.data[0]);
         } else {
           setLatestReportCard(null);
         }
-        if (feeRes.data?.summary) {
-          setFeeSummary(feeRes.data.summary);
+        if (feeRes.status === 'fulfilled' && feeRes.value.data?.summary) {
+          setFeeSummary(feeRes.value.data.summary);
+        } else {
+          setFeeSummary(null);
+        }
+
+        const unexpectedFailures = [attRes, repRes, feeRes].filter(
+          (r): r is PromiseRejectedResult =>
+            r.status === 'rejected' &&
+            (r.reason as { name?: string })?.name !== 'AbortError' &&
+            (r.reason as { status?: number })?.status !== 403
+        );
+        if (unexpectedFailures.length === 3) {
+          const err = unexpectedFailures[0]?.reason;
+          setLoadError(err instanceof Error ? err.message : 'Unable to load student academic records.');
         }
       } catch (err: unknown) {
-        if ((err as Error)?.name === 'AbortError') return;
+        if ((err as Error)?.name === 'AbortError' || gen !== dataGenRef.current) return;
         setLoadError(err instanceof Error ? err.message : 'Unable to load student academic records.');
       } finally {
-        if (!controller.signal.aborted) setIsLoading(false);
+        if (gen === dataGenRef.current && !controller.signal.aborted) setIsLoading(false);
       }
     }
 

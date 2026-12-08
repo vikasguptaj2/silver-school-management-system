@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
@@ -22,34 +22,46 @@ export default function TeacherResultsPage() {
   const [isSaving, setIsSaving] = useState(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const subjectGenRef = useRef(0);
+  const rosterGenRef = useRef(0);
 
   // 1. Load active exams
   useEffect(() => {
+    const controller = new AbortController();
     async function loadExams() {
       setIsLoading(true);
+      setErrorMsg(null);
       try {
-        const res = await api.results.getExams();
+        const res = await api.results.getExams(undefined, controller.signal);
+        if (controller.signal.aborted) return;
         if (res.data && res.data.length > 0) {
           setExams(res.data);
           setSelectedExamId(res.data[0].id);
         }
-      } catch (err) {
-        console.error('Failed to load exams', err);
+      } catch (err: unknown) {
+        if ((err as Error)?.name !== 'AbortError') {
+          setErrorMsg(err instanceof Error ? err.message : 'Failed to load exams.');
+        }
       } finally {
-        setIsLoading(false);
+        if (!controller.signal.aborted) setIsLoading(false);
       }
     }
-    loadExams();
+    void loadExams();
+    return () => controller.abort();
   }, []);
 
   // 2. Load teacher's assigned exam subjects for the selected exam
   useEffect(() => {
     if (!selectedExamId) return;
+    const gen = ++subjectGenRef.current;
+    const controller = new AbortController();
 
     async function loadAssignedExamSubjects() {
       setIsLoading(true);
+      setErrorMsg(null);
       try {
-        const res = await api.results.getSubjects(selectedExamId);
+        const res = await api.results.getSubjects(selectedExamId, controller.signal);
+        if (gen !== subjectGenRef.current || controller.signal.aborted) return;
         if (res.data && res.data.length > 0) {
           setExamSubjects(res.data);
           setSelectedExamSubId(res.data[0].id);
@@ -57,23 +69,30 @@ export default function TeacherResultsPage() {
           setExamSubjects([]);
           setSelectedExamSubId('');
         }
-      } catch (err) {
-        console.error('Failed to load exam subjects', err);
+      } catch (err: unknown) {
+        if ((err as Error)?.name !== 'AbortError' && gen === subjectGenRef.current) {
+          setErrorMsg(err instanceof Error ? err.message : 'Failed to load assigned exam subjects.');
+        }
       } finally {
-        setIsLoading(false);
+        if (gen === subjectGenRef.current && !controller.signal.aborted) setIsLoading(false);
       }
     }
-    loadAssignedExamSubjects();
+    void loadAssignedExamSubjects();
+    return () => controller.abort();
   }, [selectedExamId]);
 
   const currentExamSub = examSubjects.find((s) => s.id === selectedExamSubId) || null;
 
   // 3. Load enrolled students and existing marks for this exam subject
   useEffect(() => {
-    if (!currentExamSub) {
+    if (!selectedExamSubId) {
       setStudents([]);
+      setMarksMap({});
+      setRemarksMap({});
       return;
     }
+    const gen = ++rosterGenRef.current;
+    const controller = new AbortController();
 
     async function loadStudentsAndMarks() {
       setIsLoading(true);
@@ -81,7 +100,8 @@ export default function TeacherResultsPage() {
       setErrorMsg(null);
 
       try {
-        const res = await api.results.getSubjectRoster(currentExamSub.id);
+        const res = await api.results.getSubjectRoster(selectedExamSubId, undefined, controller.signal);
+        if (gen !== rosterGenRef.current || controller.signal.aborted) return;
         const roster = res.data?.roster || [];
         setStudents(roster);
 
@@ -98,14 +118,16 @@ export default function TeacherResultsPage() {
 
         setMarksMap(existingMarks);
         setRemarksMap(existingRemarks);
-      } catch (err: any) {
-        setErrorMsg(err?.message || 'Failed to load enrolled students and marks.');
+      } catch (err: unknown) {
+        if ((err as Error)?.name === 'AbortError' || gen !== rosterGenRef.current) return;
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to load enrolled students and marks.');
       } finally {
-        setIsLoading(false);
+        if (gen === rosterGenRef.current && !controller.signal.aborted) setIsLoading(false);
       }
     }
 
-    loadStudentsAndMarks();
+    void loadStudentsAndMarks();
+    return () => controller.abort();
   }, [selectedExamSubId]);
 
   const handleMarkChange = (studentId: string, val: string) => {

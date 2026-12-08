@@ -12,6 +12,9 @@ if (/supabase\.co/i.test(databaseUrl) && process.env.ALLOW_REMOTE_SUPABASE_TEST 
 }
 
 const SCHOOL_A = '11111111-1111-1111-1111-111111111111';
+const USER_ACC_A = 'aaaaaaaa-0001-0001-0001-000000000002';
+const USER_EXAM_A = 'aaaaaaaa-0001-0001-0001-000000000003';
+const USER_ADM_OFF_A = 'aaaaaaaa-0001-0001-0001-000000000004';
 const USER_STU_1 = 'aaaaaaaa-0001-0001-0001-000000000007';
 const USER_TEACH_2 = 'aaaaaaaa-0001-0001-0001-000000000006';
 const USER_GUARD_1 = 'aaaaaaaa-0001-0001-0001-000000000010';
@@ -112,6 +115,62 @@ async function main() {
     const r2 = await client.query(`SELECT public.app_next_sequence_number($1, 'receipt', 'TEST-RCPT-') AS v`, [SCHOOL_A]);
     assert(r1.rows[0].v !== r2.rows[0].v, 'Sequence returned duplicate receipt number');
     console.log('  PASS: Atomic sequence generation verified');
+
+    // 8. Least-privilege domain separation via RLS (accountant, exam_officer, admission_officer)
+    await runAs(client, 'authenticated', USER_ACC_A, async (c) => {
+      const fees = await c.query(`SELECT count(*)::int AS cnt FROM public.student_fees`);
+      assert(Number(fees.rows[0]?.cnt ?? 0) > 0, 'Accountant could not read student_fees');
+      const stu = await c.query(`SELECT count(*)::int AS cnt FROM public.students`);
+      const marks = await c.query(`SELECT count(*)::int AS cnt FROM public.student_marks`);
+      const att = await c.query(`SELECT count(*)::int AS cnt FROM public.attendance`);
+      const adm = await c.query(`SELECT count(*)::int AS cnt FROM public.admissions`);
+      const logs = await c.query(`SELECT count(*)::int AS cnt FROM public.audit_logs`);
+      assert(Number(stu.rows[0]?.cnt ?? 0) === 0, 'Accountant read students PII via RLS');
+      assert(Number(marks.rows[0]?.cnt ?? 0) === 0, 'Accountant read exam marks via RLS');
+      assert(Number(att.rows[0]?.cnt ?? 0) === 0, 'Accountant read attendance via RLS');
+      assert(Number(adm.rows[0]?.cnt ?? 0) === 0, 'Accountant read admissions via RLS');
+      assert(Number(logs.rows[0]?.cnt ?? 0) === 0, 'Accountant read audit logs via RLS');
+    });
+
+    await runAs(client, 'authenticated', USER_EXAM_A, async (c) => {
+      const marks = await c.query(`SELECT count(*)::int AS cnt FROM public.student_marks`);
+      assert(Number(marks.rows[0]?.cnt ?? 0) > 0, 'Exam officer could not read student_marks');
+      const fees = await c.query(`SELECT count(*)::int AS cnt FROM public.student_fees`);
+      const pay = await c.query(`SELECT count(*)::int AS cnt FROM public.fee_payments`);
+      const adm = await c.query(`SELECT count(*)::int AS cnt FROM public.admissions`);
+      const logs = await c.query(`SELECT count(*)::int AS cnt FROM public.audit_logs`);
+      assert(Number(fees.rows[0]?.cnt ?? 0) === 0, 'Exam officer read student_fees via RLS');
+      assert(Number(pay.rows[0]?.cnt ?? 0) === 0, 'Exam officer read fee_payments via RLS');
+      assert(Number(adm.rows[0]?.cnt ?? 0) === 0, 'Exam officer read admissions via RLS');
+      assert(Number(logs.rows[0]?.cnt ?? 0) === 0, 'Exam officer read audit logs via RLS');
+    });
+
+    await runAs(client, 'authenticated', USER_ADM_OFF_A, async (c) => {
+      const stu = await c.query(`SELECT count(*)::int AS cnt FROM public.students`);
+      assert(Number(stu.rows[0]?.cnt ?? 0) > 0, 'Admission officer could not read students');
+      const fees = await c.query(`SELECT count(*)::int AS cnt FROM public.student_fees`);
+      const pay = await c.query(`SELECT count(*)::int AS cnt FROM public.fee_payments`);
+      const logs = await c.query(`SELECT count(*)::int AS cnt FROM public.audit_logs`);
+      assert(Number(fees.rows[0]?.cnt ?? 0) === 0, 'Admission officer read student_fees via RLS');
+      assert(Number(pay.rows[0]?.cnt ?? 0) === 0, 'Admission officer read fee_payments via RLS');
+      assert(Number(logs.rows[0]?.cnt ?? 0) === 0, 'Admission officer read audit logs via RLS');
+    });
+    console.log('  PASS: Least-privilege separation for accountant, exam_officer, and admission_officer');
+
+    // 9. Prevent direct authenticated client writes to user_sessions active_role
+    await runAs(client, 'authenticated', USER_STU_1, async (c) => {
+      let writeBlocked = false;
+      await c.query('SAVEPOINT sp_user_session_write');
+      try {
+        await c.query(`UPDATE public.user_sessions SET active_role = 'owner' WHERE user_id = $1`, [USER_STU_1]);
+      } catch {
+        writeBlocked = true;
+      } finally {
+        await c.query('ROLLBACK TO SAVEPOINT sp_user_session_write');
+      }
+      assert(writeBlocked, 'Authenticated user was able to UPDATE public.user_sessions');
+    });
+    console.log('  PASS: Direct authenticated mutation of user_sessions blocked');
 
     console.log('\nAll PostgreSQL SMS 2.0 security & integrity checks passed!');
   } finally {

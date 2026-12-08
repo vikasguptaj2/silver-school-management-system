@@ -38,6 +38,7 @@ export function PortalHeader({ title, subtitle, role, onToggleSidebar }: PortalH
   const [pwdError, setPwdError] = useState<string | null>(null);
   const [pwdSuccess, setPwdSuccess] = useState<string | null>(null);
   const [isSwitchingRole, setIsSwitchingRole] = useState(false);
+  const [roleSwitchError, setRoleSwitchError] = useState<string | null>(null);
 
   const roleBadges = {
     admin: { label: ROLE_LABELS[user?.activeRole || 'admin'] || 'Administrator', variant: 'danger' as const },
@@ -49,8 +50,11 @@ export function PortalHeader({ title, subtitle, role, onToggleSidebar }: PortalH
   const handleRoleChange = async (nextRole: string) => {
     if (!nextRole || nextRole === user?.activeRole) return;
     setIsSwitchingRole(true);
+    setRoleSwitchError(null);
     try {
       await switchRole(nextRole);
+    } catch (err: unknown) {
+      setRoleSwitchError(err instanceof Error ? err.message : 'Unable to switch active role.');
     } finally {
       setIsSwitchingRole(false);
     }
@@ -170,6 +174,22 @@ export function PortalHeader({ title, subtitle, role, onToggleSidebar }: PortalH
           </div>
         </div>
       </header>
+
+      {roleSwitchError && (
+        <div className="bg-rose-50 border-b border-rose-200 px-4 sm:px-6 py-2 text-xs font-semibold text-rose-700 flex items-center justify-between gap-2 no-print print:hidden">
+          <span className="flex items-center gap-1.5">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            {roleSwitchError}
+          </span>
+          <button
+            type="button"
+            onClick={() => setRoleSwitchError(null)}
+            className="text-rose-600 hover:text-rose-900 underline text-[11px] cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       <Modal
         isOpen={isPwdModalOpen}

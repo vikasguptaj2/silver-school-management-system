@@ -1,7 +1,7 @@
 import { ERROR_CODES } from '@sdicusasa/shared';
 import { type AuthenticatedActor, resolveDefaultSchool } from '../../auth/auth.service';
 import { assertTeacherSectionScope, hasPermission, requirePermission } from '../../auth/guards';
-import { dbQuery, withTransaction, writeAuditLog } from '../../db/pool';
+import { dbQuery, withRlsTransaction, withTransaction, writeAuditLog } from '../../db/pool';
 import { DomainError } from '../../observability/http';
 
 export async function listPublicNotices(schoolCode?: string) {
@@ -82,14 +82,18 @@ export async function listScopedNotices(actor: AuthenticatedActor, category?: st
     values.push(category);
   }
 
-  const res = await dbQuery(
-    `SELECT n.id, n.title, n.content, n.category, n.target_audience, n.is_important,
-            n.publish_date::text, n.expiry_date::text, n.status, n.created_at
-     FROM public.notices n
-     WHERE ${conditions.join(' AND ')}
-     ORDER BY n.is_important DESC, n.publish_date DESC, n.created_at DESC
-     LIMIT 100`,
-    values
+  const res = await withRlsTransaction(
+    { userId: actor.userId, role: 'authenticated' },
+    (client) =>
+      client.query(
+        `SELECT n.id, n.title, n.content, n.category, n.target_audience, n.is_important,
+                n.publish_date::text, n.expiry_date::text, n.status, n.created_at
+         FROM public.notices n
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY n.is_important DESC, n.publish_date DESC, n.created_at DESC
+         LIMIT 100`,
+        values
+      )
   );
 
   return res.rows;
@@ -240,25 +244,33 @@ export async function createNotice(params: {
 }
 
 export async function listMyNotifications(actor: AuthenticatedActor) {
-  const res = await dbQuery(
-    `SELECT id, title, message, type, link, is_read, read_at, created_at
-     FROM public.notifications
-     WHERE school_id = $1 AND user_id = $2
-     ORDER BY created_at DESC
-     LIMIT 50`,
-    [actor.schoolId, actor.userId]
+  const res = await withRlsTransaction(
+    { userId: actor.userId, role: 'authenticated' },
+    (client) =>
+      client.query(
+        `SELECT id, title, message, type, link, is_read, read_at, created_at
+         FROM public.notifications
+         WHERE school_id = $1 AND user_id = $2
+         ORDER BY created_at DESC
+         LIMIT 50`,
+        [actor.schoolId, actor.userId]
+      )
   );
   return res.rows;
 }
 
 export async function markMyNotificationRead(actor: AuthenticatedActor, notificationId: string) {
-  // Fixes SEC-F01 / BUG-004: Strictly scopes update to user_id = actor.userId AND school_id = actor.schoolId
-  const res = await dbQuery(
-    `UPDATE public.notifications
-     SET is_read = true, read_at = now()
-     WHERE id = $1 AND school_id = $2 AND user_id = $3
-     RETURNING id, is_read, read_at`,
-    [notificationId, actor.schoolId, actor.userId]
+  // Fixes SEC-F01 / BUG-004: Scoped via BOTH parameter predicate AND RLS policy (`notifications_owner_update`)
+  const res = await withRlsTransaction(
+    { userId: actor.userId, role: 'authenticated' },
+    (client) =>
+      client.query(
+        `UPDATE public.notifications
+         SET is_read = true, read_at = now()
+         WHERE id = $1 AND school_id = $2 AND user_id = $3
+         RETURNING id, is_read, read_at`,
+        [notificationId, actor.schoolId, actor.userId]
+      )
   );
   if (res.rowCount === 0) {
     throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Notification not found.', httpStatus: 404 });

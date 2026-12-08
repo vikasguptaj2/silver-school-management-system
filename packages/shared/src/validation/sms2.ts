@@ -73,6 +73,7 @@ export const mediaFinalizeSchema = z.object({
   width: z.number().int().positive().optional(),
   height: z.number().int().positive().optional(),
   secureUrl: z.string().url().max(700),
+  uploadToken: z.string().trim().min(16).max(512).optional(),
 });
 
 export const guardianInviteSchema = z.object({

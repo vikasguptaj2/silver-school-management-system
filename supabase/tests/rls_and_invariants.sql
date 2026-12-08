@@ -45,6 +45,33 @@ BEGIN
   IF v_student_fees_cross > 0 THEN
     RAISE EXCEPTION 'PRIVACY VIOLATION: Student 1 read Student 3 financial ledger rows (%)', v_student_fees_cross;
   END IF;
+
+  -- 4. Verify accountant cannot read student academic marks, attendance, or profiles
+  PERFORM set_config('request.jwt.claim.sub', 'aaaaaaaa-0001-0001-0001-000000000002', true);
+  IF EXISTS (SELECT 1 FROM public.student_marks)
+     OR EXISTS (SELECT 1 FROM public.attendance)
+     OR EXISTS (SELECT 1 FROM public.students)
+     OR EXISTS (SELECT 1 FROM public.audit_logs) THEN
+    RAISE EXCEPTION 'LEAST-PRIVILEGE VIOLATION: Accountant observed restricted non-finance rows';
+  END IF;
+
+  -- 5. Verify exam officer cannot read student financial ledger or audit logs
+  PERFORM set_config('request.jwt.claim.sub', 'aaaaaaaa-0001-0001-0001-000000000003', true);
+  IF EXISTS (SELECT 1 FROM public.student_fees)
+     OR EXISTS (SELECT 1 FROM public.fee_payments)
+     OR EXISTS (SELECT 1 FROM public.audit_logs) THEN
+    RAISE EXCEPTION 'LEAST-PRIVILEGE VIOLATION: Exam officer observed restricted finance or audit rows';
+  END IF;
+
+  -- 6. Verify authenticated role cannot tamper with user_sessions directly
+  PERFORM set_config('request.jwt.claim.sub', 'aaaaaaaa-0001-0001-0001-000000000007', true);
+  BEGIN
+    UPDATE public.user_sessions SET active_role = 'owner'
+    WHERE user_id = 'aaaaaaaa-0001-0001-0001-000000000007';
+    RAISE EXCEPTION 'PRIVILEGE ESCALATION: authenticated updated user_sessions';
+  EXCEPTION WHEN insufficient_privilege THEN
+    NULL;
+  END;
 END
 $$;
 

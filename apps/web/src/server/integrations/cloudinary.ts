@@ -46,6 +46,10 @@ function ensureConfigured() {
   return env;
 }
 
+export function getUploadPolicyRule(purpose: MediaPurpose) {
+  return ALLOWED_PURPOSES[purpose];
+}
+
 export function validateUploadPolicy(purpose: MediaPurpose, mimeType: string, bytes: number) {
   const rule = ALLOWED_PURPOSES[purpose];
   const ext = MIME_TO_EXT[mimeType.toLowerCase()];
@@ -150,7 +154,6 @@ export async function destroyCloudinaryAsset(
   resourceType: 'image' | 'raw' | 'video',
   deliveryMode: 'public' | 'authenticated'
 ): Promise<void> {
-  if (!isCloudinaryConfigured()) return;
   ensureConfigured();
   await cloudinary.uploader.destroy(publicId, {
     resource_type: resourceType,

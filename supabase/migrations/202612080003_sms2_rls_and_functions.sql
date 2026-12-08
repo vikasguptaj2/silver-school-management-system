@@ -334,8 +334,26 @@ REVOKE INSERT, UPDATE ON
   public.job_runs,
   public.idempotency_records,
   public.rate_limit_buckets,
-  public.payment_webhook_events
+  public.payment_webhook_events,
+  public.fee_payments,
+  public.payment_allocations,
+  public.receipts,
+  public.fee_adjustments,
+  public.refunds,
+  public.payment_intents,
+  public.payment_attempts,
+  public.cash_closings,
+  public.payment_reconciliations,
+  public.media_assets,
+  public.user_sessions,
+  public.enrollment_events,
+  public.attendance_corrections,
+  public.report_cards,
+  public.certificates,
+  public.import_jobs
 FROM authenticated;
+REVOKE INSERT, UPDATE ON public.profiles FROM authenticated;
+GRANT UPDATE (full_name, phone, avatar_asset_id, updated_at) ON public.profiles TO authenticated;
 GRANT SELECT ON public.audit_logs, public.job_runs TO authenticated;
 REVOKE DELETE ON ALL TABLES IN SCHEMA public FROM anon, authenticated;
 GRANT DELETE ON public.user_sessions TO authenticated;
@@ -414,8 +432,10 @@ CREATE POLICY role_permissions_manage ON public.role_permissions FOR ALL TO auth
   USING (app_security.has_permission(school_id, 'roles.manage'))
   WITH CHECK (app_security.has_permission(school_id, 'roles.manage'));
 
-CREATE POLICY user_sessions_self_manage ON public.user_sessions FOR ALL TO authenticated
-  USING (user_id = (SELECT auth.uid())) WITH CHECK (user_id = (SELECT auth.uid()));
+CREATE POLICY user_sessions_self_read ON public.user_sessions FOR SELECT TO authenticated
+  USING (user_id = (SELECT auth.uid()));
+CREATE POLICY user_sessions_self_delete ON public.user_sessions FOR DELETE TO authenticated
+  USING (user_id = (SELECT auth.uid()));
 
 -- Academic Catalog (Active members read; admins write)
 CREATE POLICY academic_sessions_public_read ON public.academic_sessions FOR SELECT TO anon
@@ -510,6 +530,9 @@ CREATE POLICY student_guardians_write ON public.student_guardians FOR ALL TO aut
 CREATE POLICY enrollments_read ON public.student_enrollments FOR SELECT TO authenticated
   USING (
     app_security.has_permission(school_id, 'students.read')
+    OR app_security.has_permission(school_id, 'academics.manage')
+    OR app_security.has_permission(school_id, 'exams.manage')
+    OR app_security.has_permission(school_id, 'attendance.read')
     OR app_security.is_student_owner(school_id, student_id)
     OR app_security.is_verified_guardian(school_id, student_id)
     OR app_security.is_teacher_for_section(school_id, academic_session_id, section_id)
@@ -669,11 +692,14 @@ CREATE POLICY report_cards_read ON public.report_cards FOR SELECT TO authenticat
     app_security.has_permission(school_id, 'exams.manage')
     OR (
       EXISTS (SELECT 1 FROM public.exams ex WHERE ex.id = exam_id AND ex.is_published = true)
-      AND EXISTS (
-        SELECT 1 FROM public.student_enrollments se
-        WHERE se.id = enrollment_id
-          AND (app_security.is_student_owner(school_id, se.student_id)
-            OR app_security.is_verified_guardian(school_id, se.student_id, 'academics_only'))
+      AND (
+        app_security.is_teacher_for_enrollment(school_id, enrollment_id)
+        OR EXISTS (
+          SELECT 1 FROM public.student_enrollments se
+          WHERE se.id = enrollment_id
+            AND (app_security.is_student_owner(school_id, se.student_id)
+              OR app_security.is_verified_guardian(school_id, se.student_id, 'academics_only'))
+        )
       )
     )
   );
@@ -847,7 +873,8 @@ CREATE POLICY notices_auth_read ON public.notices FOR SELECT TO authenticated
         OR (target_audience = 'students' AND app_security.is_active_member(school_id, ARRAY['student', 'guardian']::text[]))
         OR (target_audience = 'guardians' AND app_security.is_active_member(school_id, ARRAY['guardian']::text[]))
         OR (target_audience = 'class_section' AND (
-          EXISTS (
+          app_security.is_teacher_for_section(notices.school_id, notices.academic_session_id, notices.section_id)
+          OR EXISTS (
             SELECT 1 FROM public.student_enrollments se
             WHERE se.section_id = notices.section_id
               AND (app_security.is_student_owner(notices.school_id, se.student_id)
@@ -858,8 +885,22 @@ CREATE POLICY notices_auth_read ON public.notices FOR SELECT TO authenticated
     )
   );
 CREATE POLICY notices_admin_write ON public.notices FOR ALL TO authenticated
-  USING (app_security.has_permission(school_id, 'content.manage'))
-  WITH CHECK (app_security.has_permission(school_id, 'content.manage'));
+  USING (
+    app_security.has_permission(school_id, 'content.manage')
+    OR (
+      target_audience = 'class_section'
+      AND author_id = (SELECT auth.uid())
+      AND app_security.is_teacher_for_section(school_id, academic_session_id, section_id)
+    )
+  )
+  WITH CHECK (
+    app_security.has_permission(school_id, 'content.manage')
+    OR (
+      target_audience = 'class_section'
+      AND author_id = (SELECT auth.uid())
+      AND app_security.is_teacher_for_section(school_id, academic_session_id, section_id)
+    )
+  );
 
 CREATE POLICY notifications_owner_read ON public.notifications FOR SELECT TO authenticated
   USING (user_id = (SELECT auth.uid()) AND app_security.is_active_member(school_id));
@@ -907,15 +948,18 @@ CREATE POLICY media_assets_auth_read ON public.media_assets FOR SELECT TO authen
     (delivery_mode = 'public' AND status = 'verified')
     OR uploaded_by = (SELECT auth.uid())
     OR app_security.has_permission(school_id, 'content.manage')
-    OR app_security.has_permission(school_id, 'students.read')
+    OR (purpose = 'admission_document' AND app_security.has_permission(school_id, 'admissions.manage'))
+    OR (purpose IN ('student_photo', 'certificate') AND app_security.has_permission(school_id, 'students.manage'))
+    OR (purpose = 'report_card' AND app_security.has_permission(school_id, 'exams.manage'))
     OR (owner_type = 'student' AND (
       app_security.is_student_owner(school_id, owner_id)
-      OR app_security.is_verified_guardian(school_id, owner_id)
+      OR (purpose IN ('report_card', 'certificate', 'homework_submission') AND app_security.is_verified_guardian(school_id, owner_id, 'academics_only'))
+      OR (purpose IN ('student_photo', 'admission_document') AND app_security.is_verified_guardian(school_id, owner_id))
     ))
   );
 CREATE POLICY media_assets_auth_write ON public.media_assets FOR ALL TO authenticated
-  USING (uploaded_by = (SELECT auth.uid()) OR app_security.has_permission(school_id, 'content.manage'))
-  WITH CHECK (uploaded_by = (SELECT auth.uid()) OR app_security.has_permission(school_id, 'content.manage'));
+  USING (app_security.has_permission(school_id, 'content.manage'))
+  WITH CHECK (app_security.has_permission(school_id, 'content.manage'));
 
 -- Contact Inquiries & Certificates & Audit Logs
 CREATE POLICY contact_inquiries_admin ON public.contact_inquiries FOR ALL TO authenticated

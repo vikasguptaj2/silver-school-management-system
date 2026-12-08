@@ -190,7 +190,7 @@ export async function generateReport(params: {
        JOIN public.sections sec ON sec.id = se.section_id
        WHERE se.school_id = $1
          AND ($2::uuid IS NULL OR se.academic_session_id = $2::uuid)
-       ORDER BY sess.starts_on DESC, c.display_order ASC, st.first_name ASC
+       ORDER BY sess.start_date DESC, c.display_order ASC, st.first_name ASC
        LIMIT 2000`,
       [params.actor.schoolId, sessionId]
     );
@@ -237,8 +237,8 @@ export async function generateReport(params: {
        LEFT JOIN public.attendance att ON att.enrollment_id = se.id AND att.school_id = se.school_id
        WHERE se.school_id = $1
          AND ($2::uuid IS NULL OR se.academic_session_id = $2::uuid)
-       GROUP BY st.admission_number, st.first_name, st.last_name, sess.name, sess.starts_on, c.name, c.display_order, sec.name
-       ORDER BY sess.starts_on DESC, c.display_order ASC, st.first_name ASC
+       GROUP BY st.admission_number, st.first_name, st.last_name, sess.name, sess.start_date, c.name, c.display_order, sec.name
+       ORDER BY sess.start_date DESC, c.display_order ASC, st.first_name ASC
        LIMIT 2000`,
       [params.actor.schoolId, sessionId]
     );
@@ -325,17 +325,29 @@ export async function generateReport(params: {
               fp.collection_date::text,
               st.admission_number,
               trim(concat(st.first_name, ' ', st.last_name)) AS student_name,
-              sess.name AS session_name,
+              (
+                SELECT string_agg(DISTINCT sess.name, ', ' ORDER BY sess.name)
+                FROM public.payment_allocations pa
+                JOIN public.student_fees sf ON sf.id = pa.student_fee_id AND sf.school_id = pa.school_id
+                JOIN public.academic_sessions sess ON sess.id = sf.academic_session_id
+                WHERE pa.school_id = fp.school_id AND pa.payment_id = fp.id AND pa.is_reversal = false
+              ) AS session_name,
               fp.method,
               fp.amount_paise,
               fp.status,
-              fp.razorpay_payment_id
+              fp.provider_payment_id AS razorpay_payment_id
        FROM public.fee_payments fp
        JOIN public.students st ON st.id = fp.student_id AND st.school_id = fp.school_id
        LEFT JOIN public.receipts r ON r.payment_id = fp.id AND r.school_id = fp.school_id
-       LEFT JOIN public.academic_sessions sess ON sess.id = fp.academic_session_id
        WHERE fp.school_id = $1
-         AND ($2::uuid IS NULL OR fp.academic_session_id = $2::uuid)
+         AND ($2::uuid IS NULL OR EXISTS (
+           SELECT 1
+           FROM public.payment_allocations pa
+           JOIN public.student_fees sf ON sf.id = pa.student_fee_id AND sf.school_id = pa.school_id
+           WHERE pa.school_id = fp.school_id
+             AND pa.payment_id = fp.id
+             AND sf.academic_session_id = $2::uuid
+         ))
        ORDER BY fp.collection_date DESC, fp.created_at DESC
        LIMIT 2000`,
       [params.actor.schoolId, sessionId]
@@ -383,7 +395,7 @@ export async function generateReport(params: {
        LEFT JOIN public.class_offerings co ON co.id = se.class_offering_id
        LEFT JOIN public.classes c ON c.id = co.class_id
        WHERE sf.school_id = $1
-         AND sf.status IN ('pending', 'partial')
+         AND sf.status IN ('due', 'partial')
          AND (sf.amount_paise - sf.discount_paise - sf.paid_paise) > 0
          AND ($2::uuid IS NULL OR sf.academic_session_id = $2::uuid)
        ORDER BY sf.due_date ASC, st.first_name ASC

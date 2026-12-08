@@ -2,10 +2,10 @@
 node_modules/
 .pnpm-store/
 
-# Environment files
+# Environment files (never commit real secrets; preserve .env.example)
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 
 # Next.js & Deployment
 .next/
@@ -19,6 +19,12 @@ build/
 playwright-report/
 test-results/
 coverage/
+
+# Certificates, keys, local docs archives & scratch outputs
+*.pem
+*.key
+School_ERP_Production_Docs/
+scratch/
 
 # Backups & raw database dumps (never commit live school exports)
 backups/

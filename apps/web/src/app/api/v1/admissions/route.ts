@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { requireActor } from '@/server/auth/guards';
+import { camelizeRows } from '@/server/db/pool';
 import { listAdmissions, submitPublicAdmission } from '@/server/modules/admissions/admissions.service';
 import { enforceSameOriginCsrf, getClientIp, getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
@@ -35,6 +36,7 @@ const submitSchema = z.object({
   transferCertificateNumber: z.string().trim().max(100).optional(),
   notes: z.string().trim().max(2000).optional(),
   documentAssetIds: z.array(z.string().uuid()).max(10).optional(),
+  documentUploadTokens: z.record(z.string().uuid(), z.string().min(16).max(512)).optional(),
 });
 
 export async function GET(req: NextRequest) {

@@ -33,7 +33,7 @@ export interface PortalSidebarProps {
 
 export function PortalSidebar({ role, onClose }: PortalSidebarProps) {
   const pathname = usePathname();
-  const { logout, user } = useAuth();
+  const { logout, logoutError, user } = useAuth();
 
   const hasFullAdmin =
     !user ||
@@ -244,8 +244,14 @@ export function PortalSidebar({ role, onClose }: PortalSidebarProps) {
           <p className="text-xs font-bold text-white truncate">{user?.fullName || user?.email}</p>
           <p className="text-[10px] text-indigo-400 uppercase font-semibold tracking-wider">{role} Authority</p>
         </div>
+        {logoutError && (
+          <p className="mb-2 px-2 py-1.5 rounded-lg bg-rose-950/80 border border-rose-700/60 text-[11px] text-rose-200 leading-tight">
+            {logoutError}
+          </p>
+        )}
         <button
-          onClick={logout}
+          type="button"
+          onClick={() => void logout()}
           className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-bold text-rose-400 hover:text-white hover:bg-rose-600/90 border border-rose-500/20 transition-all cursor-pointer shadow-xs"
         >
           <LogOut className="w-3.5 h-3.5" />

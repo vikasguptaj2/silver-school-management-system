@@ -105,8 +105,8 @@ DECLARE
   v_sf_exam_fee uuid := 'f4000001-0000-0000-0000-000000000004';
   v_pay_cash    uuid := 'f5000001-0000-0000-0000-000000000001';
 
-  -- Periods & Gallery
-  v_period_1 uuid := 'p1000001-0000-0000-0000-000000000001';
+  -- Periods & Gallery (valid hex UUIDs only)
+  v_period_1 uuid := 'a3000001-0000-0000-0000-000000000001';
   v_album_1  uuid := 'a2000001-0000-0000-0000-000000000001';
   v_pw_hash  text := crypt('SmsLocalTest@2026!', gen_salt('bf', 10));
 BEGIN
@@ -184,8 +184,8 @@ BEGIN
   INSERT INTO public.school_memberships (school_id, user_id, role, status, permissions)
   VALUES
     (v_school_a, v_u_admin_a,   'owner',             'active', '["*"]'::jsonb),
-    (v_school_a, v_u_acc_a,     'accountant',        'active', '["finance.read","finance.manage","finance.refund","students.read"]'::jsonb),
-    (v_school_a, v_u_exam_a,    'exam_officer',      'active', '["exams.manage","academics.manage","students.read"]'::jsonb),
+    (v_school_a, v_u_acc_a,     'accountant',        'active', '["finance.read","finance.manage","finance.refund"]'::jsonb),
+    (v_school_a, v_u_exam_a,    'exam_officer',      'active', '["exams.manage","academics.manage"]'::jsonb),
     (v_school_a, v_u_adm_off_a, 'admission_officer', 'active', '["admissions.manage","students.read","students.manage"]'::jsonb),
     (v_school_a, v_u_teach_1,   'teacher',           'active', '["academics.teacher"]'::jsonb),
     (v_school_a, v_u_teach_2,   'teacher',           'active', '["academics.teacher"]'::jsonb),
@@ -449,7 +449,7 @@ BEGIN
   ON CONFLICT DO NOTHING;
 
   INSERT INTO public.gallery_albums (id, school_id, title, description, category, cover_image_url, is_published, created_by)
-  VALUES (v_album_1, v_school_a, 'Campus & Academic Life', 'Moments from classrooms, laboratories, and campus activities.', 'Campus', '/images/school-campus.png', true, v_u_admin_a)
+  VALUES (v_album_1, v_school_a, 'Campus & Academic Life', 'Moments from classrooms, laboratories, and campus activities.', 'Campus', '/images/college_image.png', true, v_u_admin_a)
   ON CONFLICT (id) DO NOTHING;
 
   INSERT INTO public.notifications (school_id, user_id, title, message, type, link)

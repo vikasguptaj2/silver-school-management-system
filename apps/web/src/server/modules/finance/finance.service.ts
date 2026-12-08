@@ -2,13 +2,14 @@ import crypto from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { ERROR_CODES } from '@sdicusasa/shared';
 import { type AuthenticatedActor } from '../../auth/auth.service';
-import { assertStudentScopeAccess, requirePermission } from '../../auth/guards';
+import { assertStudentFinanceAccess, requirePermission } from '../../authorization';
 import { isRazorpayConfigured } from '../../config/env';
 import {
   claimIdempotencyKey,
   completeIdempotencyKey,
   dbQuery,
   enqueueOutboxEvent,
+  withRlsTransaction,
   withTransaction,
   writeAuditLog,
 } from '../../db/pool';
@@ -32,42 +33,71 @@ export async function getStudentFeeStatement(params: {
   studentId: string;
   academicSessionId?: string;
 }) {
-  assertStudentScopeAccess(params.actor, params.studentId, 'fees_only');
+  await assertStudentFinanceAccess(params.actor, params.studentId);
 
-  const chargesRes = await dbQuery<{
-    id: string;
-    enrollment_id: string;
-    academic_session_id: string;
-    session_name: string;
-    category_name: string;
-    period_key: string;
-    month_label: string | null;
-    description_snapshot: string;
-    amount_paise: string;
-    discount_paise: string;
-    paid_paise: string;
-    reserved_paise: string;
-    status: string;
-    due_date: string;
-  }>(
-    `SELECT sf.id, sf.enrollment_id, sf.academic_session_id, sess.name AS session_name,
-            fc.name AS category_name, sf.period_key, sf.month_label, sf.description_snapshot,
-            sf.amount_paise::text, sf.discount_paise::text, sf.paid_paise::text, sf.reserved_paise::text,
-            sf.status, sf.due_date::text
-     FROM public.student_fees sf
-     JOIN public.academic_sessions sess ON sess.id = sf.academic_session_id
-     JOIN public.fee_categories fc ON fc.id = sf.fee_category_id
-     WHERE sf.school_id = $1 AND sf.student_id = $2
-       ${params.academicSessionId ? 'AND sf.academic_session_id = $3' : ''}
-     ORDER BY sess.start_date ASC, sf.due_date ASC`,
-    params.academicSessionId ? [params.actor.schoolId, params.studentId, params.academicSessionId] : [params.actor.schoolId, params.studentId]
+  const { chargesRows, paymentsRows } = await withRlsTransaction(
+    { userId: params.actor.userId, role: 'authenticated' },
+    async (client) => {
+      const chargesRes = await client.query<{
+        id: string;
+        enrollment_id: string;
+        academic_session_id: string;
+        session_name: string;
+        category_name: string;
+        period_key: string;
+        month_label: string | null;
+        description_snapshot: string;
+        amount_paise: string;
+        discount_paise: string;
+        paid_paise: string;
+        reserved_paise: string;
+        status: string;
+        due_date: string;
+      }>(
+        `SELECT sf.id, sf.enrollment_id, sf.academic_session_id, sess.name AS session_name,
+                fc.name AS category_name, sf.period_key, sf.month_label, sf.description_snapshot,
+                sf.amount_paise::text, sf.discount_paise::text, sf.paid_paise::text, sf.reserved_paise::text,
+                sf.status, sf.due_date::text
+         FROM public.student_fees sf
+         JOIN public.academic_sessions sess ON sess.id = sf.academic_session_id
+         JOIN public.fee_categories fc ON fc.id = sf.fee_category_id
+         WHERE sf.school_id = $1 AND sf.student_id = $2
+           ${params.academicSessionId ? 'AND sf.academic_session_id = $3' : ''}
+         ORDER BY sess.start_date ASC, sf.due_date ASC`,
+        params.academicSessionId
+          ? [params.actor.schoolId, params.studentId, params.academicSessionId]
+          : [params.actor.schoolId, params.studentId]
+      );
+
+      const paymentsRes = await client.query<{
+        id: string;
+        method: string;
+        amount_paise: string;
+        status: string;
+        collection_date: string;
+        posted_at: Date;
+        receipt_id: string | null;
+        receipt_number: string | null;
+        remarks: string | null;
+      }>(
+        `SELECT fp.id, fp.method, fp.amount_paise::text, fp.status, fp.collection_date::text,
+                fp.posted_at, r.id AS receipt_id, r.receipt_number, fp.remarks
+         FROM public.fee_payments fp
+         LEFT JOIN public.receipts r ON r.payment_id = fp.id
+         WHERE fp.school_id = $1 AND fp.student_id = $2
+         ORDER BY fp.posted_at DESC`,
+        [params.actor.schoolId, params.studentId]
+      );
+
+      return { chargesRows: chargesRes.rows, paymentsRows: paymentsRes.rows };
+    }
   );
 
   let totalDuePaise = 0;
   let totalPaidPaise = 0;
   let totalOutstandingPaise = 0;
 
-  const charges = chargesRes.rows.map((c) => {
+  const charges = chargesRows.map((c) => {
     const amountPaise = Number(c.amount_paise);
     const discountPaise = Number(c.discount_paise);
     const paidPaise = Number(c.paid_paise);
@@ -87,26 +117,6 @@ export async function getStudentFeeStatement(params: {
     };
   });
 
-  const paymentsRes = await dbQuery<{
-    id: string;
-    method: string;
-    amount_paise: string;
-    status: string;
-    collection_date: string;
-    posted_at: Date;
-    receipt_id: string | null;
-    receipt_number: string | null;
-    remarks: string | null;
-  }>(
-    `SELECT fp.id, fp.method, fp.amount_paise::text, fp.status, fp.collection_date::text,
-            fp.posted_at, r.id AS receipt_id, r.receipt_number, fp.remarks
-     FROM public.fee_payments fp
-     LEFT JOIN public.receipts r ON r.payment_id = fp.id
-     WHERE fp.school_id = $1 AND fp.student_id = $2
-     ORDER BY fp.posted_at DESC`,
-    [params.actor.schoolId, params.studentId]
-  );
-
   return {
     studentId: params.studentId,
     summary: {
@@ -115,7 +125,7 @@ export async function getStudentFeeStatement(params: {
       totalOutstandingPaise,
     },
     charges,
-    payments: paymentsRes.rows.map((p) => ({
+    payments: paymentsRows.map((p) => ({
       ...p,
       amountPaise: Number(p.amount_paise),
     })),
@@ -387,7 +397,7 @@ export async function createUpiPaymentOrder(params: {
   idempotencyKey: string;
   requestId: string;
 }) {
-  assertStudentScopeAccess(params.actor, params.studentId, 'fees_only');
+  await assertStudentFinanceAccess(params.actor, params.studentId);
 
   const sorted = [...params.allocations].sort((a, b) => a.studentFeeId.localeCompare(b.studentFeeId));
   const totalPaise = sorted.reduce((acc, a) => acc + a.amountPaise, 0);
@@ -557,7 +567,7 @@ export async function verifyUpiCheckoutAndPost(params: {
     throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Payment order attempt not found.', httpStatus: 404 });
   }
 
-  assertStudentScopeAccess(params.actor, attempt.student_id, 'fees_only');
+  await assertStudentFinanceAccess(params.actor, attempt.student_id);
 
   const sigValid = verifyRazorpayCheckoutSignature({
     storedOrderId: attempt.provider_order_id,

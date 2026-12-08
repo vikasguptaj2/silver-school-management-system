@@ -220,7 +220,7 @@ export default function AdmissionPage() {
       if (!paramsRes.data) {
         throw new Error('Could not retrieve upload signature from server');
       }
-      const { assetId, apiKey, folder, publicId, signature, timestamp, type, uploadUrl } = paramsRes.data;
+      const { assetId, apiKey, folder, publicId, signature, timestamp, type, uploadUrl, uploadToken } = paramsRes.data;
 
       const uploadData = new FormData();
       uploadData.append('file', file);
@@ -247,10 +247,12 @@ export default function AdmissionPage() {
           width: json.width,
           height: json.height,
           secureUrl: json.secure_url,
+          uploadToken,
         });
 
-        const newDoc: AdmissionDocument & { assetId?: string } = {
+        const newDoc: AdmissionDocument & { assetId?: string; uploadToken?: string } = {
           assetId,
+          uploadToken,
           documentType: docType,
           fileName: file.name,
           publicId: json.public_id,
@@ -296,6 +298,12 @@ export default function AdmissionPage() {
       const documentAssetIds = formData.documents
         .map((d) => (d as AdmissionDocument & { assetId?: string }).assetId)
         .filter((id): id is string => Boolean(id));
+      const documentUploadTokens: Record<string, string> = {};
+      for (const doc of formData.documents as Array<AdmissionDocument & { assetId?: string; uploadToken?: string }>) {
+        if (doc.assetId && doc.uploadToken) {
+          documentUploadTokens[doc.assetId] = doc.uploadToken;
+        }
+      }
 
       const payload = {
         ...formData,
@@ -303,6 +311,7 @@ export default function AdmissionPage() {
         alternatePhone: formData.alternatePhone ? formData.alternatePhone.replace(/\D/g, '') : undefined,
         stream: isSeniorClass ? formData.stream : undefined,
         documentAssetIds,
+        ...(Object.keys(documentUploadTokens).length > 0 ? { documentUploadTokens } : {}),
       };
 
       const res = await api.admissions.submit(payload);

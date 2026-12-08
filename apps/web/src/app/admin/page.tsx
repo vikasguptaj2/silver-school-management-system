@@ -38,24 +38,33 @@ export default function AdminDashboardPage() {
   });
   const [recentAdmissions, setRecentAdmissions] = useState<any[]>([]);
   const [recentStudents, setRecentStudents] = useState<any[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
     const controller = new AbortController();
     async function loadDashboardData() {
+      setIsLoading(true);
+      setLoadError(null);
       try {
-        const [dashRes, feeStatsRes, admissionsRes, studentsRes] = await Promise.all([
+        const [dashRes, feeStatsRes, admissionsRes, studentsRes] = await Promise.allSettled([
           api.admin.getDashboard(undefined, controller.signal),
-          api.fees.getStats(),
+          api.fees.getStats(undefined, undefined, controller.signal),
           api.admissions.list({ limit: 5 }, controller.signal),
           api.students.list({ limit: 5 }, controller.signal),
         ]);
 
-        const dash = dashRes.data || {};
-        const feeData = feeStatsRes.data || {};
+        if (controller.signal.aborted) return;
+
+        const dash = dashRes.status === 'fulfilled' ? dashRes.value.data || {} : {};
+        const feeData = feeStatsRes.status === 'fulfilled' ? feeStatsRes.value.data || {} : {};
+        const admissionsList = admissionsRes.status === 'fulfilled' ? admissionsRes.value.data || [] : [];
+        const studentsList = studentsRes.status === 'fulfilled' ? studentsRes.value.data || [] : [];
+        const studentsTotal =
+          studentsRes.status === 'fulfilled' ? studentsRes.value.pagination?.total ?? studentsList.length : 0;
 
         setStats({
-          totalStudents: dash.studentsCount ?? studentsRes.pagination?.total ?? 0,
+          totalStudents: dash.studentsCount ?? studentsTotal ?? 0,
           totalTeachers: dash.teachersCount ?? 0,
           admissionsPending: dash.pendingAdmissionsCount ?? 0,
           classesCount: 0,
@@ -66,11 +75,21 @@ export default function AdminDashboardPage() {
           dueCount: feeData.dueCount ?? 0,
         });
 
-        if (admissionsRes.data) setRecentAdmissions(admissionsRes.data);
-        if (studentsRes.data) setRecentStudents(studentsRes.data);
+        setRecentAdmissions(admissionsList);
+        setRecentStudents(studentsList);
+
+        if (
+          dashRes.status === 'rejected' &&
+          (dashRes.reason as { name?: string })?.name !== 'AbortError' &&
+          (dashRes.reason as { status?: number })?.status !== 403
+        ) {
+          setLoadError(
+            dashRes.reason instanceof Error ? dashRes.reason.message : 'Unable to load dashboard metrics.'
+          );
+        }
       } catch (err: unknown) {
         if ((err as Error)?.name !== 'AbortError') {
-          console.warn('Dashboard stats unavailable:', err instanceof Error ? err.message : '');
+          setLoadError(err instanceof Error ? err.message : 'Unable to load dashboard metrics.');
         }
       } finally {
         if (!controller.signal.aborted) setIsLoading(false);
@@ -87,6 +106,12 @@ export default function AdminDashboardPage() {
       title="Administrative ERP Overview"
       subtitle="Samudri Devi Inter College — Academic Session 2026–27 Operational Metrics"
     >
+      {loadError && (
+        <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{loadError}</span>
+        </div>
+      )}
       {/* Top Real Stats Cards Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
         <StatCard
