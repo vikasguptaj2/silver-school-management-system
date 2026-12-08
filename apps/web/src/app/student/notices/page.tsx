@@ -8,8 +8,18 @@ import { api } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
 import { Bell, Calendar, Download } from 'lucide-react';
 
+interface StudentNoticeItem {
+  id: string;
+  title: string;
+  content: string;
+  category: string;
+  isImportant?: boolean;
+  publishDate: string;
+  attachmentUrl?: string | null;
+}
+
 export default function StudentNoticesPage() {
-  const [notices, setNotices] = useState<any[]>([]);
+  const [notices, setNotices] = useState<StudentNoticeItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {

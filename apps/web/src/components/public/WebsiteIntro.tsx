@@ -2,12 +2,8 @@
 
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import {
-  GraduationCap,
   ShieldCheck,
-  Award,
   Sparkles,
-  BookOpen,
-  Compass,
 } from 'lucide-react';
 
 /**
@@ -49,40 +45,56 @@ export function WebsiteIntro() {
   }, []);
 
   useEffect(() => {
-    // 1. Session check: play only on initial public site entry
-    try {
-      if (sessionStorage.getItem('sdicusasa_intro_seen') === 'true') {
-        setIsFinished(true);
-        return;
+    let cancelled = false;
+    let t1: ReturnType<typeof setTimeout> | undefined;
+    let t2: ReturnType<typeof setTimeout> | undefined;
+    let t3: ReturnType<typeof setTimeout> | undefined;
+
+    const initTimer = setTimeout(() => {
+      if (cancelled) return;
+      // 1. Session check: play only on initial public site entry
+      try {
+        if (sessionStorage.getItem('sdicusasa_intro_seen') === 'true') {
+          setIsFinished(true);
+          return;
+        }
+      } catch {}
+
+      // 2. Accessibility: respect reduced motion preferences
+      if (typeof window !== 'undefined') {
+        if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          try {
+            sessionStorage.setItem('sdicusasa_intro_seen', 'true');
+          } catch {}
+          setIsFinished(true);
+          return;
+        }
+        isFinePointer.current = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
       }
-    } catch {}
 
-    // 2. Accessibility: respect reduced motion preferences
-    if (typeof window !== 'undefined') {
-      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-        try {
-          sessionStorage.setItem('sdicusasa_intro_seen', 'true');
-        } catch {}
-        setIsFinished(true);
-        return;
+      setMounted(true);
+
+      // 3. Lock background page scroll while intro is playing
+      if (typeof document !== 'undefined') {
+        document.body.style.overflow = 'hidden';
       }
-      isFinePointer.current = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
-    }
 
-    setMounted(true);
+      // 4. Extended Sequence Timeline (~6.8s Total)
+      // 0.3s: Dual Laser Spark Lines glide in & ignite
+      t1 = setTimeout(() => setStage(1), 300);
+      // 1.1s: Central 3D Academic Crest & Golden Laurel materialize
+      t2 = setTimeout(() => setStage(2), 1100);
+      // 2.0s: Primary Heading: S-D-I-C U-S-A-S-A Letter-by-Letter
+      t3 = setTimeout(() => setStage(3), 2000);
+    }, 0);
 
-    // 3. Lock background page scroll while intro is playing
-    if (typeof document !== 'undefined') {
-      document.body.style.overflow = 'hidden';
-    }
-
-    // 4. Extended Sequence Timeline (~6.8s Total)
-    // 0.3s: Dual Laser Spark Lines glide in & ignite
-    const t1 = setTimeout(() => setStage(1), 300);
-    // 1.1s: Central 3D Academic Crest & Golden Laurel materialize
-    const t2 = setTimeout(() => setStage(2), 1100);
-    // 2.0s: Primary Heading: S-D-I-C U-S-A-S-A Letter-by-Letter
-    const t3 = setTimeout(() => setStage(3), 2000);
+    return () => {
+      cancelled = true;
+      clearTimeout(initTimer);
+      if (t1) clearTimeout(t1);
+      if (t2) clearTimeout(t2);
+      if (t3) clearTimeout(t3);
+    };
     // 3.2s: English School Name: "Samudri Devi Inter College" (Letter-by-Letter)
     const t4 = setTimeout(() => setStage(4), 3200);
     // 4.4s: Hindi Script: "समुद्री देवी इन्टर कॉलेज" (Word-by-Word)

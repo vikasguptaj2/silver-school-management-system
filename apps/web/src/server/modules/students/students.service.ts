@@ -1,7 +1,7 @@
 import { ERROR_CODES } from '@sdicusasa/shared';
 import { type AuthenticatedActor, adminSetPasswordForUser } from '../../auth/auth.service';
 import { assertStudentProfileAccess, requirePermission } from '../../auth/guards';
-import { dbQuery, enqueueOutboxEvent, withTransaction, writeAuditLog } from '../../db/pool';
+import { dbQuery, enqueueOutboxEvent, withRlsTransaction, withTransaction, writeAuditLog } from '../../db/pool';
 import { DomainError } from '../../observability/http';
 import { provisionAuthProfileIfNeeded } from '../admissions/admissions.service';
 
@@ -76,35 +76,41 @@ export async function listScopedStudents(
   }
 
   const whereSql = conditions.join(' AND ');
-  const countRes = await dbQuery<{ total: string }>(
-    `SELECT count(*)::text AS total
-     FROM public.students s
-     JOIN public.student_enrollments se ON se.student_id = s.id AND se.school_id = s.school_id
-     JOIN public.academic_sessions sess ON sess.id = se.academic_session_id
-     WHERE ${whereSql}`,
-    values
+  const { total, items } = await withRlsTransaction(
+    { userId: actor.userId, role: 'authenticated' },
+    async (client) => {
+      const countRes = await client.query<{ total: string }>(
+        `SELECT count(*)::text AS total
+         FROM public.students s
+         JOIN public.student_enrollments se ON se.student_id = s.id AND se.school_id = s.school_id
+         JOIN public.academic_sessions sess ON sess.id = se.academic_session_id
+         WHERE ${whereSql}`,
+        values
+      );
+
+      const itemsRes = await client.query(
+        `SELECT s.id, s.admission_number, s.first_name, s.middle_name, s.last_name, s.gender, s.date_of_birth,
+                s.identity_status, se.id AS enrollment_id, se.academic_session_id, sess.name AS session_name,
+                se.class_offering_id, c.name AS class_name, sec.id AS section_id, sec.name AS section_name,
+                se.roll_number, se.status AS enrollment_status
+         FROM public.students s
+         JOIN public.student_enrollments se ON se.student_id = s.id AND se.school_id = s.school_id
+         JOIN public.academic_sessions sess ON sess.id = se.academic_session_id
+         JOIN public.class_offerings co ON co.id = se.class_offering_id
+         JOIN public.classes c ON c.id = co.class_id
+         JOIN public.sections sec ON sec.id = se.section_id
+         WHERE ${whereSql}
+         ORDER BY c.display_order ASC, sec.name ASC, se.roll_number ASC NULLS LAST, s.first_name ASC
+         LIMIT $${idx++} OFFSET $${idx++}`,
+        [...values, limit, offset]
+      );
+
+      return { total: Number(countRes.rows[0]?.total ?? 0), items: itemsRes.rows };
+    }
   );
 
-  const itemsRes = await dbQuery(
-    `SELECT s.id, s.admission_number, s.first_name, s.middle_name, s.last_name, s.gender, s.date_of_birth,
-            s.identity_status, se.id AS enrollment_id, se.academic_session_id, sess.name AS session_name,
-            se.class_offering_id, c.name AS class_name, sec.id AS section_id, sec.name AS section_name,
-            se.roll_number, se.status AS enrollment_status
-     FROM public.students s
-     JOIN public.student_enrollments se ON se.student_id = s.id AND se.school_id = s.school_id
-     JOIN public.academic_sessions sess ON sess.id = se.academic_session_id
-     JOIN public.class_offerings co ON co.id = se.class_offering_id
-     JOIN public.classes c ON c.id = co.class_id
-     JOIN public.sections sec ON sec.id = se.section_id
-     WHERE ${whereSql}
-     ORDER BY c.display_order ASC, sec.name ASC, se.roll_number ASC NULLS LAST, s.first_name ASC
-     LIMIT $${idx++} OFFSET $${idx++}`,
-    [...values, limit, offset]
-  );
-
-  const total = Number(countRes.rows[0]?.total ?? 0);
   return {
-    items: itemsRes.rows,
+    items,
     meta: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
   };
 }
@@ -112,52 +118,54 @@ export async function listScopedStudents(
 export async function getStudentWithEnrollmentHistory(actor: AuthenticatedActor, studentId: string) {
   await assertStudentProfileAccess(actor, studentId);
 
-  const stuRes = await dbQuery(
-    `SELECT s.id, s.school_id, s.admission_number, s.first_name, s.middle_name, s.last_name,
-            s.date_of_birth, s.gender, s.blood_group, s.category, s.initial_admitted_at,
-            s.contact_phone, s.address_line1, s.address_line2, s.city, s.state, s.pincode,
-            s.emergency_contact, s.identity_status, s.profile_photo_asset_id
-     FROM public.students s
-     WHERE s.id = $1 AND s.school_id = $2
-     LIMIT 1`,
-    [studentId, actor.schoolId]
-  );
+  return withRlsTransaction({ userId: actor.userId, role: 'authenticated' }, async (client) => {
+    const stuRes = await client.query(
+      `SELECT s.id, s.school_id, s.admission_number, s.first_name, s.middle_name, s.last_name,
+              s.date_of_birth, s.gender, s.blood_group, s.category, s.initial_admitted_at,
+              s.contact_phone, s.address_line1, s.address_line2, s.city, s.state, s.pincode,
+              s.emergency_contact, s.identity_status, s.profile_photo_asset_id
+       FROM public.students s
+       WHERE s.id = $1 AND s.school_id = $2
+       LIMIT 1`,
+      [studentId, actor.schoolId]
+    );
 
-  const student = stuRes.rows[0];
-  if (!student) {
-    throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Student not found.', httpStatus: 404 });
-  }
+    const student = stuRes.rows[0];
+    if (!student) {
+      throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Student not found.', httpStatus: 404 });
+    }
 
-  const enrollmentsRes = await dbQuery(
-    `SELECT se.id, se.academic_session_id, sess.name AS session_name, sess.status AS session_status,
-            co.id AS class_offering_id, c.name AS class_name, st.name AS stream_name,
-            sec.id AS section_id, sec.name AS section_name, se.roll_number, se.status,
-            se.entry_type, se.enrolled_at, se.completed_at
-     FROM public.student_enrollments se
-     JOIN public.academic_sessions sess ON sess.id = se.academic_session_id
-     JOIN public.class_offerings co ON co.id = se.class_offering_id
-     JOIN public.classes c ON c.id = co.class_id
-     LEFT JOIN public.streams st ON st.id = co.stream_id
-     JOIN public.sections sec ON sec.id = se.section_id
-     WHERE se.student_id = $1 AND se.school_id = $2
-     ORDER BY sess.start_date DESC`,
-    [studentId, actor.schoolId]
-  );
+    const enrollmentsRes = await client.query(
+      `SELECT se.id, se.academic_session_id, sess.name AS session_name, sess.status AS session_status,
+              co.id AS class_offering_id, c.name AS class_name, st.name AS stream_name,
+              sec.id AS section_id, sec.name AS section_name, se.roll_number, se.status,
+              se.entry_type, se.enrolled_at, se.completed_at
+       FROM public.student_enrollments se
+       JOIN public.academic_sessions sess ON sess.id = se.academic_session_id
+       JOIN public.class_offerings co ON co.id = se.class_offering_id
+       JOIN public.classes c ON c.id = co.class_id
+       LEFT JOIN public.streams st ON st.id = co.stream_id
+       JOIN public.sections sec ON sec.id = se.section_id
+       WHERE se.student_id = $1 AND se.school_id = $2
+       ORDER BY sess.start_date DESC`,
+      [studentId, actor.schoolId]
+    );
 
-  const guardiansRes = await dbQuery(
-    `SELECT sg.id AS link_id, g.id AS guardian_id, g.full_name, g.email, g.phone,
-            sg.relationship, sg.verification_status, sg.access_scope, sg.is_primary, sg.revoked_at
-     FROM public.student_guardians sg
-     JOIN public.guardians g ON g.id = sg.guardian_id
-     WHERE sg.student_id = $1 AND sg.school_id = $2`,
-    [studentId, actor.schoolId]
-  );
+    const guardiansRes = await client.query(
+      `SELECT sg.id AS link_id, g.id AS guardian_id, g.full_name, g.email, g.phone,
+              sg.relationship, sg.verification_status, sg.access_scope, sg.is_primary, sg.revoked_at
+       FROM public.student_guardians sg
+       JOIN public.guardians g ON g.id = sg.guardian_id
+       WHERE sg.student_id = $1 AND sg.school_id = $2`,
+      [studentId, actor.schoolId]
+    );
 
-  return {
-    student,
-    enrollments: enrollmentsRes.rows,
-    guardians: guardiansRes.rows,
-  };
+    return {
+      student,
+      enrollments: enrollmentsRes.rows,
+      guardians: guardiansRes.rows,
+    };
+  });
 }
 
 export async function inviteAndLinkGuardian(params: {

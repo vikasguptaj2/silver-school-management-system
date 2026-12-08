@@ -7,7 +7,7 @@ import { type MediaPurpose } from '../integrations/cloudinary';
 
 export async function requireActor(
   req: NextRequest,
-  options?: { verifyCsrf?: boolean }
+  options?: { verifyCsrf?: boolean; allowMustChangePassword?: boolean }
 ): Promise<AuthenticatedActor> {
   if (options?.verifyCsrf ?? true) {
     enforceSameOriginCsrf(req);
@@ -18,6 +18,15 @@ export async function requireActor(
       code: ERROR_CODES.AUTH_REQUIRED,
       message: 'Authentication required.',
       httpStatus: 401,
+    });
+  }
+  const method = req.method.toUpperCase();
+  const isSafeMethod = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
+  if (!options?.allowMustChangePassword && !isSafeMethod && actor.mustChangePassword) {
+    throw new DomainError({
+      code: ERROR_CODES.ACCESS_DENIED,
+      message: 'Temporary password must be changed before performing this action.',
+      httpStatus: 403,
     });
   }
   return actor;

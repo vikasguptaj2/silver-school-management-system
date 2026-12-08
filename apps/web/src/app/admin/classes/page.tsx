@@ -9,33 +9,95 @@ import { Modal } from '../../../components/ui/Modal';
 import { Select } from '../../../components/ui/Select';
 import { api } from '../../../lib/api';
 import {
-  BookOpen,
-  Users,
-  UserCheck,
   CheckCircle,
   AlertCircle,
   Plus,
   Trash2,
   Power,
   Layers,
-  Search,
 } from 'lucide-react';
 
+interface ClassSectionItem {
+  id: string;
+  name: string;
+  roomNumber?: string | null;
+}
+
+interface ClassSubjectItem {
+  id: string;
+  name: string;
+  code?: string;
+}
+
+interface AdminClassItem {
+  id: string;
+  name: string;
+  numericGrade?: number;
+  stream?: string;
+  status?: string;
+  studentCount?: number;
+  teacherCount?: number;
+  offeringId?: string | null;
+  sections?: ClassSectionItem[];
+  subjects?: ClassSubjectItem[];
+}
+
+interface ClassStudentItem {
+  id: string;
+  rollNumber?: string | null;
+  admissionNumber?: string;
+  firstName?: string;
+  lastName?: string;
+  fatherName?: string;
+  contactPhone?: string;
+  emergencyContact?: string;
+}
+
+interface ClassTeacherAllocItem {
+  id: string;
+  teacher?: {
+    firstName?: string;
+    lastName?: string;
+    employeeCode?: string;
+    specialization?: string;
+  } | null;
+  subject?: { name?: string } | null;
+  academicSession?: { name?: string } | null;
+}
+
+interface TeacherOptionItem {
+  id: string;
+  firstName?: string;
+  lastName?: string;
+  employeeCode?: string;
+  specialization?: string;
+}
+
+interface ClassSessionItem {
+  id: string;
+  name: string;
+  startDate?: string;
+  endDate?: string;
+  status?: string;
+  isDefault?: boolean;
+  isCurrent?: boolean;
+}
+
 export default function AdminClassesPage() {
-  const [classesList, setClassesList] = useState<any[]>([]);
+  const [classesList, setClassesList] = useState<AdminClassItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
-  const [selectedClass, setSelectedClass] = useState<any | null>(null);
+  const [selectedClass, setSelectedClass] = useState<AdminClassItem | null>(null);
   const [isManageModalOpen, setIsManageModalOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<'students' | 'teachers'>('students');
 
   // Enrolled Students & Assigned Teachers state for the selected class
-  const [classStudents, setClassStudents] = useState<any[]>([]);
-  const [classTeachers, setClassTeachers] = useState<any[]>([]);
+  const [classStudents, setClassStudents] = useState<ClassStudentItem[]>([]);
+  const [classTeachers, setClassTeachers] = useState<ClassTeacherAllocItem[]>([]);
   const [isDetailsLoading, setIsDetailsLoading] = useState(false);
 
   // Quick Assign Teacher to this Class State
-  const [allTeachers, setAllTeachers] = useState<any[]>([]);
-  const [allSessions, setAllSessions] = useState<any[]>([]);
+  const [allTeachers, setAllTeachers] = useState<TeacherOptionItem[]>([]);
+  const [allSessions, setAllSessions] = useState<ClassSessionItem[]>([]);
   const [assignTeacherId, setAssignTeacherId] = useState('');
   const [assignSectionId, setAssignSectionId] = useState('');
   const [assignSubjectId, setAssignSubjectId] = useState('');
@@ -68,8 +130,6 @@ export default function AdminClassesPage() {
   };
 
   useEffect(() => {
-    loadClasses();
-    // Load metadata for teacher assignments
     async function loadMetadata() {
       try {
         const [teachersRes, sessRes] = await Promise.all([
@@ -79,17 +139,21 @@ export default function AdminClassesPage() {
         if (teachersRes.data) setAllTeachers(teachersRes.data);
         if (sessRes.data && sessRes.data.length > 0) {
           setAllSessions(sessRes.data);
-          const current = sessRes.data.find((s: any) => s.isCurrent) || sessRes.data[0];
+          const current = sessRes.data.find((s: ClassSessionItem) => Boolean(s.isCurrent)) || sessRes.data[0];
           setAssignSessionId(current.id);
         }
       } catch (err) {
         console.error('Failed to load assignment metadata', err);
       }
     }
-    loadMetadata();
+    const timer = setTimeout(() => {
+      void loadClasses();
+      void loadMetadata();
+    }, 0);
+    return () => clearTimeout(timer);
   }, []);
 
-  const handleOpenManage = async (cls: any) => {
+  const handleOpenManage = async (cls: AdminClassItem) => {
     setSelectedClass(cls);
     setIsManageModalOpen(true);
     setIsDetailsLoading(true);
@@ -105,7 +169,6 @@ export default function AdminClassesPage() {
       if (stuRes.data) setClassStudents(stuRes.data);
       if (teachRes.data) setClassTeachers(teachRes.data);
       if (subRes.data) {
-        cls.subjects = subRes.data;
         setSelectedClass({ ...cls, subjects: subRes.data });
       }
       if (cls.sections && cls.sections.length > 0) {
@@ -120,7 +183,7 @@ export default function AdminClassesPage() {
     }
   };
 
-  const handleToggleClassStatus = async (cls: any) => {
+  const handleToggleClassStatus = async (cls: AdminClassItem) => {
     const newStatus = cls.status === 'active' ? 'inactive' : 'active';
     const action = newStatus === 'active' ? 'enable' : 'disable';
 
@@ -133,8 +196,8 @@ export default function AdminClassesPage() {
       if (selectedClass && selectedClass.id === cls.id) {
         setSelectedClass({ ...selectedClass, status: newStatus });
       }
-    } catch (err: any) {
-      alert(err?.message || 'Failed to update class status');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to update class status');
     }
   };
 
@@ -165,8 +228,8 @@ export default function AdminClassesPage() {
       const freshTeachRes = await api.classes.getTeachers(selectedClass.id);
       if (freshTeachRes.data) setClassTeachers(freshTeachRes.data);
       loadClasses();
-    } catch (err: any) {
-      setAssignError(err?.message || 'Failed to assign faculty to class');
+    } catch (err: unknown) {
+      setAssignError(err instanceof Error ? err.message : 'Failed to assign faculty to class');
     } finally {
       setIsAssigning(false);
     }
@@ -185,8 +248,8 @@ export default function AdminClassesPage() {
       setNewSectionRoom('');
       showToast('Section added cleanly!');
       loadClasses();
-    } catch (err: any) {
-      alert(err?.message || 'Failed to add section');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to add section');
     }
   };
 
@@ -200,8 +263,8 @@ export default function AdminClassesPage() {
       if (sessRes.data) setAllSessions(sessRes.data);
       showToast('Academic session created!');
       loadClasses();
-    } catch (err: any) {
-      alert(err?.message || 'Failed to create session');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to create session');
     }
   };
 
@@ -213,8 +276,8 @@ export default function AdminClassesPage() {
       if (sessRes.data) setAllSessions(sessRes.data);
       showToast('Active academic session updated cleanly!');
       loadClasses();
-    } catch (err: any) {
-      alert(err?.message || 'Failed to activate session');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to activate session');
     }
   };
 
@@ -226,8 +289,8 @@ export default function AdminClassesPage() {
       if (sessRes.data) setAllSessions(sessRes.data);
       showToast(`Academic session marked ${status}.`);
       loadClasses();
-    } catch (err: any) {
-      alert(err?.message || `Failed to mark session ${status}`);
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : `Failed to mark session ${status}`);
     }
   };
 
@@ -243,8 +306,8 @@ export default function AdminClassesPage() {
         if (freshTeachRes.data) setClassTeachers(freshTeachRes.data);
       }
       loadClasses();
-    } catch (err: any) {
-      alert(err?.message || 'Failed to remove assignment');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to remove assignment');
     }
   };
 
@@ -533,7 +596,7 @@ export default function AdminClassesPage() {
                       onChange={(e) => setAssignSectionId(e.target.value)}
                       options={[
                         { value: '', label: 'Select Section...' },
-                        ...(selectedClass.sections || []).map((sec: any) => ({
+                        ...(selectedClass.sections || []).map((sec) => ({
                           value: sec.id,
                           label: `Section ${sec.name}${sec.roomNumber ? ` (${sec.roomNumber})` : ''}`,
                         })),
@@ -560,7 +623,7 @@ export default function AdminClassesPage() {
                       onChange={(e) => setAssignSubjectId(e.target.value)}
                       options={[
                         { value: '', label: 'General / Class Teacher' },
-                        ...(selectedClass.subjects || []).map((sub: any) => ({
+                        ...(selectedClass.subjects || []).map((sub) => ({
                           value: sub.id,
                           label: `${sub.name} (${sub.code})`,
                         })),

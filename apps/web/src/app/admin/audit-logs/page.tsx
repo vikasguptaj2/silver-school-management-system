@@ -42,7 +42,10 @@ export default function AdminAuditLogsPage() {
   };
 
   useEffect(() => {
-    void loadLogs();
+    const timer = setTimeout(() => {
+      void loadLogs();
+    }, 0);
+    return () => clearTimeout(timer);
   }, []);
 
   const filtered = logs.filter((l) => {

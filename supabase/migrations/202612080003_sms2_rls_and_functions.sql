@@ -353,7 +353,7 @@ REVOKE INSERT, UPDATE ON
   public.import_jobs
 FROM authenticated;
 REVOKE INSERT, UPDATE ON public.profiles FROM authenticated;
-GRANT UPDATE (full_name, phone, avatar_asset_id, updated_at) ON public.profiles TO authenticated;
+GRANT UPDATE (full_name, phone, updated_at) ON public.profiles TO authenticated;
 GRANT SELECT ON public.audit_logs, public.job_runs TO authenticated;
 REVOKE DELETE ON ALL TABLES IN SCHEMA public FROM anon, authenticated;
 GRANT DELETE ON public.user_sessions TO authenticated;

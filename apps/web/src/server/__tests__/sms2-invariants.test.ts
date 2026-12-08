@@ -18,6 +18,8 @@ import {
   assertAuthRuntimeConfigured,
   getCookieSecret,
   getServerEnv,
+  isLocalIsolatedDatabaseUrl,
+  isLocalPgAuthFallbackAllowed,
   resetServerEnvCacheForTests,
 } from '../config/env';
 import { validateUploadPolicy, verifyUploadedResource } from '../integrations/cloudinary';
@@ -36,6 +38,18 @@ import {
   assertStudentProfileAccess,
 } from '../authorization';
 import { signAdmissionUploadToken, verifyAdmissionUploadToken } from '../modules/media/media.service';
+
+let baselineEnv: NodeJS.ProcessEnv;
+
+beforeEach(() => {
+  baselineEnv = { ...process.env };
+  resetServerEnvCacheForTests();
+});
+
+afterEach(() => {
+  process.env = { ...baselineEnv };
+  resetServerEnvCacheForTests();
+});
 
 describe('Integer-Paise Financial Arithmetic (PAY-01)', () => {
   it('converts rupee strings cleanly without float precision drift', () => {
@@ -77,6 +91,8 @@ describe('Session Token Signing, Expiry & Role Portal Routing (AUTH)', () => {
   beforeEach(() => {
     resetServerEnvCacheForTests();
     process.env.APP_ENV = 'local';
+    process.env.DEMO_MODE = 'false';
+    process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID = 'rzp_test_local123456';
     process.env.AUTH_COOKIE_SECRET = 'test_cookie_secret_32_characters_minimum_001';
   });
 
@@ -321,13 +337,12 @@ function makeActorFixture(overrides: Partial<AuthenticatedActor> = {}): Authenti
 }
 
 describe('Fail-Closed Auth Runtime & Cloudinary Verification', () => {
-  const savedEnv = { ...process.env };
-
   beforeEach(() => {
     resetServerEnvCacheForTests();
     process.env.APP_ENV = 'local';
     process.env.DEMO_MODE = 'false';
     process.env.AUTH_COOKIE_SECRET = 'test_cookie_secret_32_characters_minimum_001';
+    delete process.env.DATABASE_URL;
     delete process.env.NEXT_PUBLIC_SUPABASE_URL;
     delete process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
     delete process.env.SUPABASE_SECRET_KEY;
@@ -335,33 +350,59 @@ describe('Fail-Closed Auth Runtime & Cloudinary Verification', () => {
     delete process.env.CLOUDINARY_CLOUD_NAME;
     delete process.env.CLOUDINARY_API_KEY;
     delete process.env.CLOUDINARY_API_SECRET;
+    delete process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
   });
 
-  afterEach(() => {
-    process.env = { ...savedEnv };
+  it('requires Supabase Auth by default and allows local PG fallback strictly opt-in on isolated local DB', () => {
+    // Missing Supabase auth fails closed even when APP_ENV=local
+    expect(isLocalPgAuthFallbackAllowed()).toBe(false);
+    expect(() => assertAuthRuntimeConfigured()).toThrow(/Supabase authentication is not configured/i);
+
+    // Enabling flag without an isolated localhost DB URL still fails closed
+    process.env.ALLOW_LOCAL_PG_AUTH_FALLBACK = 'true';
     resetServerEnvCacheForTests();
-  });
+    expect(isLocalPgAuthFallbackAllowed()).toBe(false);
+    expect(() => assertAuthRuntimeConfigured()).toThrow(/Supabase authentication is not configured/i);
 
-  it('requires Supabase Auth in production, staging, and demo runtimes (fail closed)', () => {
+    // Remote / Supabase host is rejected for local fallback
+    process.env.DATABASE_URL = 'postgresql://postgres:secret@db.example.supabase.co:5432/postgres';
+    resetServerEnvCacheForTests();
+    expect(isLocalIsolatedDatabaseUrl(process.env.DATABASE_URL)).toBe(false);
+    expect(isLocalPgAuthFallbackAllowed()).toBe(false);
+
+    // Explicit opt-in with isolated localhost DB enables fallback when APP_ENV=local
+    process.env.DATABASE_URL = 'postgresql://sms_user:sms_password@127.0.0.1:5432/sdicusasa_sms_dev';
+    resetServerEnvCacheForTests();
+    expect(isLocalIsolatedDatabaseUrl(process.env.DATABASE_URL)).toBe(true);
     expect(assertAuthRuntimeConfigured()).toBe('local_pg_fallback');
 
     process.env.APP_ENV = 'production';
     resetServerEnvCacheForTests();
-    expect(() => assertAuthRuntimeConfigured()).toThrow(/Supabase authentication is required/i);
+    expect(isLocalPgAuthFallbackAllowed()).toBe(false);
+    expect(() => assertAuthRuntimeConfigured()).toThrow(/Supabase authentication is not configured/i);
 
     process.env.APP_ENV = 'staging';
     resetServerEnvCacheForTests();
-    expect(() => assertAuthRuntimeConfigured()).toThrow(/Supabase authentication is required/i);
+    expect(() => assertAuthRuntimeConfigured()).toThrow(/Supabase authentication is not configured/i);
 
     process.env.APP_ENV = 'demo';
     resetServerEnvCacheForTests();
-    expect(() => assertAuthRuntimeConfigured()).toThrow(/Supabase authentication is required/i);
+    expect(() => assertAuthRuntimeConfigured()).toThrow(/Supabase authentication is not configured/i);
 
     process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://example.supabase.co';
     process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_valid_key_12345';
     process.env.SUPABASE_SECRET_KEY = 'sb_secret_valid_key_12345';
     resetServerEnvCacheForTests();
     expect(assertAuthRuntimeConfigured()).toBe('supabase');
+  });
+
+  it('requires configured AUTH_COOKIE_SECRET across demo, staging, and production', () => {
+    delete process.env.AUTH_COOKIE_SECRET;
+    for (const tier of ['demo', 'staging', 'production'] as const) {
+      process.env.APP_ENV = tier;
+      resetServerEnvCacheForTests();
+      expect(() => getCookieSecret()).toThrow(/AUTH_COOKIE_SECRET/i);
+    }
   });
 
   it('fails closed when verifying Cloudinary uploads without configuration and binds admission upload tokens', async () => {

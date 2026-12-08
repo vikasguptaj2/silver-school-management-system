@@ -15,6 +15,7 @@
     "lint": "pnpm --filter web run lint",
     "test": "pnpm --filter @sdicusasa/shared test && pnpm --filter web test",
     "test:integration": "pnpm --filter web exec node ../../scripts/verify-local-db.mjs",
+    "admin:provision": "pnpm --filter web exec node ../../scripts/provision-admin.mjs",
     "db:local-setup": "pnpm --filter web exec node ../../scripts/setup-local-db.mjs",
     "db:local-verify": "pnpm --filter web exec node ../../scripts/verify-local-db.mjs",
     "db:supabase-push": "supabase db push",

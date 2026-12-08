@@ -74,7 +74,6 @@ export default function AdminPromotionsPage() {
   useEffect(() => {
     if (!sourceSessionId) return;
     const controller = new AbortController();
-    setPreviewResult(null);
 
     api.students
       .list({ academicSessionId: sourceSessionId, limit: 100 }, controller.signal)
@@ -101,7 +100,6 @@ export default function AdminPromotionsPage() {
   useEffect(() => {
     if (!targetSessionId) return;
     const controller = new AbortController();
-    setPreviewResult(null);
 
     api.classes
       .getStructure(targetSessionId, controller.signal)
@@ -212,7 +210,10 @@ export default function AdminPromotionsPage() {
             <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">Source Session</label>
             <select
               value={sourceSessionId}
-              onChange={(e) => setSourceSessionId(e.target.value)}
+              onChange={(e) => {
+                setPreviewResult(null);
+                setSourceSessionId(e.target.value);
+              }}
               className="text-xs font-semibold border border-slate-200 rounded-xl px-3 py-2 bg-white"
             >
               {sessions.map((s) => (
@@ -226,7 +227,10 @@ export default function AdminPromotionsPage() {
             <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">Destination Session</label>
             <select
               value={targetSessionId}
-              onChange={(e) => setTargetSessionId(e.target.value)}
+              onChange={(e) => {
+                setPreviewResult(null);
+                setTargetSessionId(e.target.value);
+              }}
               className="text-xs font-semibold border border-slate-200 rounded-xl px-3 py-2 bg-white"
             >
               {sessions.map((s) => (

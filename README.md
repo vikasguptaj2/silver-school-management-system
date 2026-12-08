@@ -26,15 +26,16 @@ Next.js 16 App Router (`apps/web`)
 
 ## Development Modes
 
-### Mode 1: Ordinary Development (Hosted Supabase Dev Project — No Docker Required)
+### Mode 1: Ordinary Development (Hosted Supabase Dev Project — No Docker or Local Postgres Required)
 
 1. Install workspace dependencies:
-   ```bash
+   ```powershell
    pnpm install
    ```
 2. Copy `.env.example` to `apps/web/.env.local` and configure your isolated Supabase dev project (`NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `DATABASE_URL`), `AUTH_COOKIE_SECRET`, Cloudinary credentials, and Razorpay **test** keys (`rzp_test_*`).
-3. Start the application:
-   ```bash
+3. Apply the three canonical migrations (`supabase/migrations/202612080001..0003.sql`) via `supabase db push` or Supabase SQL Editor, then provision your initial owner admin (`pnpm admin:provision`). See [docs/HOSTED_SUPABASE_SETUP.md](docs/HOSTED_SUPABASE_SETUP.md) for full details.
+4. Start the application:
+   ```powershell
    pnpm dev
    ```
    Open [http://localhost:3000](http://localhost:3000).

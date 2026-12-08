@@ -12,18 +12,52 @@ import { api } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
 import { CalendarCheck, CheckCircle2, XCircle, Clock, Lock, Unlock, Edit2, History, AlertCircle } from 'lucide-react';
 
+type AttendanceStatus = 'present' | 'absent' | 'late' | 'leave' | 'half_day';
+
+interface AdminAttendanceRecord {
+  id: string;
+  date: string;
+  status: AttendanceStatus;
+  isLocked?: boolean;
+  remarks?: string | null;
+  student?: {
+    firstName?: string;
+    lastName?: string;
+    admissionNumber?: string;
+    class?: { name?: string } | null;
+  } | null;
+}
+
+interface AttendanceCorrectionItem {
+  id: string;
+  firstName?: string;
+  lastName?: string;
+  admissionNumber?: string;
+  oldStatus: string;
+  newStatus: string;
+  reason: string;
+  correctedByName?: string | null;
+  correctedByEmail?: string | null;
+  createdAt: string;
+}
+
+interface AttendanceClassOption {
+  id: string;
+  name: string;
+}
+
 export default function AdminAttendancePage() {
-  const [attendanceRecords, setAttendanceRecords] = useState<any[]>([]);
-  const [corrections, setCorrections] = useState<any[]>([]);
-  const [classes, setClasses] = useState<any[]>([]);
+  const [attendanceRecords, setAttendanceRecords] = useState<AdminAttendanceRecord[]>([]);
+  const [corrections, setCorrections] = useState<AttendanceCorrectionItem[]>([]);
+  const [classes, setClasses] = useState<AttendanceClassOption[]>([]);
   const [selectedClass, setSelectedClass] = useState('');
-  const [selectedDate, setSelectedDate] = useState(new Date().toISOString().split('T')[0]);
+  const [selectedDate, setSelectedDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [isLoading, setIsLoading] = useState(true);
   const [isMutating, setIsMutating] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  const [correctionTarget, setCorrectionTarget] = useState<any | null>(null);
-  const [newStatus, setNewStatus] = useState<'present' | 'absent' | 'late' | 'leave' | 'half_day'>('present');
+  const [correctionTarget, setCorrectionTarget] = useState<AdminAttendanceRecord | null>(null);
+  const [newStatus, setNewStatus] = useState<AttendanceStatus>('present');
   const [newRemarks, setNewRemarks] = useState('');
   const [correctionReason, setCorrectionReason] = useState('');
 
@@ -47,7 +81,10 @@ export default function AdminAttendancePage() {
   }, [selectedDate, selectedClass]);
 
   useEffect(() => {
-    void loadAttendance();
+    const timer = setTimeout(() => {
+      void loadAttendance();
+    }, 0);
+    return () => clearTimeout(timer);
   }, [loadAttendance]);
 
   const handleToggleDateLock = async (lockState: boolean) => {
@@ -74,7 +111,7 @@ export default function AdminAttendancePage() {
     }
   };
 
-  const openCorrectionModal = (att: any) => {
+  const openCorrectionModal = (att: AdminAttendanceRecord) => {
     setCorrectionTarget(att);
     setNewStatus(att.status || 'present');
     setNewRemarks(att.remarks || '');

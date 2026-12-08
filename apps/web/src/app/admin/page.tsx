@@ -8,21 +8,35 @@ import { Card, CardHeader, CardTitle } from '../../components/ui/Card';
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { api } from '../../lib/api';
-import { formatCurrency, formatDate } from '../../lib/utils';
+import { formatCurrency } from '../../lib/utils';
 import {
   Users,
   UserCheck,
   CreditCard,
-  CalendarCheck,
   ArrowRight,
   PlusCircle,
-  ClipboardList,
-  DollarSign,
   TrendingUp,
   AlertCircle,
-  Layers,
   BookOpen,
 } from 'lucide-react';
+
+interface RecentAdmissionRow {
+  id: string;
+  applicationNumber: string;
+  studentFirstName: string;
+  studentLastName: string;
+  applyingForClass: string;
+  status: string;
+}
+
+interface RecentStudentRow {
+  id: string;
+  admissionNumber: string;
+  firstName: string;
+  lastName: string;
+  status: string;
+  class?: { name?: string } | null;
+}
 
 export default function AdminDashboardPage() {
   const [stats, setStats] = useState({
@@ -36,8 +50,8 @@ export default function AdminDashboardPage() {
     pendingApprovalsCount: 0,
     dueCount: 0,
   });
-  const [recentAdmissions, setRecentAdmissions] = useState<any[]>([]);
-  const [recentStudents, setRecentStudents] = useState<any[]>([]);
+  const [recentAdmissions, setRecentAdmissions] = useState<RecentAdmissionRow[]>([]);
+  const [recentStudents, setRecentStudents] = useState<RecentStudentRow[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 

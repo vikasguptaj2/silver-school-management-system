@@ -77,9 +77,33 @@ export function isSupabaseAuthConfigured(): boolean {
   );
 }
 
+export function isLocalIsolatedDatabaseUrl(databaseUrl?: string): boolean {
+  if (!databaseUrl) return false;
+  try {
+    const parsed = new URL(databaseUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host.endsWith('.supabase.co') || host.endsWith('.supabase.com')) {
+      return false;
+    }
+    return (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === 'postgres' ||
+      host === 'db'
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function isLocalPgAuthFallbackAllowed(): boolean {
   const e = getServerEnv();
-  if (e.APP_ENV !== 'local' || e.ALLOW_LOCAL_PG_AUTH_FALLBACK === 'false') {
+  if (
+    e.APP_ENV !== 'local' ||
+    e.ALLOW_LOCAL_PG_AUTH_FALLBACK !== 'true' ||
+    !isLocalIsolatedDatabaseUrl(e.DATABASE_URL)
+  ) {
     return false;
   }
   return !isSupabaseAuthConfigured();
@@ -93,7 +117,7 @@ export function assertAuthRuntimeConfigured(): 'supabase' | 'local_pg_fallback' 
     return 'local_pg_fallback';
   }
   throw new AuthConfigurationError(
-    'Supabase authentication is required in hosted environments and is not configured.'
+    'Supabase authentication is not configured. Hosted environments require Supabase Auth; local PostgreSQL auth fallback requires APP_ENV=local, ALLOW_LOCAL_PG_AUTH_FALLBACK=true, and an isolated local DATABASE_URL.'
   );
 }
 
@@ -128,8 +152,8 @@ export function getCookieSecret(): string {
   if (!isPlaceholder(e.AUTH_COOKIE_SECRET) && (e.AUTH_COOKIE_SECRET?.length ?? 0) >= 32) {
     return e.AUTH_COOKIE_SECRET!;
   }
-  if (e.APP_ENV === 'production' || e.APP_ENV === 'staging') {
-    throw new Error('AUTH_COOKIE_SECRET (min 32 chars) is required in staging and production');
+  if (e.APP_ENV !== 'local') {
+    throw new Error('AUTH_COOKIE_SECRET (min 32 chars) is required in demo, staging, and production environments');
   }
   return 'dev-only-local-cookie-secret-do-not-use-in-production-32ch';
 }

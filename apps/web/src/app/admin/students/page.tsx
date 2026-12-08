@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
@@ -10,18 +10,79 @@ import { Select } from '../../../components/ui/Select';
 import { Modal } from '../../../components/ui/Modal';
 import { api } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
-import { Plus, Search, UserCheck, Eye, AlertCircle, KeyRound, Power, CheckCircle } from 'lucide-react';
+import { Plus, UserCheck, Eye, AlertCircle, KeyRound, Power, CheckCircle } from 'lucide-react';
+
+interface ClassSectionOption {
+  id: string;
+  name: string;
+}
+
+interface AdminClassOption {
+  id: string;
+  name: string;
+  stream?: string;
+  status?: string;
+  sections?: ClassSectionOption[];
+}
+
+interface AdminSessionOption {
+  id: string;
+  name: string;
+  isCurrent?: boolean;
+  isDefault?: boolean;
+}
+
+interface AdminStudentItem {
+  id: string;
+  admissionNumber: string;
+  rollNumber?: string | null;
+  firstName: string;
+  middleName?: string | null;
+  lastName: string;
+  dateOfBirth: string;
+  gender: string;
+  admissionDate?: string;
+  initialAdmittedAt?: string;
+  fatherName?: string | null;
+  contactPhone?: string | null;
+  emergencyContact?: string | null;
+  status: string;
+  class?: { name?: string } | null;
+  user?: { email?: string } | null;
+}
+
+interface StudentEnrollmentHistory {
+  id: string;
+  sessionName?: string;
+  className?: string;
+  sectionName?: string;
+  status: string;
+}
+
+interface StudentGuardianItem {
+  linkId: string;
+  fullName: string;
+  relationship: string;
+  phone: string;
+  verificationStatus: string;
+}
+
+interface BulkImportPreview {
+  validRows?: number;
+  totalRows?: number;
+  failedRows?: number;
+}
 
 export default function AdminStudentsPage() {
-  const [students, setStudents] = useState<any[]>([]);
-  const [classes, setClasses] = useState<any[]>([]);
-  const [sessions, setSessions] = useState<any[]>([]);
+  const [students, setStudents] = useState<AdminStudentItem[]>([]);
+  const [classes, setClasses] = useState<AdminClassOption[]>([]);
+  const [sessions, setSessions] = useState<AdminSessionOption[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [selectedClass, setSelectedClass] = useState('');
-  const [selectedStudent, setSelectedStudent] = useState<any | null>(null);
+  const [selectedStudent, setSelectedStudent] = useState<AdminStudentItem | null>(null);
 
   // Password Management State
   const [newPassword, setNewPassword] = useState('');
@@ -54,7 +115,7 @@ export default function AdminStudentsPage() {
     email: '',
     password: '',
   });
-  const [studentDetail, setStudentDetail] = useState<{ enrollments: any[]; guardians: any[] } | null>(null);
+  const [studentDetail, setStudentDetail] = useState<{ enrollments: StudentEnrollmentHistory[]; guardians: StudentGuardianItem[] } | null>(null);
   const [guardianForm, setGuardianForm] = useState({
     fullName: '',
     phone: '',
@@ -64,7 +125,7 @@ export default function AdminStudentsPage() {
   });
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [importCsvText, setImportCsvText] = useState('');
-  const [importPreview, setImportPreview] = useState<any | null>(null);
+  const [importPreview, setImportPreview] = useState<BulkImportPreview | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -73,7 +134,7 @@ export default function AdminStudentsPage() {
     setTimeout(() => setSuccessToast(null), 4000);
   };
 
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     setIsLoading(true);
     try {
       const [stuRes, classRes, sessRes] = await Promise.allSettled([
@@ -86,21 +147,25 @@ export default function AdminStudentsPage() {
         setStudents(stuRes.value.data);
       }
       if (classRes.status === 'fulfilled' && classRes.value?.data) {
-        const activeClasses = classRes.value.data.filter((c: any) => c.status === 'active' || !c.status);
+        const activeClasses = classRes.value.data.filter((c: AdminClassOption) => c.status === 'active' || !c.status);
         setClasses(activeClasses);
-        if (!newStudent.classId && activeClasses.length > 0) {
-          setNewStudent((prev) => ({
-            ...prev,
-            classId: activeClasses[0].id,
-            sectionId: activeClasses[0].sections?.[0]?.id || '',
-          }));
+        if (activeClasses.length > 0) {
+          setNewStudent((prev) =>
+            prev.classId
+              ? prev
+              : {
+                  ...prev,
+                  classId: activeClasses[0].id,
+                  sectionId: activeClasses[0].sections?.[0]?.id || '',
+                }
+          );
         }
       }
       if (sessRes.status === 'fulfilled' && sessRes.value?.data) {
         setSessions(sessRes.value.data);
-        const current = sessRes.value.data.find((s: any) => s.isCurrent) || sessRes.value.data[0];
-        if (current && !newStudent.academicSessionId) {
-          setNewStudent((prev) => ({ ...prev, academicSessionId: current.id }));
+        const current = sessRes.value.data.find((s: AdminSessionOption) => Boolean(s.isCurrent)) || sessRes.value.data[0];
+        if (current) {
+          setNewStudent((prev) => (prev.academicSessionId ? prev : { ...prev, academicSessionId: current.id }));
         }
       }
     } catch (err) {
@@ -108,14 +173,14 @@ export default function AdminStudentsPage() {
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [search, selectedClass]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      loadData();
+      void loadData();
     }, 200);
     return () => clearTimeout(timer);
-  }, [search, selectedClass]);
+  }, [loadData]);
 
   const handleCreateStudent = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -130,7 +195,7 @@ export default function AdminStudentsPage() {
         sectionId: resolvedSectionId,
         admissionNumber: newStudent.admissionNumber.trim().toUpperCase(),
       };
-      const res = await api.students.create(payload as any);
+      const res = await api.students.create(payload);
       if (res.success) {
         setIsModalOpen(false);
         setNewStudent({
@@ -162,10 +227,10 @@ export default function AdminStudentsPage() {
     } catch (err: unknown) {
       let msg = 'Registration failed';
       if (err && typeof err === 'object') {
-        const anyErr = err as any;
-        if (anyErr.message) msg = anyErr.message;
-        if (anyErr.fields && typeof anyErr.fields === 'object') {
-          const fieldDetails = Object.entries(anyErr.fields)
+        const apiErr = err as { message?: string; fields?: Record<string, string | string[]> };
+        if (apiErr.message) msg = apiErr.message;
+        if (apiErr.fields && typeof apiErr.fields === 'object') {
+          const fieldDetails = Object.entries(apiErr.fields)
             .map(([k, v]) => `${k}: ${Array.isArray(v) ? v[0] : v}`)
             .join(' • ');
           msg = `${msg} (${fieldDetails})`;
@@ -177,7 +242,7 @@ export default function AdminStudentsPage() {
     }
   };
 
-  const handleOpenStudentOverview = async (stu: any) => {
+  const handleOpenStudentOverview = async (stu: AdminStudentItem) => {
     setSelectedStudent(stu);
     setStudentDetail(null);
     try {
@@ -207,8 +272,8 @@ export default function AdminStudentsPage() {
       setGuardianForm({ fullName: '', phone: '', email: '', relationship: 'father', accessScope: 'full' });
       showToast('Verified guardian linked to student portal!');
       handleOpenStudentOverview(selectedStudent);
-    } catch (err: any) {
-      alert(err?.message || 'Failed to link guardian');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to link guardian');
     }
   };
 
@@ -219,8 +284,8 @@ export default function AdminStudentsPage() {
       await api.guardians.revokeLink(linkId, reason.trim());
       showToast('Guardian portal access revoked cleanly.');
       handleOpenStudentOverview(selectedStudent);
-    } catch (err: any) {
-      alert(err?.message || 'Failed to revoke guardian access');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to revoke guardian access');
     }
   };
 
@@ -238,8 +303,8 @@ export default function AdminStudentsPage() {
         certificateType: certType,
       });
       showToast(`Issued certificate ${res.data?.certificateNumber || ''}`);
-    } catch (err: any) {
-      alert(err?.message || 'Failed to issue certificate');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to issue certificate');
     }
   };
 
@@ -281,12 +346,12 @@ export default function AdminStudentsPage() {
         setIsImportModalOpen(false);
         loadData();
       }
-    } catch (err: any) {
-      alert(err?.message || 'Bulk import failed');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Bulk import failed');
     }
   };
 
-  const handleToggleStatus = async (student: any) => {
+  const handleToggleStatus = async (student: AdminStudentItem) => {
     const isCurrentlyActive = (student.status || '').toLowerCase() === 'active';
     const targetStatus = isCurrentlyActive ? 'inactive' : 'active';
 
@@ -295,31 +360,33 @@ export default function AdminStudentsPage() {
       prev.map((s) => (s.id === student.id ? { ...s, status: targetStatus } : s))
     );
     if (selectedStudent && selectedStudent.id === student.id) {
-      setSelectedStudent((prev: any) => (prev ? { ...prev, status: targetStatus } : null));
+      setSelectedStudent((prev) => (prev ? { ...prev, status: targetStatus } : null));
     }
 
     try {
-      const res = await api.students.update(student.id, { status: targetStatus as any });
+      const res = await api.students.update(student.id, { status: targetStatus });
       showToast(res?.message || `Student account ${targetStatus === 'inactive' ? 'deactivated' : 'reactivated'} successfully!`);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Failed to toggle student status via update:', err);
       try {
         const delRes = await api.students.delete(student.id);
         showToast(delRes?.message || `Student account status updated successfully!`);
-      } catch (fallbackErr: any) {
+      } catch (fallbackErr: unknown) {
         // Rollback on error
         setStudents((prev) =>
           prev.map((s) => (s.id === student.id ? { ...s, status: student.status } : s))
         );
         if (selectedStudent && selectedStudent.id === student.id) {
-          setSelectedStudent((prev: any) => (prev ? { ...prev, status: student.status } : null));
+          setSelectedStudent((prev) => (prev ? { ...prev, status: student.status } : null));
         }
-        alert(fallbackErr?.message || err?.message || 'Failed to update student status');
+        const fallbackMsg = fallbackErr instanceof Error ? fallbackErr.message : '';
+        const errMsg = err instanceof Error ? err.message : '';
+        alert(fallbackMsg || errMsg || 'Failed to update student status');
       }
     }
   };
 
-  const handleOpenPasswordModal = (student: any) => {
+  const handleOpenPasswordModal = (student: AdminStudentItem) => {
     setSelectedStudent(student);
     setNewPassword('');
     setConfirmPassword('');
@@ -350,8 +417,8 @@ export default function AdminStudentsPage() {
         setIsPasswordModalOpen(false);
         showToast(`Password for ${selectedStudent.firstName} ${selectedStudent.lastName} updated successfully!`);
       }
-    } catch (err: any) {
-      setPasswordError(err?.message || 'Failed to update password');
+    } catch (err: unknown) {
+      setPasswordError(err instanceof Error ? err.message : 'Failed to update password');
     } finally {
       setIsSettingPassword(false);
     }
@@ -626,7 +693,7 @@ export default function AdminStudentsPage() {
               value={newStudent.sectionId}
               onChange={(e) => setNewStudent({ ...newStudent, sectionId: e.target.value })}
               options={
-                (classes.find((c) => c.id === newStudent.classId)?.sections || []).map((sec: any) => ({
+                (classes.find((c) => c.id === newStudent.classId)?.sections || []).map((sec) => ({
                   value: sec.id,
                   label: `Section ${sec.name}`,
                 }))
@@ -635,7 +702,9 @@ export default function AdminStudentsPage() {
             <Select
               label="Gender"
               value={newStudent.gender}
-              onChange={(e) => setNewStudent({ ...newStudent, gender: e.target.value as any })}
+              onChange={(e) =>
+                setNewStudent({ ...newStudent, gender: e.target.value as 'male' | 'female' | 'other' })
+              }
               options={[
                 { value: 'male', label: 'Male' },
                 { value: 'female', label: 'Female' },
@@ -745,7 +814,7 @@ export default function AdminStudentsPage() {
                     Enrollment Timeline ({studentDetail.enrollments.length})
                   </span>
                   <div className="space-y-1 max-h-28 overflow-y-auto">
-                    {studentDetail.enrollments.map((enr: any) => (
+                    {studentDetail.enrollments.map((enr) => (
                       <div key={enr.id} className="px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-100 flex justify-between text-[11px]">
                         <span>{enr.sessionName} — {enr.className} (Sec {enr.sectionName})</span>
                         <Badge variant={enr.status === 'active' ? 'success' : 'default'}>{enr.status}</Badge>
@@ -759,7 +828,7 @@ export default function AdminStudentsPage() {
                     Verified Guardians ({studentDetail.guardians.length})
                   </span>
                   <div className="space-y-1">
-                    {studentDetail.guardians.map((g: any) => (
+                    {studentDetail.guardians.map((g) => (
                       <div key={g.linkId} className="px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-100 flex items-center justify-between text-[11px]">
                         <span>{g.fullName} ({g.relationship}) • {g.phone} [{g.verificationStatus}]</span>
                         {g.verificationStatus === 'verified' && (

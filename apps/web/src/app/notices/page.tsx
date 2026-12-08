@@ -3,16 +3,22 @@
 import React, { useEffect, useState } from 'react';
 import { Navbar } from '../../components/layouts/Navbar';
 import { Footer } from '../../components/layouts/Footer';
-import { Badge } from '../../components/ui/Badge';
 import { Card } from '../../components/ui/Card';
-import { Input } from '../../components/ui/Input';
 import { api } from '../../lib/api';
 import { formatDate } from '../../lib/utils';
-import { siteConfig } from '../../config/site';
-import { Calendar, Bell, Search, FileText, AlertCircle } from 'lucide-react';
+import { Calendar, Search, FileText } from 'lucide-react';
+
+interface PublicNoticeItem {
+  id: string;
+  title: string;
+  content: string;
+  category?: string;
+  isImportant?: boolean;
+  publishDate: string;
+}
 
 export default function NoticesPage() {
-  const [notices, setNotices] = useState<any[]>([]);
+  const [notices, setNotices] = useState<PublicNoticeItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');

@@ -7,7 +7,6 @@ import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
 import { Badge } from '../../../components/ui/Badge';
 import { api } from '../../../lib/api';
-import { useAuth } from '../../../hooks/useAuth';
 import {
   BookOpen,
   CalendarCheck,
@@ -18,10 +17,18 @@ import {
   Layers,
 } from 'lucide-react';
 
+interface TeacherAllocation {
+  id: string;
+  academicSessionId?: string;
+  sectionId?: string;
+  classId: string;
+  academicSession?: { id?: string; name?: string } | null;
+  class?: { id?: string; name?: string; stream?: string } | null;
+  subject?: { id?: string; name?: string; code?: string } | null;
+}
+
 export default function TeacherClassesPage() {
-  const { user } = useAuth();
-  const [profile, setProfile] = useState<any | null>(null);
-  const [allocations, setAllocations] = useState<any[]>([]);
+  const [allocations, setAllocations] = useState<TeacherAllocation[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
@@ -29,9 +36,8 @@ export default function TeacherClassesPage() {
       setIsLoading(true);
       try {
         const meRes = await api.auth.me();
-        if (meRes.data?.profile) {
-          setProfile(meRes.data.profile);
-          setAllocations(meRes.data.profile.allocations || []);
+        if (meRes.data?.profile?.allocations) {
+          setAllocations(meRes.data.profile.allocations);
         }
       } catch (err) {
         console.error('Failed to load teacher class allocations', err);

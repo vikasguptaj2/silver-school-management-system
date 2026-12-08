@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
@@ -13,39 +13,86 @@ import { formatDate } from '../../../lib/utils';
 import { SCHOOL_CLASSES, type AdmissionStatus } from '@sdicusasa/shared';
 import {
   ClipboardList,
-  CheckCircle,
-  XCircle,
-  Clock,
   Eye,
   Search,
   FileText,
   Phone,
-  Mail,
   User,
-  Calendar,
   AlertCircle,
   ExternalLink,
-  ShieldCheck,
   Check,
 } from 'lucide-react';
 
+interface AdmissionDocumentItem {
+  documentType?: string;
+  fileName?: string;
+  mediaAssetId?: string;
+  secureUrl?: string;
+}
+
+interface ClassSectionOption {
+  id: string;
+  name: string;
+  roomNumber?: string | null;
+}
+
+interface ClassListMatch {
+  id: string;
+  name?: string;
+  code?: string;
+  sections?: ClassSectionOption[];
+}
+
+interface AdminAdmissionItem {
+  id: string;
+  applicationNumber: string;
+  studentFirstName: string;
+  studentMiddleName?: string | null;
+  studentLastName: string;
+  dateOfBirth: string;
+  gender: string;
+  bloodGroup?: string | null;
+  applyingForClass: string;
+  stream?: string | null;
+  parentName: string;
+  parentRelationship: string;
+  fatherName?: string | null;
+  motherName?: string | null;
+  phone: string;
+  email: string;
+  addressLine1: string;
+  addressLine2?: string | null;
+  city: string;
+  state: string;
+  pincode: string;
+  previousSchool?: string | null;
+  previousClass?: string | null;
+  previousBoard?: string | null;
+  previousClassMarks?: string | null;
+  status: string;
+  adminRemarks?: string | null;
+  provisioningStatus?: string | null;
+  provisioningError?: string | null;
+  documents?: AdmissionDocumentItem[];
+}
+
 export default function AdminAdmissionsPage() {
-  const [admissions, setAdmissions] = useState<any[]>([]);
+  const [admissions, setAdmissions] = useState<AdminAdmissionItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [classFilter, setClassFilter] = useState('all');
 
-  const [selectedAdmission, setSelectedAdmission] = useState<any | null>(null);
+  const [selectedAdmission, setSelectedAdmission] = useState<AdminAdmissionItem | null>(null);
   const [reviewStatus, setReviewStatus] = useState<AdmissionStatus>('approved');
   const [adminRemarks, setAdminRemarks] = useState('Application and documents verified. Approved for enrollment.');
   const [selectedSectionId, setSelectedSectionId] = useState('');
-  const [sectionsForClass, setSectionsForClass] = useState<any[]>([]);
+  const [sectionsForClass, setSectionsForClass] = useState<ClassSectionOption[]>([]);
   const [isUpdating, setIsUpdating] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  const loadAdmissions = async () => {
+  const loadAdmissions = useCallback(async () => {
     setIsLoading(true);
     try {
       const res = await api.admissions.list({
@@ -60,21 +107,21 @@ export default function AdminAdmissionsPage() {
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [search, statusFilter, classFilter]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      loadAdmissions();
+      void loadAdmissions();
     }, 200);
     return () => clearTimeout(timer);
-  }, [search, statusFilter, classFilter]);
+  }, [loadAdmissions]);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 4000);
   };
 
-  const handleOpenReview = async (adm: any) => {
+  const handleOpenReview = async (adm: AdminAdmissionItem) => {
     setSelectedAdmission(adm);
     setReviewStatus(adm.status === 'enrolled' ? 'approved' : ((adm.status as AdmissionStatus) || 'under_review'));
     setAdminRemarks(adm.adminRemarks || (adm.status === 'approved' ? 'Verified and approved.' : ''));
@@ -91,7 +138,7 @@ export default function AdminAdmissionsPage() {
       }
       if (structRes.status === 'fulfilled' && structRes.value?.data) {
         const clsMatch = structRes.value.data.find(
-          (c: any) =>
+          (c: ClassListMatch) =>
             String(c.name).toLowerCase() === String(adm.applyingForClass).toLowerCase() ||
             String(c.code).toLowerCase() === String(adm.applyingForClass).toLowerCase()
         );
@@ -104,7 +151,7 @@ export default function AdminAdmissionsPage() {
     }
   };
 
-  const handleOpenDoc = async (doc: any) => {
+  const handleOpenDoc = async (doc: AdmissionDocumentItem) => {
     if (!doc.mediaAssetId) {
       if (doc.secureUrl) window.open(doc.secureUrl, '_blank', 'noreferrer');
       return;
@@ -114,8 +161,8 @@ export default function AdminAdmissionsPage() {
       if (res.data?.url) {
         window.open(res.data.url, '_blank', 'noreferrer');
       }
-    } catch (err: any) {
-      setStatusError(err?.message || 'Unable to generate secure document preview URL.');
+    } catch (err: unknown) {
+      setStatusError(err instanceof Error ? err.message : 'Unable to generate secure document preview URL.');
     }
   };
 
@@ -127,8 +174,8 @@ export default function AdminAdmissionsPage() {
       const fresh = await api.admissions.get(admId);
       if (fresh.data) setSelectedAdmission(fresh.data);
       loadAdmissions();
-    } catch (err: any) {
-      setStatusError(err?.message || 'Retry provisioning failed.');
+    } catch (err: unknown) {
+      setStatusError(err instanceof Error ? err.message : 'Retry provisioning failed.');
     } finally {
       setIsUpdating(false);
     }
@@ -158,8 +205,8 @@ export default function AdminAdmissionsPage() {
         setSelectedAdmission(null);
         loadAdmissions();
       }
-    } catch (err: any) {
-      setStatusError(err?.message || 'Failed to update admission status');
+    } catch (err: unknown) {
+      setStatusError(err instanceof Error ? err.message : 'Failed to update admission status');
     } finally {
       setIsUpdating(false);
     }
@@ -411,7 +458,7 @@ export default function AdminAdmissionsPage() {
               </h4>
               {selectedAdmission.documents && selectedAdmission.documents.length > 0 ? (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {selectedAdmission.documents.map((doc: any, i: number) => (
+                  {selectedAdmission.documents.map((doc, i: number) => (
                     <div
                       key={i}
                       className="p-3 rounded-xl border border-slate-200 bg-white flex items-center justify-between gap-3 shadow-2xs"
@@ -465,7 +512,7 @@ export default function AdminAdmissionsPage() {
                     label="Target Section for Enrollment"
                     value={selectedSectionId}
                     onChange={(e) => setSelectedSectionId(e.target.value)}
-                    options={sectionsForClass.map((s: any) => ({
+                    options={sectionsForClass.map((s) => ({
                       value: s.id,
                       label: `Section ${s.name}${s.roomNumber ? ` (${s.roomNumber})` : ''}`,
                     }))}

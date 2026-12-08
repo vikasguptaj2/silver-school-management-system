@@ -1,6 +1,5 @@
 import { z } from 'zod';
-
-export const uuidSchema = z.string().uuid();
+import { uuidSchema } from './common';
 
 export const positivePaiseSchema = z
   .number()

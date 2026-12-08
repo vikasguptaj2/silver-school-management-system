@@ -85,11 +85,7 @@ export default function AdminReportsPage() {
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!selectedReport && allowedReports.length > 0) {
-      setSelectedReport(allowedReports[0].key);
-    }
-  }, [allowedReports, selectedReport]);
+  const activeReport = selectedReport || allowedReports[0]?.key || '';
 
   useEffect(() => {
     api.classes
@@ -104,11 +100,11 @@ export default function AdminReportsPage() {
   }, []);
 
   const loadPreview = useCallback(async () => {
-    if (!selectedReport) return;
+    if (!activeReport) return;
     setIsLoading(true);
     setErrorMsg(null);
     try {
-      const res = await api.reports.fetch(selectedReport, selectedSessionId || undefined);
+      const res = await api.reports.fetch(activeReport, selectedSessionId || undefined);
       setReportData(res.data || null);
     } catch (err: unknown) {
       setReportData(null);
@@ -116,10 +112,13 @@ export default function AdminReportsPage() {
     } finally {
       setIsLoading(false);
     }
-  }, [selectedReport, selectedSessionId]);
+  }, [activeReport, selectedSessionId]);
 
   useEffect(() => {
-    void loadPreview();
+    const timer = setTimeout(() => {
+      void loadPreview();
+    }, 0);
+    return () => clearTimeout(timer);
   }, [loadPreview]);
 
   return (
@@ -139,7 +138,7 @@ export default function AdminReportsPage() {
           ) : (
             <div className="space-y-1.5">
               {allowedReports.map((item) => {
-                const active = selectedReport === item.key;
+                const active = activeReport === item.key;
                 return (
                   <button
                     key={item.key}
@@ -180,9 +179,9 @@ export default function AdminReportsPage() {
               </select>
             </div>
 
-            {selectedReport && (
+            {activeReport && (
               <a
-                href={api.reports.getCsvUrl(selectedReport, selectedSessionId || undefined)}
+                href={api.reports.getCsvUrl(activeReport, selectedSessionId || undefined)}
                 download
               >
                 <Button size="sm" className="gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer">

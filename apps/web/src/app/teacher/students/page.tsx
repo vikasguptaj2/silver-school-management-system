@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
@@ -11,24 +11,42 @@ import { formatDate } from '../../../lib/utils';
 import {
   Users,
   Search,
-  Phone,
-  Mail,
-  User,
   Eye,
   CalendarCheck,
   Award,
-  AlertCircle,
-  Layers,
 } from 'lucide-react';
 import Link from 'next/link';
 
+interface TeacherAllocation {
+  id: string;
+  academicSessionId?: string;
+  sectionId?: string;
+  classId: string;
+  class?: { id?: string; name?: string; stream?: string } | null;
+  subject?: { id?: string; name?: string; code?: string } | null;
+}
+
+interface TeacherStudentItem {
+  id: string;
+  admissionNumber?: string;
+  firstName?: string;
+  lastName?: string;
+  gender?: string;
+  rollNumber?: string | null;
+  status?: string;
+  dateOfBirth?: string;
+  fatherName?: string;
+  guardianName?: string;
+  class?: { name?: string } | null;
+}
+
 export default function TeacherStudentsPage() {
-  const [allocations, setAllocations] = useState<any[]>([]);
-  const [students, setStudents] = useState<any[]>([]);
+  const [allocations, setAllocations] = useState<TeacherAllocation[]>([]);
+  const [students, setStudents] = useState<TeacherStudentItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [classFilter, setClassFilter] = useState('all');
-  const [selectedStudent, setSelectedStudent] = useState<any | null>(null);
+  const [selectedStudent, setSelectedStudent] = useState<TeacherStudentItem | null>(null);
 
   // Load teacher profile allocations
   useEffect(() => {
@@ -45,7 +63,7 @@ export default function TeacherStudentsPage() {
     loadTeacherProfile();
   }, []);
 
-  const loadStudents = async () => {
+  const loadStudents = useCallback(async () => {
     setIsLoading(true);
     try {
       const res = await api.students.list({
@@ -59,21 +77,21 @@ export default function TeacherStudentsPage() {
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [search, classFilter]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      loadStudents();
+      void loadStudents();
     }, 200);
     return () => clearTimeout(timer);
-  }, [search, classFilter]);
+  }, [loadStudents]);
 
   // Unique assigned classes for filtering
   const uniqueAssignedClasses = Array.from(
     new Map(
       allocations
-        .filter((a) => a.class)
-        .map((a) => [a.classId, { id: a.classId, name: `${a.class.name} (${a.class.stream || 'General'})` }])
+        .filter((a): a is TeacherAllocation & { class: NonNullable<TeacherAllocation['class']> } => Boolean(a.class))
+        .map((a) => [a.classId, { id: a.classId, name: `${a.class.name || 'Class'} (${a.class.stream || 'General'})` }])
     ).values()
   );
 

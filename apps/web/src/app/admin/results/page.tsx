@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
-import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
+import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
 import { Badge } from '../../../components/ui/Badge';
 import { Input } from '../../../components/ui/Input';
@@ -13,9 +13,39 @@ import { formatDate } from '../../../lib/utils';
 import { Award, Plus, Calendar, BookOpen, Trash2, Pencil, CheckCircle2 } from 'lucide-react';
 import { EXAM_TYPES, type ExamType } from '@sdicusasa/shared';
 
+interface ExamSessionItem {
+  id: string;
+  name: string;
+  isCurrent?: boolean;
+}
+
+interface AdminExamItem {
+  id: string;
+  name: string;
+  examType: ExamType;
+  startDate?: string;
+  endDate?: string;
+  academicSessionId?: string;
+  academicSession?: { name?: string } | null;
+  isPublished?: boolean;
+  status?: string;
+  subjectCount?: number;
+  subjects?: unknown[];
+}
+
+interface EditingExamForm {
+  id: string;
+  name: string;
+  examType: ExamType;
+  startDate: string;
+  endDate: string;
+  academicSessionId: string;
+  isPublished: boolean;
+}
+
 export default function AdminResultsPage() {
-  const [exams, setExams] = useState<any[]>([]);
-  const [sessions, setSessions] = useState<any[]>([]);
+  const [exams, setExams] = useState<AdminExamItem[]>([]);
+  const [sessions, setSessions] = useState<ExamSessionItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
@@ -29,7 +59,7 @@ export default function AdminResultsPage() {
     isPublished: true,
   });
 
-  const [editingExam, setEditingExam] = useState<any | null>(null);
+  const [editingExam, setEditingExam] = useState<EditingExamForm | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const loadExams = async () => {
@@ -43,7 +73,7 @@ export default function AdminResultsPage() {
       if (examRes.data) setExams(examRes.data);
       if (sessRes.data) {
         setSessions(sessRes.data);
-        const current = sessRes.data.find((s: any) => s.isCurrent) || sessRes.data[0];
+        const current = sessRes.data.find((s: ExamSessionItem) => Boolean(s.isCurrent)) || sessRes.data[0];
         if (current) setNewExam((prev) => ({ ...prev, academicSessionId: current.id }));
       }
     } catch (err) {
@@ -54,7 +84,10 @@ export default function AdminResultsPage() {
   };
 
   useEffect(() => {
-    loadExams();
+    const timer = setTimeout(() => {
+      void loadExams();
+    }, 0);
+    return () => clearTimeout(timer);
   }, []);
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -77,8 +110,8 @@ export default function AdminResultsPage() {
       setIsModalOpen(false);
       showToast('Examination schedule created & subjects mapped cleanly!');
       loadExams();
-    } catch (err: any) {
-      alert(err?.message || 'Failed to schedule exam');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to schedule exam');
     } finally {
       setIsSubmitting(false);
     }
@@ -91,8 +124,8 @@ export default function AdminResultsPage() {
       const res = await api.results.publishExam(examId);
       showToast(`Exam published! Report cards generated: ${res.data?.reportCards ?? 0}`);
       loadExams();
-    } catch (err: any) {
-      alert(err?.message || 'Failed to publish exam');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to publish exam');
     } finally {
       setIsSubmitting(false);
     }
@@ -114,14 +147,14 @@ export default function AdminResultsPage() {
           : 'Correction requested — marks unlocked for teacher revision.'
       );
       loadExams();
-    } catch (err: any) {
-      alert(err?.message || 'Failed to update exam review state');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to update exam review state');
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleOpenEdit = (exam: any) => {
+  const handleOpenEdit = (exam: AdminExamItem) => {
     setEditingExam({
       id: exam.id,
       name: exam.name,
@@ -153,8 +186,8 @@ export default function AdminResultsPage() {
       setIsEditModalOpen(false);
       showToast('Examination schedule updated successfully!');
       loadExams();
-    } catch (err: any) {
-      alert(err?.message || 'Failed to update exam');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to update exam');
     } finally {
       setIsSubmitting(false);
     }
@@ -166,7 +199,7 @@ export default function AdminResultsPage() {
       const res = await api.results.deleteExam(id);
       showToast(res?.message || 'Exam schedule deleted successfully.');
       loadExams();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Failed to delete exam:', err);
       loadExams();
     }
@@ -310,7 +343,7 @@ export default function AdminResultsPage() {
             label="Exam Category"
             required
             value={newExam.examType}
-            onChange={(e) => setNewExam({ ...newExam, examType: e.target.value as any })}
+            onChange={(e) => setNewExam({ ...newExam, examType: e.target.value as ExamType })}
             options={EXAM_TYPES.map((t) => ({ label: t, value: t }))}
           />
 
@@ -375,7 +408,7 @@ export default function AdminResultsPage() {
               label="Exam Category"
               required
               value={editingExam.examType}
-              onChange={(e) => setEditingExam({ ...editingExam, examType: e.target.value as any })}
+              onChange={(e) => setEditingExam({ ...editingExam, examType: e.target.value as ExamType })}
               options={EXAM_TYPES.map((t) => ({ label: t, value: t }))}
             />
 

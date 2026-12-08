@@ -9,7 +9,7 @@ const schema = z.object({ role: z.string().trim().min(2).max(40) });
 export async function POST(req: NextRequest) {
   const requestId = getRequestId(req);
   try {
-    const actor = await requireActor(req);
+    const actor = await requireActor(req, { allowMustChangePassword: true });
     const body = schema.parse(await req.json().catch(() => null));
     const result = await switchSessionRole(actor, body.role, requestId);
     return jsonOk(

@@ -7,7 +7,7 @@ import { Badge } from '../../../components/ui/Badge';
 import { useAuth } from '../../../hooks/useAuth';
 import { api } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
-import { CalendarCheck, CheckCircle2, XCircle, Clock, Users, Layers } from 'lucide-react';
+import { CalendarCheck, Users, Layers } from 'lucide-react';
 
 interface ChildItem {
   studentId: string;
@@ -24,6 +24,22 @@ interface EnrollmentOption {
   status: string;
 }
 
+interface AttendanceRecordItem {
+  id: string;
+  attendance_date?: string;
+  date?: string;
+  status: string;
+  remarks?: string | null;
+}
+
+interface AttendanceSummaryData {
+  percentage: number | null;
+  presentDays: number;
+  absentDays: number;
+  lateDays: number;
+  records: AttendanceRecordItem[];
+}
+
 export default function StudentAttendancePage() {
   const { user } = useAuth();
   const isParent = user?.role === 'parent' || user?.activeRole === 'guardian';
@@ -31,7 +47,7 @@ export default function StudentAttendancePage() {
   const [selectedStudentId, setSelectedStudentId] = useState<string>('');
   const [enrollments, setEnrollments] = useState<EnrollmentOption[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<string>('');
-  const [summary, setSummary] = useState<any | null>(null);
+  const [summary, setSummary] = useState<AttendanceSummaryData | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
@@ -205,7 +221,7 @@ export default function StudentAttendancePage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {summary.records.map((r: any) => (
+                {summary.records.map((r) => (
                   <tr key={r.id} className="hover:bg-slate-50/80 transition-colors">
                     <td className="px-6 py-3.5 font-bold text-slate-900 font-mono">
                       {formatDate(r.attendance_date || r.date)}

@@ -746,7 +746,16 @@ export async function approveAndEnrollAdmission(params: {
       );
     }
 
-    // 5. Update Admission Row & History
+    // 5. Bind uploaded admission documents to the newly enrolled student owner
+    await client.query(
+      `UPDATE public.media_assets ma
+       SET owner_type = 'student', owner_id = $3, updated_at = now()
+       FROM public.admission_documents ad
+       WHERE ad.admission_id = $1 AND ad.school_id = $2 AND ad.media_asset_id = ma.id`,
+      [adm.id, params.actor.schoolId, studentId]
+    );
+
+    // 6. Update Admission Row & History
     await client.query(
       `UPDATE public.admissions
        SET status = 'enrolled',

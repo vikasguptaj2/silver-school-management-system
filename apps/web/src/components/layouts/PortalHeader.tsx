@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { User, Menu, KeyRound, ShieldAlert, CheckCircle2, AlertCircle } from 'lucide-react';
 import { Badge } from '../ui/Badge';
 import { Button } from '../ui/Button';
@@ -39,6 +39,20 @@ export function PortalHeader({ title, subtitle, role, onToggleSidebar }: PortalH
   const [pwdSuccess, setPwdSuccess] = useState<string | null>(null);
   const [isSwitchingRole, setIsSwitchingRole] = useState(false);
   const [roleSwitchError, setRoleSwitchError] = useState<string | null>(null);
+  const promptedTempPwdRef = useRef(false);
+
+  useEffect(() => {
+    if (!user?.mustChangePassword) {
+      promptedTempPwdRef.current = false;
+      return;
+    }
+    if (promptedTempPwdRef.current) return;
+    const timer = setTimeout(() => {
+      promptedTempPwdRef.current = true;
+      setIsPwdModalOpen(true);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [user?.mustChangePassword]);
 
   const roleBadges = {
     admin: { label: ROLE_LABELS[user?.activeRole || 'admin'] || 'Administrator', variant: 'danger' as const },

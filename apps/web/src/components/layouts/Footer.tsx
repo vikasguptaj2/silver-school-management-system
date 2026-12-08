@@ -9,9 +9,6 @@ import {
   Mail,
   MapPin,
   Globe,
-  Shield,
-  ArrowRight,
-  Sparkles,
 } from 'lucide-react';
 
 export function Footer() {

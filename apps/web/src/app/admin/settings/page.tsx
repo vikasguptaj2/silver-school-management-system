@@ -119,8 +119,8 @@ export default function AdminSettingsPage() {
       setPasswordSuccessMsg('Administrator portal password updated successfully!');
       setPasswordForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
       setTimeout(() => setPasswordSuccessMsg(null), 4000);
-    } catch (err: any) {
-      setPasswordErrorMsg(err?.message || 'Failed to update administrator password');
+    } catch (err: unknown) {
+      setPasswordErrorMsg(err instanceof Error ? err.message : 'Failed to update administrator password');
     } finally {
       setIsChangingPassword(false);
     }

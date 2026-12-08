@@ -2,22 +2,8 @@ import React from 'react';
 import Link from 'next/link';
 import { Navbar } from '../../components/layouts/Navbar';
 import { Footer } from '../../components/layouts/Footer';
-import { Badge } from '../../components/ui/Badge';
-import { Card } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
 import { siteConfig } from '../../config/site';
-import {
-  BookOpen,
-  CheckCircle,
-  Award,
-  Atom,
-  Calculator,
-  Palette,
-  Sparkles,
-  ArrowRight,
-  School,
-  FileCheck,
-} from 'lucide-react';
 import { AcademicsCurriculumList } from '../../components/public/AcademicsCurriculumList';
 
 export const metadata = {

@@ -12,7 +12,7 @@ const schema = z.object({
 export async function POST(req: NextRequest) {
   const requestId = getRequestId(req);
   try {
-    const actor = await requireActor(req);
+    const actor = await requireActor(req, { allowMustChangePassword: true });
     const body = schema.parse(await req.json().catch(() => null));
     await changePasswordForActor({
       actor,

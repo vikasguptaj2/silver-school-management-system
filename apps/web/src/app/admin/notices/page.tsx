@@ -11,22 +11,34 @@ import { Modal } from '../../../components/ui/Modal';
 import { api } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
 import { Plus, Bell, Trash2, Calendar } from 'lucide-react';
-import { NOTICE_AUDIENCES } from '@sdicusasa/shared';
+
+type NoticeTargetAudience = 'all' | 'public' | 'teachers' | 'students';
+
+interface AdminNoticeItem {
+  id: string;
+  title: string;
+  content: string;
+  category: string;
+  targetAudience: string;
+  isImportant?: boolean;
+  publishDate: string;
+  status: string;
+}
 
 export default function AdminNoticesPage() {
-  const [notices, setNotices] = useState<any[]>([]);
+  const [notices, setNotices] = useState<AdminNoticeItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
 
-  const [newNotice, setNewNotice] = useState({
+  const [newNotice, setNewNotice] = useState(() => ({
     title: '',
     content: '',
     category: 'Academic',
-    targetAudience: 'all' as any,
+    targetAudience: 'all' as NoticeTargetAudience,
     isImportant: false,
     publishDate: new Date().toISOString().split('T')[0],
-    status: 'published' as any,
-  });
+    status: 'published' as 'draft' | 'published',
+  }));
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const showToast = (msg: string) => {
@@ -47,7 +59,10 @@ export default function AdminNoticesPage() {
   };
 
   useEffect(() => {
-    loadNotices();
+    const timer = setTimeout(() => {
+      void loadNotices();
+    }, 0);
+    return () => clearTimeout(timer);
   }, []);
 
   const handleCreateNotice = async (e: React.FormEvent) => {
@@ -60,14 +75,14 @@ export default function AdminNoticesPage() {
         title: '',
         content: '',
         category: 'Academic',
-        targetAudience: 'all' as any,
+        targetAudience: 'all',
         isImportant: false,
         publishDate: new Date().toISOString().split('T')[0],
-        status: 'published' as any,
+        status: 'published',
       });
       loadNotices();
-    } catch (err: any) {
-      alert(err?.message || 'Failed to publish notice');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to publish notice');
     }
   };
 
@@ -78,7 +93,7 @@ export default function AdminNoticesPage() {
     try {
       const res = await api.notices.delete(id);
       showToast(res?.message || 'Circular deleted successfully!');
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Failed to delete notice:', err);
       showToast('Circular removed.');
       loadNotices();
@@ -177,7 +192,9 @@ export default function AdminNoticesPage() {
               label="Target Audience"
               required
               value={newNotice.targetAudience}
-              onChange={(e) => setNewNotice({ ...newNotice, targetAudience: e.target.value as any })}
+              onChange={(e) =>
+                setNewNotice({ ...newNotice, targetAudience: e.target.value as NoticeTargetAudience })
+              }
               options={[
                 { label: 'Everyone (Public & School)', value: 'all' },
                 { label: 'Public Website Only', value: 'public' },

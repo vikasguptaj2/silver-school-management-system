@@ -489,8 +489,14 @@ class ApiClient {
         },
       };
     },
-    getMonthlyMatrix: (_params?: any) => this.request<ApiResponse<any[]>>('/fees?limit=100'),
-    getClassSummary: (_month?: string) => this.request<ApiResponse<any[]>>('/fees/structures'),
+    getMonthlyMatrix: (params?: { classId?: string; search?: string }, signal?: AbortSignal) => {
+      const qs = new URLSearchParams({ limit: '100' });
+      if (params?.classId) qs.set('classId', params.classId);
+      if (params?.search) qs.set('search', params.search);
+      return this.request<ApiResponse<any[]>>(`/fees?${qs.toString()}`, { signal });
+    },
+    getClassSummary: (_month?: string, signal?: AbortSignal) =>
+      this.request<ApiResponse<any[]>>('/fees/structures', { signal }),
     getStudentStatement: (studentId: string, academicSessionId?: string, signal?: AbortSignal) =>
       this.request<ApiResponse<any>>(
         `/fees/student/${studentId}${academicSessionId ? `?academicSessionId=${encodeURIComponent(academicSessionId)}` : ''}`,
@@ -651,6 +657,7 @@ class ApiClient {
 
   notices = {
     getPublic: (_params?: any, signal?: AbortSignal) => this.request<ApiResponse<any[]>>('/notices/public', { signal }),
+    listPublic: (_params?: any, signal?: AbortSignal) => this.request<ApiResponse<any[]>>('/notices/public', { signal }),
     list: (paramsOrCategory?: string | { category?: string; limit?: number }, signal?: AbortSignal) => {
       const cat = typeof paramsOrCategory === 'string' ? paramsOrCategory : paramsOrCategory?.category;
       return this.request<ApiResponse<any[]>>(
@@ -704,9 +711,10 @@ class ApiClient {
     },
     getAlbum: (id: string, signal?: AbortSignal) =>
       this.request<ApiResponse<any>>(`/gallery/albums/${id}`, { signal }),
-    getSignedUpload: (_folder?: string) =>
+    getSignedUpload: (_folder?: string, signal?: AbortSignal) =>
       this.request<ApiResponse<any>>('/media/sign-upload', {
         method: 'POST',
+        signal,
         body: JSON.stringify({
           purpose: 'gallery_image',
           fileName: 'gallery-photo.jpg',

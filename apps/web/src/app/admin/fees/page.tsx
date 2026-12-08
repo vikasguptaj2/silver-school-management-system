@@ -1,8 +1,8 @@
 'use client';
 
-import React, { useEffect, useState, useMemo } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
-import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
+import { Card } from '../../../components/ui/Card';
 import { StatCard } from '../../../components/ui/StatCard';
 import { Badge } from '../../../components/ui/Badge';
 import { Button } from '../../../components/ui/Button';
@@ -17,7 +17,6 @@ import {
   CheckCircle,
   AlertCircle,
   Plus,
-  Search,
   DollarSign,
   TrendingUp,
   Receipt,
@@ -30,12 +29,116 @@ import {
   Edit2,
 } from 'lucide-react';
 import {
-  ACADEMIC_MONTHS,
   getAcademicMonthsForSession,
-  getCalendarYearForAcademicMonth,
   formatAcademicMonth,
   cleanMonthName,
 } from '@sdicusasa/shared';
+
+interface ClassOption {
+  id: string;
+  name: string;
+}
+
+interface MonthlyFeeItem {
+  id: string;
+  studentId: string;
+  studentName: string;
+  admissionNumber: string;
+  className: string;
+  requiredFee: number;
+  balancePaise?: number;
+  amountPaise?: number;
+  discountPaise?: number;
+  paidPaise?: number;
+  paymentDate?: string | null;
+  status: string;
+  monthLabel?: string;
+  month?: string;
+  latestPaymentId?: string;
+  receiptNumber?: string;
+  paymentMode?: string;
+  recordedBy?: string;
+}
+
+interface MatrixMonthItem {
+  status: string;
+  requiredFee: number;
+  receiptNumber?: string | null;
+}
+
+interface MatrixRowItem {
+  student: {
+    id: string;
+    firstName: string;
+    lastName: string;
+    admissionNumber: string;
+    className: string;
+  };
+  months: MatrixMonthItem[];
+  totalDue: number;
+  totalPaid: number;
+  outstanding: number;
+}
+
+interface ClassSummaryRow {
+  classId: string;
+  className: string;
+  expected: number;
+  paid: number;
+  due: number;
+  paidCount: number;
+  dueCount: number;
+  collectionRate: number;
+}
+
+interface FeeStructureItem {
+  id: string;
+  amount: string;
+  amountPaise?: number;
+  dueDate: string;
+  class?: { name?: string };
+  category?: { name?: string };
+  academicSession?: { name?: string };
+}
+
+interface FeeSessionItem {
+  id: string;
+  name: string;
+  isDefault?: boolean;
+  isCurrent?: boolean;
+}
+
+interface CashClosingItem {
+  id: string;
+  closingDate: string;
+  systemCashPaise: number;
+  declaredCashPaise: number;
+  variancePaise: number;
+  notes?: string | null;
+}
+
+interface CashClosingData {
+  targetDate?: string;
+  cashCollectedPaise?: number;
+  cashRefundedPaise?: number;
+  liveSystemCashPaise?: number;
+  closings?: CashClosingItem[];
+}
+
+interface ReconciliationPaymentItem {
+  id: string;
+  receiptNumber?: string | null;
+  studentName: string;
+  admissionNumber: string;
+  method: string;
+  amountPaise: number;
+  status: string;
+  collectionDate: string;
+}
+
+interface ReconciliationData {
+  recentPayments?: ReconciliationPaymentItem[];
+}
 
 export default function AdminFeesPage() {
   const [activeTab, setActiveTab] = useState<'monthly' | 'matrix' | 'tariffs' | 'classes' | 'closing' | 'reconciliation'>('monthly');
@@ -65,33 +168,28 @@ export default function AdminFeesPage() {
   const [selectedStatus, setSelectedStatus] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Keep selectedMonth synchronized whenever academic session changes
-  useEffect(() => {
-    if (sessionMonths.length > 0) {
-      const clean = cleanMonthName(selectedMonth);
-      const matching = sessionMonths.find(
-        (m) => m.label === selectedMonth || (clean && m.month === clean)
-      );
-      if (matching && matching.label !== selectedMonth) {
-        setSelectedMonth(matching.label);
-      } else if (!matching) {
-        setSelectedMonth(sessionMonths[4]?.label || sessionMonths[0]?.label);
-      }
-    }
-  }, [sessionMonths]);
+  // Keep selectedMonth derived whenever academic session changes
+  const effectiveMonth = useMemo(() => {
+    if (sessionMonths.length === 0) return selectedMonth;
+    const clean = cleanMonthName(selectedMonth);
+    const matching = sessionMonths.find(
+      (m) => m.label === selectedMonth || (clean && m.month === clean)
+    );
+    if (matching) return matching.label;
+    return sessionMonths[4]?.label || sessionMonths[0]?.label || selectedMonth;
+  }, [sessionMonths, selectedMonth]);
 
   // Data States
-  const [classesList, setClassesList] = useState<any[]>([]);
-  const [monthlyFeesData, setMonthlyFeesData] = useState<{ items: any[]; total: number; page: number; limit: number }>({
+  const [classesList, setClassesList] = useState<ClassOption[]>([]);
+  const [monthlyFeesData, setMonthlyFeesData] = useState<{ items: MonthlyFeeItem[]; total: number; page: number; limit: number }>({
     items: [],
     total: 0,
     page: 1,
     limit: 50,
   });
-  const [matrixData, setMatrixData] = useState<any[]>([]);
-  const [classSummary, setClassSummary] = useState<any[]>([]);
-  const [structures, setStructures] = useState<any[]>([]);
-  const [categories, setCategories] = useState<any[]>([]);
+  const [matrixData, setMatrixData] = useState<MatrixRowItem[]>([]);
+  const [classSummary, setClassSummary] = useState<ClassSummaryRow[]>([]);
+  const [structures, setStructures] = useState<FeeStructureItem[]>([]);
 
   // Loading States
   const [isLoading, setIsLoading] = useState(true);
@@ -99,16 +197,15 @@ export default function AdminFeesPage() {
 
   // Dialog State: Mark Monthly Fee as Paid / Counter Cash
   const [isMarkPaidModalOpen, setIsMarkPaidModalOpen] = useState(false);
-  const [targetFeeItem, setTargetFeeItem] = useState<any | null>(null);
-  const [paymentDate, setPaymentDate] = useState(new Date().toISOString().split('T')[0]);
+  const [targetFeeItem, setTargetFeeItem] = useState<MonthlyFeeItem | null>(null);
+  const [paymentDate, setPaymentDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [paymentAmountRupees, setPaymentAmountRupees] = useState('');
   const [paymentMode, setPaymentMode] = useState<'cash'>('cash');
-  const [paymentRef, setPaymentRef] = useState('');
   const [paymentRemarks, setPaymentRemarks] = useState('');
 
   // Dialog State: View Paid Details / Non-Destructive Reversal
   const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
-  const [detailFeeItem, setDetailFeeItem] = useState<any | null>(null);
+  const [detailFeeItem, setDetailFeeItem] = useState<MonthlyFeeItem | null>(null);
   const [isReceiptOpen, setIsReceiptOpen] = useState(false);
   const [receiptLoading, setReceiptLoading] = useState(false);
   const [receiptError, setReceiptError] = useState<string | null>(null);
@@ -122,8 +219,8 @@ export default function AdminFeesPage() {
     try {
       const res = await api.receipts.get(lookupId);
       setActiveReceipt(res.data as OfficialReceiptData);
-    } catch (err: any) {
-      setReceiptError(err?.message || 'Unable to load official receipt.');
+    } catch (err: unknown) {
+      setReceiptError(err instanceof Error ? err.message : 'Unable to load official receipt.');
     } finally {
       setReceiptLoading(false);
     }
@@ -131,22 +228,22 @@ export default function AdminFeesPage() {
 
   // Dialog State: Edit Class Fee Tariff
   const [isEditTariffModalOpen, setIsEditTariffModalOpen] = useState(false);
-  const [editTariffItem, setEditTariffItem] = useState<any | null>(null);
+  const [editTariffItem, setEditTariffItem] = useState<FeeStructureItem | null>(null);
   const [editTariffAmount, setEditTariffAmount] = useState('');
   const [editTariffDueDate, setEditTariffDueDate] = useState('');
 
   // Dialog State: Generate Monthly Charges & Adjustment
-  const [sessions, setSessions] = useState<any[]>([]);
+  const [sessions, setSessions] = useState<FeeSessionItem[]>([]);
   const [isGenerateModalOpen, setIsGenerateModalOpen] = useState(false);
   const [genForm, setGenForm] = useState({ academicSessionId: '', periodKey: '', monthLabel: '', dueDate: '' });
-  const [adjustItem, setAdjustItem] = useState<any | null>(null);
+  const [adjustItem, setAdjustItem] = useState<MonthlyFeeItem | null>(null);
   const [adjustForm, setAdjustForm] = useState({ adjustmentType: 'discount' as 'discount' | 'waiver' | 'late_fee', amountRupees: '', reason: '' });
 
   // Cash Closing & Reconciliation State
-  const [closingData, setClosingData] = useState<any | null>(null);
+  const [closingData, setClosingData] = useState<CashClosingData | null>(null);
   const [closingDeclaredRupees, setClosingDeclaredRupees] = useState('');
   const [closingNotes, setClosingNotes] = useState('');
-  const [reconData, setReconData] = useState<any | null>(null);
+  const [reconData, setReconData] = useState<ReconciliationData | null>(null);
 
   // Toast State
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -156,30 +253,28 @@ export default function AdminFeesPage() {
   };
 
   // 1. Load Initial Classes & Structures
-  const loadMetadata = async () => {
+  const loadMetadata = useCallback(async () => {
     try {
-      const [clsRes, catRes, structRes, sessRes] = await Promise.all([
+      const [clsRes, structRes, sessRes] = await Promise.all([
         api.classes.list(),
-        api.fees.getCategories(),
         api.fees.getStructures(),
         api.classes.getSessions(),
       ]);
       if (clsRes.data) setClassesList(clsRes.data);
-      if (catRes.data) setCategories(catRes.data);
       if (structRes.data) setStructures(structRes.data);
       if (sessRes.data) {
         setSessions(sessRes.data);
-        const cur = sessRes.data.find((s: any) => s.isDefault || s.isCurrent) || sessRes.data[0];
-        if (cur && !genForm.academicSessionId) {
-          setGenForm((prev) => ({ ...prev, academicSessionId: cur.id }));
+        const cur = sessRes.data.find((s: FeeSessionItem) => Boolean(s.isDefault || s.isCurrent)) || sessRes.data[0];
+        if (cur) {
+          setGenForm((prev) => (prev.academicSessionId ? prev : { ...prev, academicSessionId: cur.id }));
         }
       }
     } catch (err) {
       console.error('Failed to load fee metadata', err);
     }
-  };
+  }, []);
 
-  const loadClosing = async () => {
+  const loadClosing = useCallback(async () => {
     try {
       const res = await api.fees.getCashClosings();
       if (res.data) {
@@ -189,35 +284,35 @@ export default function AdminFeesPage() {
     } catch (err) {
       console.error('Failed to load cash closings', err);
     }
-  };
+  }, []);
 
-  const loadReconciliation = async () => {
+  const loadReconciliation = useCallback(async () => {
     try {
       const res = await api.fees.getReconciliations();
       if (res.data) setReconData(res.data);
     } catch (err) {
       console.error('Failed to load reconciliations', err);
     }
-  };
+  }, []);
 
   // 2. Load Stats
-  const loadStats = async () => {
+  const loadStats = useCallback(async () => {
     try {
-      const res = await api.fees.getStats(selectedMonth, selectedClass || undefined);
+      const res = await api.fees.getStats(effectiveMonth, selectedClass || undefined);
       if (res.data) setStats(res.data);
     } catch (err) {
       console.error('Failed to load fee stats', err);
     }
-  };
+  }, [effectiveMonth, selectedClass]);
 
   // 3. Load Main Working Data (Monthly Fees)
-  const loadMonthlyFees = async () => {
+  const loadMonthlyFees = useCallback(async () => {
     setIsLoading(true);
     try {
       const res = await api.fees.getMonthlyFees({
-        month: selectedMonth,
+        month: effectiveMonth,
         classId: selectedClass || undefined,
-        status: selectedStatus !== 'all' ? (selectedStatus as any) : undefined,
+        status: selectedStatus !== 'all' ? selectedStatus : undefined,
         search: searchQuery.trim() || undefined,
         limit: 100,
       });
@@ -227,10 +322,10 @@ export default function AdminFeesPage() {
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [effectiveMonth, selectedClass, selectedStatus, searchQuery]);
 
   // 4. Load Secondary Tabs Data on-demand
-  const loadMatrixData = async () => {
+  const loadMatrixData = useCallback(async () => {
     try {
       const res = await api.fees.getMonthlyMatrix({
         classId: selectedClass || undefined,
@@ -240,32 +335,38 @@ export default function AdminFeesPage() {
     } catch (err) {
       console.error('Failed to load matrix', err);
     }
-  };
+  }, [selectedClass, searchQuery]);
 
-  const loadClassSummary = async () => {
+  const loadClassSummary = useCallback(async () => {
     try {
-      const res = await api.fees.getClassSummary(selectedMonth);
+      const res = await api.fees.getClassSummary(effectiveMonth);
       if (res.data) setClassSummary(res.data);
     } catch (err) {
       console.error('Failed to load class summary', err);
     }
-  };
+  }, [effectiveMonth]);
 
   useEffect(() => {
-    loadMetadata();
-  }, []);
+    const timer = setTimeout(() => {
+      void loadMetadata();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [loadMetadata]);
 
   useEffect(() => {
-    loadStats();
-    if (activeTab === 'monthly') loadMonthlyFees();
-    if (activeTab === 'matrix') loadMatrixData();
-    if (activeTab === 'classes') loadClassSummary();
-    if (activeTab === 'closing') loadClosing();
-    if (activeTab === 'reconciliation') loadReconciliation();
-  }, [selectedMonth, selectedClass, selectedStatus, searchQuery, activeTab]);
+    const timer = setTimeout(() => {
+      void loadStats();
+      if (activeTab === 'monthly') void loadMonthlyFees();
+      if (activeTab === 'matrix') void loadMatrixData();
+      if (activeTab === 'classes') void loadClassSummary();
+      if (activeTab === 'closing') void loadClosing();
+      if (activeTab === 'reconciliation') void loadReconciliation();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [activeTab, loadStats, loadMonthlyFees, loadMatrixData, loadClassSummary, loadClosing, loadReconciliation]);
 
   // Action: Open Counter Cash Collection Dialog
-  const handleOpenMarkPaid = (item: any) => {
+  const handleOpenMarkPaid = (item: MonthlyFeeItem) => {
     const remainingPaise =
       item.balancePaise ??
       Math.max(0, (item.amountPaise || 0) - (item.discountPaise || 0) - (item.paidPaise || 0));
@@ -273,7 +374,6 @@ export default function AdminFeesPage() {
     setPaymentDate(new Date().toISOString().split('T')[0]);
     setPaymentAmountRupees((remainingPaise / 100).toFixed(2));
     setPaymentMode('cash');
-    setPaymentRef('');
     setPaymentRemarks('');
     setIsMarkPaidModalOpen(true);
   };
@@ -310,16 +410,16 @@ export default function AdminFeesPage() {
       );
       setIsMarkPaidModalOpen(false);
       await Promise.all([loadStats(), loadMonthlyFees()]);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Cash payment failed:', err);
-      alert(err?.message || 'Failed to record cash payment.');
+      alert(err instanceof Error ? err.message : 'Failed to record cash payment.');
     } finally {
       setIsSubmitting(false);
     }
   };
 
   // Action: Open Paid Detail Dialog
-  const handleOpenDetail = (item: any) => {
+  const handleOpenDetail = (item: MonthlyFeeItem) => {
     setDetailFeeItem(item);
     setIsDetailModalOpen(true);
   };
@@ -346,15 +446,15 @@ export default function AdminFeesPage() {
       showToast(`Reversal confirmed cleanly (${res.data?.paymentStatus || 'reversed'}).`);
       setIsDetailModalOpen(false);
       await Promise.all([loadStats(), loadMonthlyFees()]);
-    } catch (err: any) {
-      alert(err?.message || 'Failed to reverse payment');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to reverse payment');
     } finally {
       setIsSubmitting(false);
     }
   };
 
   // Action: Edit Class Fee Tariff (Integer Paise + Versioned)
-  const handleOpenEditTariff = (st: any) => {
+  const handleOpenEditTariff = (st: FeeStructureItem) => {
     setEditTariffItem(st);
     setEditTariffAmount(String(st.amount ?? (st.amountPaise ? st.amountPaise / 100 : '')));
     setEditTariffDueDate(st.dueDate);
@@ -380,8 +480,8 @@ export default function AdminFeesPage() {
       showToast('Fee tariff updated (versioned without altering previously billed ledger items).');
       setIsEditTariffModalOpen(false);
       loadMetadata();
-    } catch (err: any) {
-      alert(err?.message || 'Failed to update tariff');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to update tariff');
     } finally {
       setIsSubmitting(false);
     }
@@ -404,8 +504,8 @@ export default function AdminFeesPage() {
         `Generated ${res.data?.generatedCount ?? 0} fee charges cleanly (skipped ${res.data?.skippedCount ?? 0} existing).`
       );
       await Promise.all([loadStats(), loadMonthlyFees()]);
-    } catch (err: any) {
-      alert(err?.message || 'Fee generation failed');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Fee generation failed');
     } finally {
       setIsSubmitting(false);
     }
@@ -431,8 +531,8 @@ export default function AdminFeesPage() {
       setAdjustForm({ adjustmentType: 'discount', amountRupees: '', reason: '' });
       showToast('Fee adjustment applied and audited!');
       await Promise.all([loadStats(), loadMonthlyFees()]);
-    } catch (err: any) {
-      alert(err?.message || 'Adjustment failed');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Adjustment failed');
     } finally {
       setIsSubmitting(false);
     }
@@ -452,8 +552,8 @@ export default function AdminFeesPage() {
       setClosingNotes('');
       showToast('Daily cash drawer closing recorded cleanly!');
       loadClosing();
-    } catch (err: any) {
-      alert(err?.message || 'Cash closing failed');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Cash closing failed');
     } finally {
       setIsSubmitting(false);
     }
@@ -467,8 +567,8 @@ export default function AdminFeesPage() {
         `Reconciliation run: checked ${res.data?.checked ?? 0}, recovered ${res.data?.postedRecovered ?? 0}, expired ${res.data?.expiredReleased ?? 0}.`
       );
       loadReconciliation();
-    } catch (err: any) {
-      alert(err?.message || 'Reconciliation failed');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Reconciliation failed');
     } finally {
       setIsSubmitting(false);
     }
@@ -504,7 +604,7 @@ export default function AdminFeesPage() {
 
             {/* Month Selector */}
             <select
-              value={selectedMonth}
+              value={effectiveMonth}
               onChange={(e) => setSelectedMonth(e.target.value)}
               className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 shadow-2xs cursor-pointer"
             >
@@ -532,7 +632,7 @@ export default function AdminFeesPage() {
 
           <div className="flex items-center gap-2 text-xs font-semibold text-slate-500 self-start sm:self-auto">
             <span className="inline-block w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-            <span>Target: <strong className="text-slate-900">{stats.currentMonthLabel || selectedMonth} Monthly Dues</strong></span>
+            <span>Target: <strong className="text-slate-900">{stats.currentMonthLabel || effectiveMonth} Monthly Dues</strong></span>
           </div>
         </div>
 
@@ -541,7 +641,7 @@ export default function AdminFeesPage() {
           <StatCard
             title="Expected Collection"
             value={formatCurrency(stats.expectedCollection)}
-            description={`${selectedMonth} Total Obligation`}
+            description={`${effectiveMonth} Total Obligation`}
             icon={<DollarSign className="w-5 h-5" />}
             color="indigo"
           />
@@ -582,7 +682,7 @@ export default function AdminFeesPage() {
             }`}
           >
             <Receipt className="w-4 h-4" />
-            <span>Monthly Dues ({selectedMonth})</span>
+            <span>Monthly Dues ({effectiveMonth})</span>
           </button>
 
           <button
@@ -817,7 +917,7 @@ export default function AdminFeesPage() {
                         {row.student.className}
                       </td>
 
-                      {row.months.map((m: any, idx: number) => (
+                      {row.months.map((m, idx: number) => (
                         <td key={idx} className="py-2 px-1 text-center">
                           {m.status === 'paid' ? (
                             <span
@@ -986,7 +1086,7 @@ export default function AdminFeesPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {(closingData?.closings || []).map((c: any) => (
+                  {(closingData?.closings || []).map((c) => (
                     <tr key={c.id}>
                       <td className="py-3 px-4 font-bold">{c.closingDate}</td>
                       <td className="py-3 px-4 text-right font-mono">{formatCurrency(c.systemCashPaise / 100)}</td>
@@ -1028,7 +1128,7 @@ export default function AdminFeesPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {(reconData?.recentPayments || []).map((p: any) => (
+                  {(reconData?.recentPayments || []).map((p) => (
                     <tr key={p.id}>
                       <td className="py-3 px-4 font-mono font-bold text-indigo-700">{p.receiptNumber || '—'}</td>
                       <td className="py-3 px-4 font-semibold">{p.studentName} ({p.admissionNumber})</td>
@@ -1071,7 +1171,12 @@ export default function AdminFeesPage() {
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-500">Month:</span>
-                <strong className="text-slate-900 font-bold">{targetFeeItem.monthLabel || formatAcademicMonth(stats.academicSessionName, targetFeeItem.month)}</strong>
+                <strong className="text-slate-900 font-bold">
+                  {targetFeeItem.monthLabel ||
+                    (targetFeeItem.month
+                      ? formatAcademicMonth(stats.academicSessionName, targetFeeItem.month)
+                      : effectiveMonth)}
+                </strong>
               </div>
               <div className="flex justify-between pt-2 border-t border-slate-200">
                 <span className="text-slate-500 font-bold">Required Monthly Fee:</span>
@@ -1151,7 +1256,12 @@ export default function AdminFeesPage() {
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-500">Month:</span>
-                <strong className="text-slate-900 font-bold">{detailFeeItem.monthLabel || formatAcademicMonth(stats.academicSessionName, detailFeeItem.month)}</strong>
+                <strong className="text-slate-900 font-bold">
+                  {detailFeeItem.monthLabel ||
+                    (detailFeeItem.month
+                      ? formatAcademicMonth(stats.academicSessionName, detailFeeItem.month)
+                      : effectiveMonth)}
+                </strong>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-500">Amount Paid:</span>
@@ -1159,7 +1269,7 @@ export default function AdminFeesPage() {
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-500">Payment Date:</span>
-                <span className="text-slate-700">{formatDate(detailFeeItem.paymentDate || new Date())}</span>
+                <span className="text-slate-700">{formatDate(detailFeeItem.paymentDate || new Date().toISOString())}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-500">Payment Method:</span>
@@ -1190,7 +1300,10 @@ export default function AdminFeesPage() {
                 {(detailFeeItem.receiptNumber || detailFeeItem.latestPaymentId) && (
                   <Button
                     variant="outline"
-                    onClick={() => void handleOpenOfficialReceipt(detailFeeItem.receiptNumber || detailFeeItem.latestPaymentId)}
+                    onClick={() => {
+                      const lookupId = detailFeeItem.receiptNumber || detailFeeItem.latestPaymentId;
+                      if (lookupId) void handleOpenOfficialReceipt(lookupId);
+                    }}
                     className="text-indigo-700 border-indigo-200 hover:bg-indigo-50 text-xs gap-1"
                   >
                     <Receipt className="w-3.5 h-3.5" /> Print Official Receipt
@@ -1294,7 +1407,12 @@ export default function AdminFeesPage() {
           <Select
             label="Adjustment Type"
             value={adjustForm.adjustmentType}
-            onChange={(e) => setAdjustForm({ ...adjustForm, adjustmentType: e.target.value as any })}
+            onChange={(e) =>
+              setAdjustForm({
+                ...adjustForm,
+                adjustmentType: e.target.value as 'discount' | 'waiver' | 'late_fee',
+              })
+            }
             options={[
               { value: 'discount', label: 'Fee Discount / Concession' },
               { value: 'waiver', label: 'Full Remaining Waiver' },

@@ -143,34 +143,50 @@ export default function StudentFeesPage() {
     return () => controller.abort();
   }, [user, isParent]);
 
+  const fetchFeesForSession = useCallback(async (targetId: string, sessionId: string, signal?: AbortSignal) => {
+    const [histRes, res] = await Promise.all([
+      api.students.getHistory(targetId, signal),
+      api.fees.getStudentStatement(targetId, sessionId || undefined, signal),
+    ]);
+    const enrList = ((histRes.data as { enrollments?: { academic_session_id: string; session_name: string }[] })?.enrollments || []);
+    setEnrollments(enrList);
+    if (res.data) {
+      setStatement(res.data as StatementData);
+    }
+  }, []);
+
   const loadFees = useCallback(async (signal?: AbortSignal) => {
     if (!studentId) return;
     setIsLoading(true);
     setLoadError(null);
     try {
-      const [histRes, res] = await Promise.all([
-        api.students.getHistory(studentId, signal),
-        api.fees.getStudentStatement(studentId, selectedSessionId || undefined, signal),
-      ]);
-      const enrList = ((histRes.data as { enrollments?: { academic_session_id: string; session_name: string }[] })?.enrollments || []);
-      setEnrollments(enrList);
-      if (res.data) {
-        setStatement(res.data as StatementData);
-      }
+      await fetchFeesForSession(studentId, selectedSessionId, signal);
     } catch (err: unknown) {
       if ((err as Error)?.name === 'AbortError') return;
       setLoadError(err instanceof Error ? err.message : 'Unable to load student fee statement.');
     } finally {
       if (!signal?.aborted) setIsLoading(false);
     }
-  }, [studentId, selectedSessionId]);
+  }, [studentId, selectedSessionId, fetchFeesForSession]);
 
   useEffect(() => {
     if (!studentId) return;
     const controller = new AbortController();
-    void loadFees(controller.signal);
+    async function runLoad() {
+      setIsLoading(true);
+      setLoadError(null);
+      try {
+        await fetchFeesForSession(studentId!, selectedSessionId, controller.signal);
+      } catch (err: unknown) {
+        if ((err as Error)?.name === 'AbortError') return;
+        setLoadError(err instanceof Error ? err.message : 'Unable to load student fee statement.');
+      } finally {
+        if (!controller.signal.aborted) setIsLoading(false);
+      }
+    }
+    void runLoad();
     return () => controller.abort();
-  }, [studentId, loadFees]);
+  }, [studentId, selectedSessionId, fetchFeesForSession]);
 
   const toggleCharge = (id: string) => {
     setSelectedChargeIds((prev) => {

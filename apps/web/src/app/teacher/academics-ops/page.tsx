@@ -45,12 +45,12 @@ export default function TeacherAcademicsOpsPage() {
   const [allocations, setAllocations] = useState<TeacherAllocationItem[]>([]);
   const [slots, setSlots] = useState<SlotItem[]>([]);
   const [homework, setHomework] = useState<Record<string, unknown>[]>([]);
-  const [hwForm, setHwForm] = useState({
+  const [hwForm, setHwForm] = useState(() => ({
     allocIndex: 0,
     title: '',
     instructions: '',
     dueDate: new Date(Date.now() + 3 * 86400_000).toISOString().slice(0, 10),
-  });
+  }));
   const [noticeForm, setNoticeForm] = useState({
     allocIndex: 0,
     title: '',
@@ -154,7 +154,31 @@ export default function TeacherAcademicsOpsPage() {
   };
 
   useEffect(() => {
-    void loadData();
+    let cancelled = false;
+    async function runInitialLoad() {
+      setIsLoading(true);
+      try {
+        const [meRes, ttRes, hwRes] = await Promise.all([
+          api.auth.me(),
+          api.timetable.get(),
+          api.homework.list(),
+        ]);
+        if (cancelled) return;
+        setAllocations((meRes.data?.profile?.allocations || []) as TeacherAllocationItem[]);
+        setSlots((ttRes.data?.slots || []) as SlotItem[]);
+        setHomework((hwRes.data || []) as Record<string, unknown>[]);
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Unable to load teaching schedule.');
+        }
+      } finally {
+        if (!cancelled) setIsLoading(false);
+      }
+    }
+    void runInitialLoad();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleAssignHomework = async (e: React.FormEvent) => {

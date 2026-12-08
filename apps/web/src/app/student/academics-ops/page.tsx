@@ -48,38 +48,56 @@ export default function StudentAcademicsOpsPage() {
     void init();
   }, [user, isParent]);
 
-  const loadAcademicOps = useCallback(async () => {
-    if (!user || (isParent && !selectedStudentId)) return;
-    setIsLoading(true);
-    try {
-      const child = children.find((c) => c.studentId === selectedStudentId);
-      const [ttRes, hwRes, certRes] = await Promise.all([
-        api.timetable.get(child?.currentSectionId ? { sectionId: child.currentSectionId } : undefined),
-        api.homework.list(selectedStudentId ? { studentId: selectedStudentId } : undefined),
-        api.certificates.list(),
-      ]);
-      setSlots((ttRes.data?.slots || []) as Record<string, unknown>[]);
-      const hwList = (hwRes.data || []) as Record<string, unknown>[];
-      setHomework(hwList);
-      setSubmissionDrafts((prev) => {
-        const next = { ...prev };
-        for (const h of hwList) {
-          const hid = String(h.id);
-          if (!(hid in next) && h.submissionText) {
-            next[hid] = String(h.submissionText);
-          }
-        }
-        return next;
-      });
-      setCertificates((certRes.data || []) as Record<string, unknown>[]);
-    } finally {
-      setIsLoading(false);
-    }
+  const fetchAcademicOps = useCallback(async () => {
+    if (!user || (isParent && !selectedStudentId)) return null;
+    const child = children.find((c) => c.studentId === selectedStudentId);
+    const [ttRes, hwRes, certRes] = await Promise.all([
+      api.timetable.get(child?.currentSectionId ? { sectionId: child.currentSectionId } : undefined),
+      api.homework.list(selectedStudentId ? { studentId: selectedStudentId } : undefined),
+      api.certificates.list(),
+    ]);
+    return {
+      slots: (ttRes.data?.slots || []) as Record<string, unknown>[],
+      hwList: (hwRes.data || []) as Record<string, unknown>[],
+      certificates: (certRes.data || []) as Record<string, unknown>[],
+    };
   }, [user, isParent, selectedStudentId, children]);
 
+  const applyAcademicOpsData = useCallback((result: NonNullable<Awaited<ReturnType<typeof fetchAcademicOps>>>) => {
+    setSlots(result.slots);
+    setHomework(result.hwList);
+    setSubmissionDrafts((prev) => {
+      const next = { ...prev };
+      for (const h of result.hwList) {
+        const hid = String(h.id);
+        if (!(hid in next) && h.submissionText) {
+          next[hid] = String(h.submissionText);
+        }
+      }
+      return next;
+    });
+    setCertificates(result.certificates);
+  }, []);
+
   useEffect(() => {
-    void loadAcademicOps();
-  }, [loadAcademicOps]);
+    let cancelled = false;
+    async function runLoad() {
+      if (!user || (isParent && !selectedStudentId)) return;
+      setIsLoading(true);
+      try {
+        const data = await fetchAcademicOps();
+        if (!cancelled && data) {
+          applyAcademicOpsData(data);
+        }
+      } finally {
+        if (!cancelled) setIsLoading(false);
+      }
+    }
+    void runLoad();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, isParent, selectedStudentId, fetchAcademicOps, applyAcademicOpsData]);
 
   const handleSubmitHomework = async (hwId: string) => {
     const text = (submissionDrafts[hwId] || '').trim();
@@ -89,7 +107,8 @@ export default function StudentAcademicsOpsPage() {
     try {
       await api.homework.submit(hwId, { submissionText: text });
       setSubmitNotice('Homework response submitted successfully!');
-      await loadAcademicOps();
+      const data = await fetchAcademicOps();
+      if (data) applyAcademicOpsData(data);
     } finally {
       setSubmittingHwId(null);
     }

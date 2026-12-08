@@ -1,10 +1,7 @@
 import React from 'react';
-import Link from 'next/link';
 import { Navbar } from '../../components/layouts/Navbar';
 import { Footer } from '../../components/layouts/Footer';
 import { Badge } from '../../components/ui/Badge';
-import { Card } from '../../components/ui/Card';
-import { Button } from '../../components/ui/Button';
 import { siteConfig } from '../../config/site';
 import {
   Compass,
@@ -12,12 +9,6 @@ import {
   Award,
   ShieldCheck,
   HeartHandshake,
-  Users,
-  BookOpen,
-  Calendar,
-  CheckCircle2,
-  ArrowRight,
-  School,
 } from 'lucide-react';
 
 export const metadata = {
@@ -136,10 +127,10 @@ export default function AboutPage() {
                 </h2>
                 <div className="space-y-3 text-sm text-slate-600 leading-relaxed font-serif italic border-l-4 border-amber-500 pl-4">
                   <p>
-                    "Education is the greatest wealth and the most powerful catalyst for uplifting society. Samudri Devi Inter College was founded with a heartfelt mission: to ensure that the children and aspiring youth of Usasa and the surrounding rural landscape of Ballia receive exemplary modern education rooted in timeless cultural values."
+                    &ldquo;Education is the greatest wealth and the most powerful catalyst for uplifting society. Samudri Devi Inter College was founded with a heartfelt mission: to ensure that the children and aspiring youth of Usasa and the surrounding rural landscape of Ballia receive exemplary modern education rooted in timeless cultural values.&rdquo;
                   </p>
                   <p>
-                    "Established in revered memory of our inspiration, Samudri Devi, our institution stands as a temple of learning where discipline, intellectual curiosity, and moral integrity are cultivated. We believe that every student, regardless of background, deserves the opportunity to achieve excellence, serve their community, and build a glorious future for our nation."
+                    &ldquo;Established in revered memory of our inspiration, Samudri Devi, our institution stands as a temple of learning where discipline, intellectual curiosity, and moral integrity are cultivated. We believe that every student, regardless of background, deserves the opportunity to achieve excellence, serve their community, and build a glorious future for our nation.&rdquo;
                   </p>
                 </div>
                 <div className="pt-4 flex flex-wrap items-center gap-6 text-xs text-slate-500 font-semibold">
@@ -187,10 +178,10 @@ export default function AboutPage() {
                 </h2>
                 <div className="space-y-3 text-sm text-slate-600 leading-relaxed font-serif italic border-l-4 border-indigo-600 pl-4">
                   <p>
-                    "Welcome to Samudri Devi Inter College, Usasa, Ballia. Since our establishment in 2016, our single-minded focus has been to bring high-quality, disciplined, and value-oriented education within reach of every family in our region."
+                    &ldquo;Welcome to Samudri Devi Inter College, Usasa, Ballia. Since our establishment in 2016, our single-minded focus has been to bring high-quality, disciplined, and value-oriented education within reach of every family in our region.&rdquo;
                   </p>
                   <p>
-                    "Under the U.P. Board curriculum, we offer structured pedagogy, well-maintained science laboratories, library facilities, and personalized teacher guidance to ensure our students excel in state examinations and build meaningful careers."
+                    &ldquo;Under the U.P. Board curriculum, we offer structured pedagogy, well-maintained science laboratories, library facilities, and personalized teacher guidance to ensure our students excel in state examinations and build meaningful careers.&rdquo;
                   </p>
                 </div>
                 <div className="pt-4 flex items-center gap-6 text-xs text-slate-500 font-semibold">

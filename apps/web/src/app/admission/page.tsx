@@ -28,7 +28,6 @@ import {
   Copy,
   Check,
   Printer,
-  Sparkles,
   Edit3,
   User,
   Users,
@@ -37,6 +36,14 @@ import {
   FolderUp,
   FileCheck2,
 } from 'lucide-react';
+
+interface AdmissionLookupResult {
+  applicationNumber: string;
+  applyingForClass: string;
+  studentFirstName: string;
+  studentLastName: string;
+  status: string;
+}
 
 const STEPS = [
   { id: 1, name: 'Student Details', icon: User },
@@ -116,17 +123,22 @@ export default function AdmissionPage() {
   const [lookupToken, setLookupToken] = useState('');
   const [lookupLoading, setLookupLoading] = useState(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
-  const [lookupResult, setLookupResult] = useState<any | null>(null);
+  const [lookupResult, setLookupResult] = useState<AdmissionLookupResult | null>(null);
 
   // Load saved draft on mount
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem('sdicusasa_admission_draft');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        setFormData((prev) => ({ ...prev, ...parsed }));
+    const timer = setTimeout(() => {
+      try {
+        const saved = localStorage.getItem('sdicusasa_admission_draft');
+        if (saved) {
+          const parsed = JSON.parse(saved) as Partial<typeof INITIAL_FORM_DATA>;
+          setFormData((prev) => ({ ...prev, ...parsed }));
+        }
+      } catch {
+        // Ignore malformed local draft
       }
-    } catch {}
+    }, 0);
+    return () => clearTimeout(timer);
   }, []);
 
   // Save draft on change
@@ -275,8 +287,8 @@ export default function AdmissionPage() {
       } else {
         throw new Error(json.error?.message || 'Upload failed');
       }
-    } catch (err: any) {
-      const msg = err?.message || 'Upload failed. Please try again.';
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Upload failed. Please try again.';
       setUploadErrors((prev) => ({ ...prev, [docType]: msg }));
     } finally {
       setIsUploading(null);
@@ -320,11 +332,12 @@ export default function AdmissionPage() {
         localStorage.removeItem('sdicusasa_admission_draft');
         window.scrollTo({ top: 100, behavior: 'smooth' });
       }
-    } catch (err: any) {
-      let msg = err?.message || 'Application submission failed. Please check required fields.';
-      if (err?.fields) {
-        const fieldDetails = Object.entries(err.fields)
-          .map(([k, v]) => `${k}: ${Array.isArray(v) ? (v as string[])[0] : v}`)
+    } catch (err: unknown) {
+      const apiErr = err as Error & { fields?: Record<string, string | string[]> };
+      let msg = apiErr?.message || 'Application submission failed. Please check required fields.';
+      if (apiErr?.fields) {
+        const fieldDetails = Object.entries(apiErr.fields)
+          .map(([k, v]) => `${k}: ${Array.isArray(v) ? v[0] : v}`)
           .join(' • ');
         msg = `${msg} (${fieldDetails})`;
       }
@@ -352,8 +365,8 @@ export default function AdmissionPage() {
         trackingToken: lookupToken.trim(),
       });
       setLookupResult(res.data || null);
-    } catch (err: any) {
-      setLookupError(err?.message || 'Unable to find matching application status.');
+    } catch (err: unknown) {
+      setLookupError(err instanceof Error ? err.message : 'Unable to find matching application status.');
     } finally {
       setLookupLoading(false);
     }
@@ -546,7 +559,6 @@ export default function AdmissionPage() {
                 <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-4">Application Progress</h3>
                 <div className="space-y-2">
                   {STEPS.map((s) => {
-                    const Icon = s.icon;
                     const isPassed = s.id < currentStep;
                     const isCurrent = s.id === currentStep;
 
@@ -655,7 +667,7 @@ export default function AdmissionPage() {
                           label="Gender"
                           required
                           value={formData.gender}
-                          onChange={(e) => setFormData({ ...formData, gender: e.target.value as any })}
+                          onChange={(e) => setFormData({ ...formData, gender: e.target.value as typeof INITIAL_FORM_DATA.gender })}
                           options={[
                             { value: 'male', label: 'Male' },
                             { value: 'female', label: 'Female' },
@@ -684,7 +696,7 @@ export default function AdmissionPage() {
                           label="Applying For Class"
                           required
                           value={formData.applyingForClass}
-                          onChange={(e) => setFormData({ ...formData, applyingForClass: e.target.value as any })}
+                          onChange={(e) => setFormData({ ...formData, applyingForClass: e.target.value as SchoolClass })}
                           options={SCHOOL_CLASSES.map((c) => ({ value: c, label: c }))}
                         />
 
@@ -693,7 +705,7 @@ export default function AdmissionPage() {
                             label="Academic Stream (Classes 11–12)"
                             required
                             value={formData.stream}
-                            onChange={(e) => setFormData({ ...formData, stream: e.target.value as any })}
+                            onChange={(e) => setFormData({ ...formData, stream: e.target.value as AcademicStream })}
                             options={ACADEMIC_STREAMS.filter((s) => s !== 'General').map((s) => ({ value: s, label: s }))}
                           />
                         ) : (

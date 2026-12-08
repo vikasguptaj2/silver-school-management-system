@@ -2,7 +2,7 @@ import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { ERROR_CODES } from '@sdicusasa/shared';
 import { requireActor, requirePermission } from '@/server/auth/guards';
-import { camelizeRow, dbQuery, withTransaction, writeAuditLog } from '@/server/db/pool';
+import { camelizeRow, withTransaction, writeAuditLog } from '@/server/db/pool';
 import { DomainError, getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
 const createImageSchema = z.object({

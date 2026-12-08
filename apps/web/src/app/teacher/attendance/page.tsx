@@ -2,20 +2,46 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
-import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
+import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
-import { Badge } from '../../../components/ui/Badge';
 import { Input } from '../../../components/ui/Input';
-import { Select } from '../../../components/ui/Select';
 import { api } from '../../../lib/api';
-import { CheckCircle2, XCircle, Clock, Save, CalendarCheck, AlertCircle, Layers } from 'lucide-react';
+import { CheckCircle2, Save, CalendarCheck, AlertCircle, Layers } from 'lucide-react';
+
+type AttendanceStatus = 'present' | 'absent' | 'late' | 'half_day';
+
+interface TeacherAllocation {
+  id: string;
+  academicSessionId?: string;
+  sectionId?: string;
+  classId?: string;
+  class?: { id?: string; name?: string; stream?: string } | null;
+  subject?: { id?: string; name?: string; code?: string } | null;
+}
+
+interface AcademicSessionItem {
+  id: string;
+  name?: string;
+  isCurrent?: boolean;
+}
+
+interface AttendanceRosterStudent {
+  id: string;
+  enrollmentId?: string;
+  studentId?: string;
+  rollNumber?: string | null;
+  firstName?: string;
+  lastName?: string;
+  admissionNumber?: string;
+  status?: string;
+}
 
 export default function TeacherAttendancePage() {
-  const [allocations, setAllocations] = useState<any[]>([]);
+  const [allocations, setAllocations] = useState<TeacherAllocation[]>([]);
   const [selectedAllocIndex, setSelectedAllocIndex] = useState<number>(0);
   const [selectedDate, setSelectedDate] = useState(new Date().toISOString().split('T')[0]);
-  const [students, setStudents] = useState<any[]>([]);
-  const [session, setSession] = useState<any | null>(null);
+  const [students, setStudents] = useState<AttendanceRosterStudent[]>([]);
+  const [session, setSession] = useState<AcademicSessionItem | null>(null);
   const [attendanceMap, setAttendanceMap] = useState<Record<string, 'present' | 'absent' | 'late' | 'half_day'>>({});
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
@@ -42,7 +68,7 @@ export default function TeacherAttendancePage() {
         }
 
         if (sessRes.data) {
-          const current = sessRes.data.find((s: any) => s.isCurrent) || sessRes.data[0];
+          const current = sessRes.data.find((s: AcademicSessionItem) => Boolean(s.isCurrent)) || sessRes.data[0];
           setSession(current);
         }
       } catch (err: unknown) {
@@ -61,11 +87,7 @@ export default function TeacherAttendancePage() {
 
   // 2. Load students and existing attendance when assigned class or date changes
   useEffect(() => {
-    if (!currentAlloc) {
-      setStudents([]);
-      setAttendanceMap({});
-      return;
-    }
+    if (!currentAlloc) return;
     const gen = ++rosterGenRef.current;
     const controller = new AbortController();
 
@@ -90,11 +112,16 @@ export default function TeacherAttendancePage() {
         const rosterList = attRes.data || [];
         setStudents(rosterList);
 
-        const existingMap: Record<string, 'present' | 'absent' | 'late' | 'half_day'> = {};
-        rosterList.forEach((row: any) => {
-          const rowKey = row.enrollmentId || row.studentId;
-          if (row.status && row.status !== 'unmarked' && row.status !== 'leave') {
-            existingMap[rowKey] = row.status as any;
+        const existingMap: Record<string, AttendanceStatus> = {};
+        rosterList.forEach((row: AttendanceRosterStudent) => {
+          const rowKey = row.enrollmentId || row.studentId || row.id;
+          if (
+            row.status === 'present' ||
+            row.status === 'absent' ||
+            row.status === 'late' ||
+            row.status === 'half_day'
+          ) {
+            existingMap[rowKey] = row.status;
           }
         });
         setAttendanceMap(existingMap);
@@ -151,18 +178,20 @@ export default function TeacherAttendancePage() {
 
       setSuccessMsg(`Attendance for ${currentAlloc.class?.name} (${selectedDate}) recorded successfully!`);
       setTimeout(() => setSuccessMsg(null), 4000);
-    } catch (err: any) {
-      setErrorMsg(err?.message || 'Failed to record attendance');
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to record attendance');
     } finally {
       setIsSaving(false);
     }
   };
 
+  const visibleStudents = currentAlloc ? students : [];
+  const visibleAttendanceMap = currentAlloc ? attendanceMap : {};
+
   // Metrics
-  const totalCount = students.length;
-  const presentCount = Object.values(attendanceMap).filter((s) => s === 'present').length;
-  const absentCount = Object.values(attendanceMap).filter((s) => s === 'absent').length;
-  const lateCount = Object.values(attendanceMap).filter((s) => s === 'late' || s === 'half_day').length;
+  const totalCount = visibleStudents.length;
+  const presentCount = Object.values(visibleAttendanceMap).filter((s) => s === 'present').length;
+  const absentCount = Object.values(visibleAttendanceMap).filter((s) => s === 'absent').length;
 
   return (
     <PortalLayout
@@ -298,16 +327,16 @@ export default function TeacherAttendancePage() {
                       Loading students for {currentAlloc.class?.name}...
                     </td>
                   </tr>
-                ) : students.length === 0 ? (
+                ) : visibleStudents.length === 0 ? (
                   <tr>
                     <td colSpan={4} className="py-12 text-center text-slate-400">
                       No enrolled students found in this class.
                     </td>
                   </tr>
                 ) : (
-                  students.map((student) => {
+                  visibleStudents.map((student) => {
                     const rowKey = student.enrollmentId || student.studentId || student.id;
-                    const status = attendanceMap[rowKey];
+                    const status = visibleAttendanceMap[rowKey];
                     return (
                       <tr key={rowKey} className="hover:bg-slate-50/80 transition-colors">
                         <td className="py-3.5 px-4 font-mono font-bold text-slate-900">

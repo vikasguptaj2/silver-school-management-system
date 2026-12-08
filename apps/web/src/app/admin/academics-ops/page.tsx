@@ -117,7 +117,10 @@ export default function AdminAcademicsOpsPage() {
   };
 
   useEffect(() => {
-    void loadAll();
+    const timer = setTimeout(() => {
+      void loadAll();
+    }, 0);
+    return () => clearTimeout(timer);
   }, []);
 
   const handleCreateSlot = async (e: React.FormEvent) => {

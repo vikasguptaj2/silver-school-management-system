@@ -4,12 +4,9 @@ import React from 'react';
 import { Badge } from '../ui/Badge';
 import { useSiteConfig } from '../../hooks/useSiteConfig';
 import {
-  BookOpen,
   Atom,
   Palette,
   Calculator,
-  GraduationCap,
-  Sparkles,
 } from 'lucide-react';
 
 export function AcademicsCurriculumList() {

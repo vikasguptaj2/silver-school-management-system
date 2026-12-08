@@ -2,20 +2,46 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
-import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
+import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
 import { Badge } from '../../../components/ui/Badge';
-import { Input } from '../../../components/ui/Input';
-import { Select } from '../../../components/ui/Select';
 import { api } from '../../../lib/api';
-import { Award, Save, CheckCircle2, AlertCircle, Layers, BookOpen } from 'lucide-react';
+import { Award, Save, CheckCircle2, AlertCircle, BookOpen } from 'lucide-react';
+
+interface TeacherExamItem {
+  id: string;
+  name: string;
+  examType?: string;
+}
+
+interface TeacherExamSubjectItem {
+  id: string;
+  maxMarks?: number;
+  passMarks?: number;
+  subject?: { id?: string; name?: string };
+  class?: { id?: string; name?: string };
+}
+
+interface ResultRosterStudent {
+  id: string;
+  enrollmentId?: string;
+  studentId?: string;
+  rollNumber?: string | null;
+  firstName?: string;
+  lastName?: string;
+  sectionName?: string | null;
+  admissionNumber?: string;
+  assessmentStatus?: string;
+  marksObtained?: number | string | null;
+  remarks?: string | null;
+}
 
 export default function TeacherResultsPage() {
-  const [exams, setExams] = useState<any[]>([]);
+  const [exams, setExams] = useState<TeacherExamItem[]>([]);
   const [selectedExamId, setSelectedExamId] = useState('');
-  const [examSubjects, setExamSubjects] = useState<any[]>([]);
+  const [examSubjects, setExamSubjects] = useState<TeacherExamSubjectItem[]>([]);
   const [selectedExamSubId, setSelectedExamSubId] = useState('');
-  const [students, setStudents] = useState<any[]>([]);
+  const [students, setStudents] = useState<ResultRosterStudent[]>([]);
   const [marksMap, setMarksMap] = useState<Record<string, number>>({});
   const [remarksMap, setRemarksMap] = useState<Record<string, string>>({});
   const [isLoading, setIsLoading] = useState(true);
@@ -68,6 +94,9 @@ export default function TeacherResultsPage() {
         } else {
           setExamSubjects([]);
           setSelectedExamSubId('');
+          setStudents([]);
+          setMarksMap({});
+          setRemarksMap({});
         }
       } catch (err: unknown) {
         if ((err as Error)?.name !== 'AbortError' && gen === subjectGenRef.current) {
@@ -85,12 +114,7 @@ export default function TeacherResultsPage() {
 
   // 3. Load enrolled students and existing marks for this exam subject
   useEffect(() => {
-    if (!selectedExamSubId) {
-      setStudents([]);
-      setMarksMap({});
-      setRemarksMap({});
-      return;
-    }
+    if (!selectedExamSubId) return;
     const gen = ++rosterGenRef.current;
     const controller = new AbortController();
 
@@ -108,7 +132,7 @@ export default function TeacherResultsPage() {
         const existingMarks: Record<string, number> = {};
         const existingRemarks: Record<string, string> = {};
 
-        roster.forEach((m: any) => {
+        roster.forEach((m: ResultRosterStudent) => {
           const rowKey = m.enrollmentId || m.studentId || m.id;
           if (m.assessmentStatus === 'present' && m.marksObtained !== null && m.marksObtained !== undefined) {
             existingMarks[rowKey] = Number(m.marksObtained);
@@ -197,8 +221,8 @@ export default function TeacherResultsPage() {
           : `Draft marks saved cleanly (${currentExamSub.subject?.name} - ${currentExamSub.class?.name}).`
       );
       setTimeout(() => setSuccessMsg(null), 4000);
-    } catch (err: any) {
-      setErrorMsg(err?.message || 'Failed to submit marks');
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to submit marks');
     } finally {
       setIsSaving(false);
     }

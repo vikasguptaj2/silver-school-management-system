@@ -3,7 +3,7 @@
 import React, { useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { Menu, X, Shield, Phone, Clock, Bookmark, ArrowRight, Sparkles } from 'lucide-react';
+import { Menu, X, Shield, Phone, Clock, Sparkles } from 'lucide-react';
 import { useSiteConfig } from '../../hooks/useSiteConfig';
 import { SchoolLogo } from '../public/SchoolLogo';
 import { Button } from '../ui/Button';

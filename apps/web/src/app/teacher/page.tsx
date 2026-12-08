@@ -8,13 +8,29 @@ import { Card, CardHeader, CardTitle } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
 import { Badge } from '../../components/ui/Badge';
 import { api } from '../../lib/api';
-import { useAuth } from '../../hooks/useAuth';
-import { BookOpen, CalendarCheck, Award, Users, ArrowRight, CheckCircle2, Layers, AlertCircle } from 'lucide-react';
+import { BookOpen, CalendarCheck, Users, Layers, AlertCircle } from 'lucide-react';
+
+interface TeacherAllocation {
+  id: string;
+  academicSessionId?: string;
+  sectionId?: string;
+  classId: string;
+  class?: { id?: string; name?: string; stream?: string } | null;
+  subject?: { id?: string; name?: string; code?: string } | null;
+}
+
+interface TeacherProfileData {
+  id?: string;
+  firstName?: string;
+  lastName?: string;
+  employeeCode?: string;
+  specialization?: string;
+  allocations?: TeacherAllocation[];
+}
 
 export default function TeacherDashboardPage() {
-  const { user } = useAuth();
-  const [profile, setProfile] = useState<any | null>(null);
-  const [allocations, setAllocations] = useState<any[]>([]);
+  const [profile, setProfile] = useState<TeacherProfileData | null>(null);
+  const [allocations, setAllocations] = useState<TeacherAllocation[]>([]);
   const [studentsCount, setStudentsCount] = useState(0);
   const [todayAttendanceStatus, setTodayAttendanceStatus] = useState<'Marked' | 'Pending'>('Pending');
   const [isLoading, setIsLoading] = useState(true);
@@ -54,9 +70,10 @@ export default function TeacherDashboardPage() {
             }
           }
         }
-      } catch (err: any) {
-        if (err?.status !== 403 && err?.status !== 401) {
-          console.warn('Teacher profile unavailable:', err?.message);
+      } catch (err: unknown) {
+        const apiErr = err as { status?: number; message?: string };
+        if (apiErr?.status !== 403 && apiErr?.status !== 401) {
+          console.warn('Teacher profile unavailable:', apiErr?.message);
         }
       } finally {
         setIsLoading(false);

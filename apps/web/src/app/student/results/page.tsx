@@ -2,13 +2,22 @@
 
 import React, { useEffect, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
-import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
-import { Badge } from '../../../components/ui/Badge';
+import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
 import { useAuth } from '../../../hooks/useAuth';
 import { api } from '../../../lib/api';
 import { Award, Printer, Users, Layers } from 'lucide-react';
 import { siteConfig } from '../../../config/site';
+
+interface RawReportCardSubject {
+  subject?: string;
+  code?: string;
+  maxMarks?: number | string;
+  passMarks?: number | string;
+  obtained?: number | string | null;
+  status?: string;
+  grade?: string;
+}
 
 interface RawReportCard {
   id: string;
@@ -22,7 +31,7 @@ interface RawReportCard {
     totalObtained?: number;
     totalMax?: number;
     percentage?: number;
-    subjects?: Record<string, unknown>[];
+    subjects?: RawReportCardSubject[];
   };
 }
 
@@ -123,7 +132,7 @@ export default function StudentResultsPage() {
           class: { name: snap.className || '' },
           academicSession: { name: activeRaw.session_name || '' },
         },
-        subjects: (snap.subjects || []).map((s: Record<string, unknown>) => ({
+        subjects: (snap.subjects || []).map((s: RawReportCardSubject) => ({
           subjectName: s.subject,
           subjectCode: s.code || '--',
           maxMarks: s.maxMarks,
@@ -265,7 +274,7 @@ export default function StudentResultsPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
-                  {reportCard.subjects?.map((sub: any, idx: number) => (
+                  {reportCard.subjects?.map((sub, idx: number) => (
                     <tr key={idx} className="hover:bg-slate-50/60">
                       <td className="p-3 font-bold text-slate-900">{sub.subjectName}</td>
                       <td className="p-3 font-mono text-slate-500">{sub.subjectCode}</td>

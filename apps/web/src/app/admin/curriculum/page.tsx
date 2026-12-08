@@ -18,7 +18,6 @@ import {
   Layers,
   Plus,
   Trash2,
-  Edit3,
   RotateCcw,
   Save,
   CheckCircle2,
@@ -144,10 +143,10 @@ export default function AdminCurriculumPage() {
   };
 
   // Update Section meta
-  const updateSectionField = (
+  const updateSectionField = <K extends keyof CurriculumSection>(
     sectionId: string,
-    field: keyof CurriculumSection,
-    value: any
+    field: K,
+    value: CurriculumSection[K]
   ) => {
     setSections((prev) =>
       prev.map((sec) => (sec.id === sectionId ? { ...sec, [field]: value } : sec))
@@ -546,7 +545,7 @@ export default function AdminCurriculumPage() {
                               updateSectionField(
                                 section.id,
                                 'badgeVariant',
-                                e.target.value as any
+                                e.target.value as 'default' | 'warning' | 'success' | 'info'
                               )
                             }
                             className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
@@ -743,7 +742,7 @@ export default function AdminCurriculumPage() {
               onChange={(e) =>
                 setNewWingForm({
                   ...newWingForm,
-                  badgeVariant: e.target.value as any,
+                  badgeVariant: e.target.value as 'default' | 'warning' | 'success' | 'info',
                 })
               }
               className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl bg-white focus:ring-2 focus:ring-indigo-500"

@@ -3,25 +3,44 @@
 import React, { useEffect, useState } from 'react';
 import { Navbar } from '../../components/layouts/Navbar';
 import { Footer } from '../../components/layouts/Footer';
-import { Badge } from '../../components/ui/Badge';
-import { Card } from '../../components/ui/Card';
 import { Modal } from '../../components/ui/Modal';
 import { api } from '../../lib/api';
-import { siteConfig } from '../../config/site';
-import { ImageIcon, Eye, X, Sparkles } from 'lucide-react';
+import { ImageIcon } from 'lucide-react';
+
+interface GalleryImageItem {
+  title?: string;
+  caption?: string;
+  secureUrl?: string;
+}
+
+interface GalleryAlbumItem {
+  id: string;
+  title: string;
+  description?: string;
+  category?: string;
+  coverImageUrl?: string;
+  images?: GalleryImageItem[];
+}
+
+interface FlattenedGalleryItem {
+  title: string;
+  category: string;
+  caption: string;
+  imageUrl?: string;
+}
 
 export default function GalleryPage() {
-  const [albums, setAlbums] = useState<any[]>([]);
+  const [albums, setAlbums] = useState<GalleryAlbumItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [selectedCategory, setSelectedCategory] = useState('All');
-  const [previewImage, setPreviewImage] = useState<any | null>(null);
+  const [previewImage, setPreviewImage] = useState<FlattenedGalleryItem | null>(null);
 
   useEffect(() => {
     async function loadGallery() {
       try {
         const res = await api.gallery.getAlbums(true);
         if (res.data && res.data.length > 0) {
-          setAlbums(res.data);
+          setAlbums(res.data as GalleryAlbumItem[]);
         }
       } catch (err) {
         console.error('Failed to load gallery', err);
@@ -35,10 +54,10 @@ export default function GalleryPage() {
   const categories = ['All', 'Academic', 'Sports', 'Cultural', 'Campus'];
 
   // Only photos uploaded and published by the administration
-  const galleryItems = albums.flatMap((a) =>
+  const galleryItems: FlattenedGalleryItem[] = albums.flatMap((a) =>
     (a.images || [])
-      .filter((img: any) => Boolean(img?.secureUrl || a.coverImageUrl))
-      .map((img: any) => ({
+      .filter((img) => Boolean(img?.secureUrl || a.coverImageUrl))
+      .map((img) => ({
         title: img.title || a.title,
         category: a.category || 'Campus',
         caption: img.caption || a.description || '',

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
@@ -18,19 +18,70 @@ import {
   Phone,
   Mail,
   Award,
-  BookOpen,
   AlertCircle,
   Eye,
   Edit2,
   Power,
-  Calendar,
-  MapPin,
   CheckCircle,
   Trash2,
   Layers,
   KeyRound,
-  ShieldCheck,
 } from 'lucide-react';
+
+interface TeacherAllocationItem {
+  id: string;
+  class?: { name?: string } | null;
+  subject?: { name?: string; code?: string } | null;
+  academicSession?: { name?: string } | null;
+}
+
+interface AdminTeacherItem {
+  id: string;
+  employeeCode: string;
+  firstName: string;
+  middleName?: string | null;
+  lastName: string;
+  email?: string;
+  qualification: string;
+  specialization: string;
+  experienceYears?: number;
+  phone: string;
+  joiningDate: string;
+  dateOfBirth: string;
+  gender?: 'male' | 'female' | 'other';
+  addressLine1?: string;
+  city?: string;
+  state?: string;
+  pincode?: string;
+  status: string;
+  user?: { email?: string } | null;
+  allocations?: TeacherAllocationItem[];
+}
+
+interface TeacherSessionOption {
+  id: string;
+  name: string;
+  isCurrent?: boolean;
+}
+
+interface TeacherSectionOption {
+  id: string;
+  name: string;
+  roomNumber?: string | null;
+}
+
+interface TeacherClassOption {
+  id: string;
+  name: string;
+  offeringId?: string | null;
+  sections?: TeacherSectionOption[];
+}
+
+interface TeacherSubjectOption {
+  id: string;
+  name: string;
+  code?: string;
+}
 
 interface TeacherFormData {
   employeeCode: string;
@@ -77,7 +128,7 @@ const defaultFormData: TeacherFormData = {
 };
 
 export default function AdminTeachersPage() {
-  const [teachers, setTeachers] = useState<any[]>([]);
+  const [teachers, setTeachers] = useState<AdminTeacherItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -88,7 +139,7 @@ export default function AdminTeachersPage() {
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [isAssignModalOpen, setIsAssignModalOpen] = useState(false);
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
-  const [selectedTeacher, setSelectedTeacher] = useState<any | null>(null);
+  const [selectedTeacher, setSelectedTeacher] = useState<AdminTeacherItem | null>(null);
 
   // Password Management State
   const [newPassword, setNewPassword] = useState('');
@@ -105,9 +156,9 @@ export default function AdminTeachersPage() {
   const [successToast, setSuccessToast] = useState<string | null>(null);
 
   // Allocation State
-  const [sessions, setSessions] = useState<any[]>([]);
-  const [classesList, setClassesList] = useState<any[]>([]);
-  const [subjectsList, setSubjectsList] = useState<any[]>([]);
+  const [sessions, setSessions] = useState<TeacherSessionOption[]>([]);
+  const [classesList, setClassesList] = useState<TeacherClassOption[]>([]);
+  const [subjectsList, setSubjectsList] = useState<TeacherSubjectOption[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState('');
   const [selectedClassId, setSelectedClassId] = useState('');
   const [selectedSectionId, setSelectedSectionId] = useState('');
@@ -115,12 +166,12 @@ export default function AdminTeachersPage() {
   const [allocError, setAllocError] = useState<string | null>(null);
   const [isAllocating, setIsAllocating] = useState(false);
 
-  const loadTeachers = async () => {
+  const loadTeachers = useCallback(async () => {
     setIsLoading(true);
     try {
       const res = await api.teachers.list({
         search: search.trim() || undefined,
-        status: statusFilter === 'all' ? undefined : (statusFilter as any),
+        status: statusFilter === 'all' ? undefined : statusFilter,
         limit: 50,
       });
       if (res.data) setTeachers(res.data);
@@ -129,14 +180,14 @@ export default function AdminTeachersPage() {
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [search, statusFilter]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      loadTeachers();
+      void loadTeachers();
     }, 200);
     return () => clearTimeout(timer);
-  }, [search, statusFilter]);
+  }, [loadTeachers]);
 
   // Load academic metadata for allocations
   useEffect(() => {
@@ -148,7 +199,7 @@ export default function AdminTeachersPage() {
         ]);
         if (sessRes.data && sessRes.data.length > 0) {
           setSessions(sessRes.data);
-          const current = sessRes.data.find((s: any) => s.isCurrent) || sessRes.data[0];
+          const current = sessRes.data.find((s: TeacherSessionOption) => Boolean(s.isCurrent)) || sessRes.data[0];
           setSelectedSessionId(current.id);
         }
         if (classRes.data && classRes.data.length > 0) {
@@ -167,16 +218,8 @@ export default function AdminTeachersPage() {
 
   // Update subjects when selectedClassId changes
   useEffect(() => {
-    if (!selectedClassId) {
-      setSubjectsList([]);
-      return;
-    }
+    if (!selectedClassId) return;
     const clsObj = classesList.find((c) => c.id === selectedClassId);
-    if (clsObj?.sections?.length > 0) {
-      setSelectedSectionId(clsObj.sections[0].id);
-    } else {
-      setSelectedSectionId('');
-    }
     async function loadClassDetails() {
       try {
         const subRes = await api.classes.getSubjects(clsObj?.offeringId || selectedClassId);
@@ -190,7 +233,7 @@ export default function AdminTeachersPage() {
       }
     }
     loadClassDetails();
-  }, [selectedClassId]);
+  }, [selectedClassId, classesList]);
 
   const showToast = (msg: string) => {
     setSuccessToast(msg);
@@ -238,20 +281,21 @@ export default function AdminTeachersPage() {
         alternatePhone: formData.alternatePhone ? formData.alternatePhone.replace(/\D/g, '') : null,
       };
 
-      const res = await api.teachers.create(payload as any);
+      const res = await api.teachers.create(payload);
       if (res.success) {
         setIsAddModalOpen(false);
         setFormData(defaultFormData);
         showToast(`Faculty member ${payload.firstName} ${payload.lastName} (${payload.employeeCode}) added successfully!`);
         loadTeachers();
       }
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to add faculty member';
+    } catch (err: unknown) {
+      const apiErr = err as { message?: string; fields?: Record<string, string | string[]> };
+      const msg = apiErr?.message || 'Failed to add faculty member';
       setGeneralError(msg);
-      if (err?.fields) {
+      if (apiErr?.fields) {
         const fieldMap: Record<string, string> = {};
-        Object.entries(err.fields).forEach(([k, v]) => {
-          fieldMap[k] = Array.isArray(v) ? (v as string[])[0] : String(v);
+        Object.entries(apiErr.fields).forEach(([k, v]) => {
+          fieldMap[k] = Array.isArray(v) ? v[0] : String(v);
         });
         setFormErrors(fieldMap);
       }
@@ -260,7 +304,7 @@ export default function AdminTeachersPage() {
     }
   };
 
-  const handleOpenEdit = (teacher: any) => {
+  const handleOpenEdit = (teacher: AdminTeacherItem) => {
     setSelectedTeacher(teacher);
     setEditFormData({
       firstName: teacher.firstName,
@@ -296,20 +340,20 @@ export default function AdminTeachersPage() {
         phone: editFormData.phone ? editFormData.phone.replace(/\D/g, '') : undefined,
       };
 
-      const res = await api.teachers.update(selectedTeacher.id, payload as any);
+      const res = await api.teachers.update(selectedTeacher.id, payload);
       if (res.success) {
         setIsEditModalOpen(false);
         showToast(`Faculty member ${selectedTeacher.firstName} updated successfully!`);
         loadTeachers();
       }
-    } catch (err: any) {
-      setGeneralError(err?.message || 'Failed to update faculty member');
+    } catch (err: unknown) {
+      setGeneralError(err instanceof Error ? err.message : 'Failed to update faculty member');
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleToggleStatus = async (teacher: any) => {
+  const handleToggleStatus = async (teacher: AdminTeacherItem) => {
     const isCurrentlyActive = (teacher.status || '').toLowerCase() === 'active';
     const targetStatus = isCurrentlyActive ? 'inactive' : 'active';
 
@@ -318,32 +362,34 @@ export default function AdminTeachersPage() {
       prev.map((t) => (t.id === teacher.id ? { ...t, status: targetStatus } : t))
     );
     if (selectedTeacher && selectedTeacher.id === teacher.id) {
-      setSelectedTeacher((prev: any) => (prev ? { ...prev, status: targetStatus } : null));
+      setSelectedTeacher((prev) => (prev ? { ...prev, status: targetStatus } : null));
     }
 
     try {
-      const res = await api.teachers.update(teacher.id, { status: targetStatus as any });
+      const res = await api.teachers.update(teacher.id, { status: targetStatus });
       showToast(res?.message || `Faculty member ${targetStatus === 'inactive' ? 'deactivated' : 'reactivated'} successfully!`);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Failed to toggle teacher status via update:', err);
       try {
         const delRes = await api.teachers.delete(teacher.id);
         showToast(delRes?.message || `Faculty status updated successfully!`);
-      } catch (fallbackErr: any) {
+      } catch (fallbackErr: unknown) {
         // Rollback on error
         setTeachers((prev) =>
           prev.map((t) => (t.id === teacher.id ? { ...t, status: teacher.status } : t))
         );
         if (selectedTeacher && selectedTeacher.id === teacher.id) {
-          setSelectedTeacher((prev: any) => (prev ? { ...prev, status: teacher.status } : null));
+          setSelectedTeacher((prev) => (prev ? { ...prev, status: teacher.status } : null));
         }
-        alert(fallbackErr?.message || err?.message || 'Failed to update faculty status');
+        const fallbackMsg = fallbackErr instanceof Error ? fallbackErr.message : '';
+        const errMsg = err instanceof Error ? err.message : '';
+        alert(fallbackMsg || errMsg || 'Failed to update faculty status');
       }
     }
   };
 
   // Password Management Handlers
-  const handleOpenPasswordModal = (teacher: any) => {
+  const handleOpenPasswordModal = (teacher: AdminTeacherItem) => {
     setSelectedTeacher(teacher);
     setNewPassword('');
     setConfirmPassword('');
@@ -374,15 +420,15 @@ export default function AdminTeachersPage() {
         setIsPasswordModalOpen(false);
         showToast(`Password for ${selectedTeacher.firstName} ${selectedTeacher.lastName} updated successfully!`);
       }
-    } catch (err: any) {
-      setPasswordError(err?.message || 'Failed to update password');
+    } catch (err: unknown) {
+      setPasswordError(err instanceof Error ? err.message : 'Failed to update password');
     } finally {
       setIsSettingPassword(false);
     }
   };
 
   // Class & Subject Allocation Management
-  const handleOpenAssignModal = async (teacher: any) => {
+  const handleOpenAssignModal = async (teacher: AdminTeacherItem) => {
     setSelectedTeacher(teacher);
     setAllocError(null);
     setIsAssignModalOpen(true);
@@ -427,8 +473,8 @@ export default function AdminTeachersPage() {
         setSelectedTeacher(freshRes.data);
       }
       loadTeachers();
-    } catch (err: any) {
-      setAllocError(err?.message || 'Failed to assign class/subject to teacher');
+    } catch (err: unknown) {
+      setAllocError(err instanceof Error ? err.message : 'Failed to assign class/subject to teacher');
     } finally {
       setIsAllocating(false);
     }
@@ -439,11 +485,11 @@ export default function AdminTeachersPage() {
     const teacherId = selectedTeacher.id;
 
     // Optimistic UI update
-    setSelectedTeacher((prev: any) =>
+    setSelectedTeacher((prev) =>
       prev
         ? {
             ...prev,
-            allocations: (prev.allocations || []).filter((a: any) => a.id !== allocationId),
+            allocations: (prev.allocations || []).filter((a) => a.id !== allocationId),
           }
         : null
     );
@@ -453,7 +499,7 @@ export default function AdminTeachersPage() {
         t.id === teacherId
           ? {
               ...t,
-              allocations: (t.allocations || []).filter((a: any) => a.id !== allocationId),
+              allocations: (t.allocations || []).filter((a) => a.id !== allocationId),
             }
           : t
       )
@@ -462,7 +508,7 @@ export default function AdminTeachersPage() {
     try {
       const res = await api.classes.revokeAllocation(allocationId);
       showToast(res?.message || 'Class assignment removed successfully.');
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Failed to remove allocation:', err);
       // Refresh teacher data
       const freshRes = await api.teachers.get(teacherId);
@@ -706,7 +752,9 @@ export default function AdminTeachersPage() {
               <Select
                 label="Gender"
                 value={formData.gender}
-                onChange={(e) => setFormData({ ...formData, gender: e.target.value as any })}
+                onChange={(e) =>
+                  setFormData({ ...formData, gender: e.target.value as 'male' | 'female' | 'other' })
+                }
                 options={[
                   { value: 'female', label: 'Female' },
                   { value: 'male', label: 'Male' },
@@ -936,7 +984,7 @@ export default function AdminTeachersPage() {
                 <p className="text-xs text-slate-400 italic">No classes assigned yet by administration.</p>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {selectedTeacher.allocations.map((alloc: any) => (
+                  {selectedTeacher.allocations.map((alloc) => (
                     <div key={alloc.id} className="p-2.5 rounded-lg bg-white border border-slate-200 text-xs flex justify-between items-center">
                       <div>
                         <strong className="text-slate-900 block">{alloc.class?.name}</strong>
@@ -1001,7 +1049,7 @@ export default function AdminTeachersPage() {
                 </div>
               ) : (
                 <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
-                  {selectedTeacher.allocations.map((alloc: any) => (
+                  {selectedTeacher.allocations.map((alloc) => (
                     <div
                       key={alloc.id}
                       className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-4 text-xs"
@@ -1062,7 +1110,16 @@ export default function AdminTeachersPage() {
                   label="School Class (1 to 12)"
                   required
                   value={selectedClassId}
-                  onChange={(e) => setSelectedClassId(e.target.value)}
+                  onChange={(e) => {
+                    const nextClassId = e.target.value;
+                    setSelectedClassId(nextClassId);
+                    const nextCls = classesList.find((c) => c.id === nextClassId);
+                    setSelectedSectionId(nextCls?.sections?.[0]?.id || '');
+                    if (!nextClassId) {
+                      setSubjectsList([]);
+                      setSelectedSubjectId('');
+                    }
+                  }}
                   options={classesList.map((c) => ({
                     value: c.id,
                     label: c.name,
@@ -1078,7 +1135,7 @@ export default function AdminTeachersPage() {
                   onChange={(e) => setSelectedSectionId(e.target.value)}
                   options={[
                     { value: '', label: 'Select Section...' },
-                    ...((classesList.find((c) => c.id === selectedClassId)?.sections) || []).map((sec: any) => ({
+                    ...((classesList.find((c) => c.id === selectedClassId)?.sections) || []).map((sec) => ({
                       value: sec.id,
                       label: `Section ${sec.name}${sec.roomNumber ? ` (${sec.roomNumber})` : ''}`,
                     })),

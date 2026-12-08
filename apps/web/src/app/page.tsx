@@ -2,33 +2,19 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
-import Image from 'next/image';
 import { Navbar } from '../components/layouts/Navbar';
 import { Footer } from '../components/layouts/Footer';
 import { siteConfig } from '../config/site';
 import { Button } from '../components/ui/Button';
-import { Badge } from '../components/ui/Badge';
 import { api } from '../lib/api';
 import {
   ArrowRight,
   Sparkles,
   BookOpen,
-  GraduationCap,
-  Shield,
-  Award,
-  Users,
-  CheckCircle2,
   Phone,
   MapPin,
   UserCheck,
   School,
-  Calendar,
-  Eye,
-  ChevronRight,
-  ExternalLink,
-  HeartHandshake,
-  Lightbulb,
-  Compass,
   FlaskConical,
   Library,
   Dumbbell,
@@ -464,7 +450,7 @@ export default function HomePage() {
                   Principal’s Message
                 </span>
                 <blockquote className="text-sm sm:text-base text-slate-200 leading-relaxed italic font-serif">
-                  "Education is the most powerful tool to uplift individuals and rural communities. At Samudri Devi Inter College, we strive to nurture discipline, academic curiosity, and cultural pride in every student, preparing them for competitive examinations and responsible citizenship under the U.P. Board curriculum."
+                  &ldquo;Education is the most powerful tool to uplift individuals and rural communities. At Samudri Devi Inter College, we strive to nurture discipline, academic curiosity, and cultural pride in every student, preparing them for competitive examinations and responsible citizenship under the U.P. Board curriculum.&rdquo;
                 </blockquote>
                 <div className="pt-2 flex items-center gap-4 text-xs text-slate-400">
                   <span>• Established 2016</span>
@@ -491,7 +477,7 @@ export default function HomePage() {
                 Admissions Open for Classes 1 to 12
               </h2>
               <p className="text-xs sm:text-sm text-slate-300">
-                Begin your child's journey with quality education, values, and a brighter future at Samudri Devi Inter College, Usasa, Ballia.
+                Begin your child&apos;s journey with quality education, values, and a brighter future at Samudri Devi Inter College, Usasa, Ballia.
               </p>
             </div>
 

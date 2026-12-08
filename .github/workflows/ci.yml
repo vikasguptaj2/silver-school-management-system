@@ -56,8 +56,11 @@ jobs:
       - name: TypeScript typecheck
         run: pnpm typecheck
 
+      - name: Lint codebase
+        run: pnpm lint
+
       - name: Run unit and security invariant suite
         run: pnpm test
 
       - name: Production Next.js build check
-        run: pnpm --filter web run build
+        run: pnpm build

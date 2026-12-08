@@ -38,7 +38,10 @@ export default function AdminContactInboxPage() {
   };
 
   useEffect(() => {
-    void load();
+    const timer = setTimeout(() => {
+      void load();
+    }, 0);
+    return () => clearTimeout(timer);
   }, []);
 
   const handleStatusChange = async (id: string, status: InquiryRow['status']) => {

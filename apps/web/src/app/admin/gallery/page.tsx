@@ -1,11 +1,9 @@
 'use client';
 
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
-import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
-import { Badge } from '../../../components/ui/Badge';
 import { Modal } from '../../../components/ui/Modal';
 import { Input } from '../../../components/ui/Input';
 import { api } from '../../../lib/api';
@@ -19,7 +17,6 @@ import {
   ExternalLink,
   CheckCircle2,
   AlertCircle,
-  Sparkles,
   Layers,
   Image as LucideImage,
   RefreshCw,
@@ -37,6 +34,8 @@ interface GalleryImageItem {
   height?: number;
   isFeatured?: boolean;
   createdAt: string;
+  albumTitle?: string;
+  albumCategory?: string;
 }
 
 interface GalleryAlbumItem {
@@ -91,29 +90,34 @@ export default function AdminGalleryPage() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
-  const loadGalleryData = async () => {
+  const loadGalleryData = useCallback(async () => {
     try {
       setIsRefreshing(true);
       const res = await api.gallery.getAlbums(false);
       if (res.data) {
         setAlbums(res.data);
-        if (res.data.length > 0 && !targetAlbumId) {
-          setTargetAlbumId(res.data[0].id);
+        const firstAlbumId = res.data[0]?.id;
+        if (firstAlbumId) {
+          setTargetAlbumId((prev) => prev || firstAlbumId);
         }
       }
-    } catch (err: any) {
-      if (err?.status !== 401 && err?.status !== 403) {
-        console.warn('Failed to load gallery albums:', err?.message);
+    } catch (err: unknown) {
+      const apiErr = err as { status?: number; message?: string };
+      if (apiErr?.status !== 401 && apiErr?.status !== 403) {
+        console.warn('Failed to load gallery albums:', apiErr?.message);
       }
     } finally {
       setIsLoading(false);
       setIsRefreshing(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    loadGalleryData();
-  }, []);
+    const timer = setTimeout(() => {
+      void loadGalleryData();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [loadGalleryData]);
 
   // Handle direct file upload to Cloudinary
   const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -192,14 +196,14 @@ export default function AdminGalleryPage() {
         const cloudError = uploadData.error?.message || 'Cloudinary upload failed';
         throw new Error(cloudError);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       // Clean reset on error: DO NOT fall back to Base64 data URI
       setPhotoUrl('');
       setPhotoPublicId('');
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
       }
-      const rawError = err?.message || 'Photo upload failed. Please try again.';
+      const rawError = err instanceof Error ? err.message : 'Photo upload failed. Please try again.';
       setUploadError(rawError);
     } finally {
       setIsUploadingFile(false);
@@ -248,8 +252,8 @@ export default function AdminGalleryPage() {
       }, 1000);
 
       loadGalleryData();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to save image to album';
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to save image to album';
       const sanitized = msg.includes('varying(500)') || msg.includes('character varying')
         ? 'Photo upload failed. Invalid image URL length. Please try again.'
         : msg;
@@ -288,8 +292,8 @@ export default function AdminGalleryPage() {
         setSelectedAlbumId(res.data.id);
       }
       loadGalleryData();
-    } catch (err: any) {
-      setAlbumError(err?.message || 'Failed to create album');
+    } catch (err: unknown) {
+      setAlbumError(err instanceof Error ? err.message : 'Failed to create album');
     } finally {
       setIsSubmittingAlbum(false);
     }
@@ -318,9 +322,9 @@ export default function AdminGalleryPage() {
       }
       setActionSuccess('Photo removed from gallery successfully.');
       setTimeout(() => setActionSuccess(null), 4000);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Failed to delete photo:', err);
-      const rawMsg = typeof err === 'string' ? err : err?.message || '';
+      const rawMsg = typeof err === 'string' ? err : err instanceof Error ? err.message : '';
       let cleanMsg = 'Unable to delete photo. Please try again or contact support.';
       if (rawMsg.includes('[object Object]')) {
         cleanMsg = 'Photo deletion failed due to a remote media storage error. Please retry.';
@@ -359,9 +363,9 @@ export default function AdminGalleryPage() {
       }
       setActionSuccess('Album and all associated photos removed successfully.');
       setTimeout(() => setActionSuccess(null), 4000);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Failed to delete album:', err);
-      const rawMsg = typeof err === 'string' ? err : err?.message || '';
+      const rawMsg = typeof err === 'string' ? err : err instanceof Error ? err.message : '';
       let cleanMsg = 'Unable to delete album. Please try again or contact support.';
       if (rawMsg.includes('[object Object]')) {
         cleanMsg = 'Album deletion failed due to a remote media storage error. Please retry.';
@@ -947,7 +951,7 @@ export default function AdminGalleryPage() {
             )}
 
             <div className="flex items-center justify-between pt-2 border-t border-slate-100 text-xs text-slate-400">
-              <span>Uploaded to album: <strong>{(previewImage as any).albumTitle || 'Gallery'}</strong></span>
+              <span>Uploaded to album: <strong>{previewImage.albumTitle || 'Gallery'}</strong></span>
               <Button
                 type="button"
                 variant="outline"

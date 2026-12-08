@@ -1,19 +1,11 @@
 import React from 'react';
-import Link from 'next/link';
 import { Navbar } from '../../components/layouts/Navbar';
 import { Footer } from '../../components/layouts/Footer';
-import { Badge } from '../../components/ui/Badge';
-import { Button } from '../../components/ui/Button';
 import { siteConfig } from '../../config/site';
 import {
-  FlaskConical,
-  Library,
-  Dumbbell,
   ShieldCheck,
-  Cpu,
   SunMedium,
   CheckCircle2,
-  ArrowRight,
   School,
 } from 'lucide-react';
 
