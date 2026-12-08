@@ -4,33 +4,155 @@ import React, { useEffect, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
 import { Badge } from '../../../components/ui/Badge';
+import { useAuth } from '../../../hooks/useAuth';
 import { api } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
-import { CalendarCheck, CheckCircle2, XCircle, Clock } from 'lucide-react';
+import { CalendarCheck, CheckCircle2, XCircle, Clock, Users, Layers } from 'lucide-react';
+
+interface ChildItem {
+  studentId: string;
+  firstName: string;
+  lastName: string;
+  admissionNumber?: string;
+}
+
+interface EnrollmentOption {
+  academic_session_id: string;
+  session_name: string;
+  class_name: string;
+  section_name: string;
+  status: string;
+}
 
 export default function StudentAttendancePage() {
+  const { user } = useAuth();
+  const isParent = user?.role === 'parent' || user?.activeRole === 'guardian';
+  const [children, setChildren] = useState<ChildItem[]>([]);
+  const [selectedStudentId, setSelectedStudentId] = useState<string>('');
+  const [enrollments, setEnrollments] = useState<EnrollmentOption[]>([]);
+  const [selectedSessionId, setSelectedSessionId] = useState<string>('');
   const [summary, setSummary] = useState<any | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
-    async function loadAttendance() {
+    if (!user) return;
+    const controller = new AbortController();
+    async function initIdentity() {
       try {
-        const meRes = await api.auth.me();
-        if (meRes.data?.profile) {
-          const res = await api.attendance.getSummary(meRes.data.profile.id);
-          if (res.data) setSummary(res.data);
+        const queryStudentId =
+          typeof window !== 'undefined'
+            ? new URLSearchParams(window.location.search).get('studentId') || ''
+            : '';
+
+        if (isParent) {
+          const childRes = await api.guardians.myChildren(controller.signal);
+          const list = (childRes.data || []) as ChildItem[];
+          setChildren(list);
+          const chosen =
+            (queryStudentId && list.find((c) => c.studentId === queryStudentId)?.studentId) ||
+            list[0]?.studentId ||
+            '';
+          setSelectedStudentId(chosen);
+        } else {
+          const meRes = await api.auth.me(controller.signal);
+          const stuId = meRes.data?.profile?.studentId || meRes.data?.user?.studentId || '';
+          setSelectedStudentId(stuId);
         }
       } catch (err) {
-        console.error('Failed to load student attendance', err);
-      } finally {
-        setIsLoading(false);
+        if ((err as Error)?.name !== 'AbortError') {
+          console.error('Failed to resolve student attendance context', err);
+        }
       }
     }
-    loadAttendance();
-  }, []);
+    void initIdentity();
+    return () => controller.abort();
+  }, [user, isParent]);
+
+  useEffect(() => {
+    if (!selectedStudentId) return;
+    const controller = new AbortController();
+    async function loadSessionsAndAttendance() {
+      setIsLoading(true);
+      try {
+        const histRes = await api.students.getHistory(selectedStudentId, controller.signal);
+        const enrList = ((histRes.data as { enrollments?: EnrollmentOption[] })?.enrollments || []) as EnrollmentOption[];
+        setEnrollments(enrList);
+        const effectiveSessionId =
+          (selectedSessionId && enrList.some((e) => e.academic_session_id === selectedSessionId)
+            ? selectedSessionId
+            : enrList.find((e) => e.status === 'active')?.academic_session_id ||
+              enrList[0]?.academic_session_id) || '';
+
+        if (effectiveSessionId !== selectedSessionId) {
+          setSelectedSessionId(effectiveSessionId);
+        }
+
+        const res = await api.attendance.getSummary(
+          selectedStudentId,
+          effectiveSessionId || undefined,
+          controller.signal
+        );
+        if (res.data) setSummary(res.data);
+      } catch (err) {
+        if ((err as Error)?.name !== 'AbortError') {
+          console.error('Failed to load student attendance', err);
+        }
+      } finally {
+        if (!controller.signal.aborted) setIsLoading(false);
+      }
+    }
+    void loadSessionsAndAttendance();
+    return () => controller.abort();
+  }, [selectedStudentId, selectedSessionId]);
 
   return (
-    <PortalLayout role="student" title="My Attendance Record" subtitle="Personal Day-wise Attendance Logs & Term Percentage">
+    <PortalLayout
+      role={isParent ? 'parent' : 'student'}
+      title="Attendance Record"
+      subtitle="Personal Day-wise Attendance Logs & Academic Session Summary"
+    >
+      {(isParent && children.length > 0) || enrollments.length > 0 ? (
+        <Card className="p-4 border-slate-200 flex flex-wrap items-center justify-between gap-4">
+          {isParent && children.length > 0 && (
+            <div className="flex items-center gap-2 text-xs">
+              <Users className="w-4 h-4 text-indigo-600" />
+              <span className="font-bold text-slate-700">Child:</span>
+              <select
+                value={selectedStudentId}
+                onChange={(e) => {
+                  setSelectedSessionId('');
+                  setSelectedStudentId(e.target.value);
+                }}
+                className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-slate-50 text-slate-900"
+              >
+                {children.map((c) => (
+                  <option key={c.studentId} value={c.studentId}>
+                    {c.firstName} {c.lastName} {c.admissionNumber ? `(${c.admissionNumber})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {enrollments.length > 0 && (
+            <div className="flex items-center gap-2 text-xs ml-auto">
+              <Layers className="w-4 h-4 text-indigo-600" />
+              <span className="font-bold text-slate-700">Session:</span>
+              <select
+                value={selectedSessionId}
+                onChange={(e) => setSelectedSessionId(e.target.value)}
+                className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-slate-50 text-slate-900"
+              >
+                {enrollments.map((enr) => (
+                  <option key={enr.academic_session_id} value={enr.academic_session_id}>
+                    {enr.session_name} ({enr.class_name}-{enr.section_name})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </Card>
+      ) : null}
       {/* Attendance Stats Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         <Card className="p-4 bg-indigo-900 text-white text-center">
@@ -86,7 +208,7 @@ export default function StudentAttendancePage() {
                 {summary.records.map((r: any) => (
                   <tr key={r.id} className="hover:bg-slate-50/80 transition-colors">
                     <td className="px-6 py-3.5 font-bold text-slate-900 font-mono">
-                      {formatDate(r.date)}
+                      {formatDate(r.attendance_date || r.date)}
                     </td>
                     <td className="px-6 py-3.5">
                       <Badge

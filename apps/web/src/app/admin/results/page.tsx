@@ -67,12 +67,55 @@ export default function AdminResultsPage() {
     e.preventDefault();
     setIsSubmitting(true);
     try {
-      await api.results.createExam(newExam as any);
+      await api.results.createExam({
+        academicSessionId: newExam.academicSessionId,
+        name: newExam.name,
+        examType: newExam.examType,
+        startDate: newExam.startDate,
+        endDate: newExam.endDate,
+      });
       setIsModalOpen(false);
-      showToast('Examination schedule created & subjects mapped for all classes!');
+      showToast('Examination schedule created & subjects mapped cleanly!');
       loadExams();
     } catch (err: any) {
       alert(err?.message || 'Failed to schedule exam');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handlePublishExam = async (examId: string) => {
+    if (!confirm('Publish exam results and generate official report cards? Draft marks will become immutable.')) return;
+    setIsSubmitting(true);
+    try {
+      const res = await api.results.publishExam(examId);
+      showToast(`Exam published! Report cards generated: ${res.data?.reportCards ?? 0}`);
+      loadExams();
+    } catch (err: any) {
+      alert(err?.message || 'Failed to publish exam');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleReviewExam = async (examId: string, decision: 'reviewed' | 'correction_requested') => {
+    let reason: string | undefined;
+    if (decision === 'correction_requested') {
+      const promptReason = prompt('Optional reason for returning marks to teacher for correction:');
+      if (promptReason === null) return;
+      reason = promptReason.trim() || undefined;
+    }
+    setIsSubmitting(true);
+    try {
+      await api.results.reviewExam(examId, decision, reason);
+      showToast(
+        decision === 'reviewed'
+          ? 'Exam marks marked as reviewed and verified.'
+          : 'Correction requested — marks unlocked for teacher revision.'
+      );
+      loadExams();
+    } catch (err: any) {
+      alert(err?.message || 'Failed to update exam review state');
     } finally {
       setIsSubmitting(false);
     }
@@ -166,8 +209,19 @@ export default function AdminResultsPage() {
                 <div className="flex items-center justify-between mb-2">
                   <Badge variant="info">{exam.examType}</Badge>
                   <div className="flex items-center gap-1.5">
-                    <Badge variant={exam.isPublished ? 'success' : 'warning'}>
-                      {exam.isPublished ? 'Published' : 'Draft'}
+                    <Badge
+                      variant={
+                        exam.isPublished || exam.status === 'published'
+                          ? 'success'
+                          : exam.status === 'reviewed'
+                          ? 'info'
+                          : exam.status === 'correction_requested'
+                          ? 'danger'
+                          : 'warning'
+                      }
+                      className="capitalize"
+                    >
+                      {exam.isPublished ? 'Published' : String(exam.status || 'draft').replace('_', ' ')}
                     </Badge>
                     <button
                       type="button"
@@ -191,15 +245,50 @@ export default function AdminResultsPage() {
                 <p className="text-xs text-slate-500 mt-1">Session: {exam.academicSession?.name || '2026–27'}</p>
               </div>
 
-              <div className="pt-3 border-t border-slate-100 space-y-1.5 text-xs text-slate-600">
+              <div className="pt-3 border-t border-slate-100 space-y-2 text-xs text-slate-600">
                 <p className="flex items-center gap-2">
                   <Calendar className="w-3.5 h-3.5 text-slate-400" />
                   <strong>Schedule:</strong> {formatDate(exam.startDate)} – {formatDate(exam.endDate)}
                 </p>
                 <p className="flex items-center gap-2">
                   <BookOpen className="w-3.5 h-3.5 text-slate-400" />
-                  <strong>Subjects Mapped:</strong> {exam.subjects?.length || 12}
+                  <strong>Subjects Mapped:</strong> {exam.subjectCount ?? exam.subjects?.length ?? 0}
                 </p>
+                {!exam.isPublished && (
+                  <div className="pt-2 space-y-2">
+                    <div className="grid grid-cols-2 gap-2">
+                      <Button
+                        size="sm"
+                        type="button"
+                        variant="outline"
+                        disabled={isSubmitting || exam.status === 'reviewed'}
+                        onClick={() => void handleReviewExam(exam.id, 'reviewed')}
+                        className="text-[11px] justify-center cursor-pointer"
+                      >
+                        Approve Review
+                      </Button>
+                      <Button
+                        size="sm"
+                        type="button"
+                        variant="outline"
+                        disabled={isSubmitting}
+                        onClick={() => void handleReviewExam(exam.id, 'correction_requested')}
+                        className="text-[11px] justify-center text-rose-700 border-rose-200 hover:bg-rose-50 cursor-pointer"
+                      >
+                        Request Fix
+                      </Button>
+                    </div>
+                    <Button
+                      size="sm"
+                      type="button"
+                      isLoading={isSubmitting}
+                      onClick={() => handlePublishExam(exam.id)}
+                      className="w-full justify-center bg-emerald-600 hover:bg-emerald-700 text-white text-xs gap-1.5"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" /> Publish Report Cards
+                    </Button>
+                  </div>
+                )}
               </div>
             </Card>
           ))

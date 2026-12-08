@@ -73,7 +73,7 @@ const defaultFormData: TeacherFormData = {
   city: 'Ballia',
   state: 'Uttar Pradesh',
   pincode: '277124',
-  password: 'Teacher@12345',
+  password: '',
 };
 
 export default function AdminTeachersPage() {
@@ -110,6 +110,7 @@ export default function AdminTeachersPage() {
   const [subjectsList, setSubjectsList] = useState<any[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState('');
   const [selectedClassId, setSelectedClassId] = useState('');
+  const [selectedSectionId, setSelectedSectionId] = useState('');
   const [selectedSubjectId, setSelectedSubjectId] = useState('');
   const [allocError, setAllocError] = useState<string | null>(null);
   const [isAllocating, setIsAllocating] = useState(false);
@@ -153,6 +154,9 @@ export default function AdminTeachersPage() {
         if (classRes.data && classRes.data.length > 0) {
           setClassesList(classRes.data);
           setSelectedClassId(classRes.data[0].id);
+          if (classRes.data[0].sections?.length > 0) {
+            setSelectedSectionId(classRes.data[0].sections[0].id);
+          }
         }
       } catch (err) {
         console.error('Failed to load academic data', err);
@@ -167,9 +171,15 @@ export default function AdminTeachersPage() {
       setSubjectsList([]);
       return;
     }
+    const clsObj = classesList.find((c) => c.id === selectedClassId);
+    if (clsObj?.sections?.length > 0) {
+      setSelectedSectionId(clsObj.sections[0].id);
+    } else {
+      setSelectedSectionId('');
+    }
     async function loadClassDetails() {
       try {
-        const subRes = await api.classes.getSubjects(selectedClassId);
+        const subRes = await api.classes.getSubjects(clsObj?.offeringId || selectedClassId);
         if (subRes.data) {
           setSubjectsList(subRes.data);
           if (subRes.data.length > 0) setSelectedSubjectId(subRes.data[0].id);
@@ -394,11 +404,19 @@ export default function AdminTeachersPage() {
     setAllocError(null);
 
     try {
+      const clsObj = classesList.find((c) => c.id === selectedClassId);
+      if (!clsObj?.offeringId || !selectedSectionId) {
+        setAllocError('Please select a class offering with an active section.');
+        setIsAllocating(false);
+        return;
+      }
       const payload = {
         teacherId: selectedTeacher.id,
-        classId: selectedClassId,
-        subjectId: selectedSubjectId || undefined,
         academicSessionId: selectedSessionId,
+        classOfferingId: clsObj.offeringId,
+        sectionId: selectedSectionId,
+        subjectId: selectedSubjectId || null,
+        assignmentType: selectedSubjectId ? 'subject_teacher' : 'class_teacher',
       };
 
       await api.classes.assignTeacher(payload);
@@ -442,7 +460,7 @@ export default function AdminTeachersPage() {
     );
 
     try {
-      const res = await api.classes.deleteAllocation(allocationId);
+      const res = await api.classes.revokeAllocation(allocationId);
       showToast(res?.message || 'Class assignment removed successfully.');
     } catch (err: any) {
       console.error('Failed to remove allocation:', err);
@@ -1052,8 +1070,20 @@ export default function AdminTeachersPage() {
                 />
               </div>
 
-              <div>
-                {/* Subject */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <Select
+                  label="Section"
+                  required
+                  value={selectedSectionId}
+                  onChange={(e) => setSelectedSectionId(e.target.value)}
+                  options={[
+                    { value: '', label: 'Select Section...' },
+                    ...((classesList.find((c) => c.id === selectedClassId)?.sections) || []).map((sec: any) => ({
+                      value: sec.id,
+                      label: `Section ${sec.name}${sec.roomNumber ? ` (${sec.roomNumber})` : ''}`,
+                    })),
+                  ]}
+                />
                 <Select
                   label="Subject Taught (Optional)"
                   value={selectedSubjectId}

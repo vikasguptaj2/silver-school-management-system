@@ -1,114 +1,77 @@
-# SDICUSASA Senior Secondary School Management System (SMS)
+# SDICUSASA School Management System 2.0
 
-A complete, production-quality School Management System tailored for an Indian CBSE school serving students from **Class 1 to Class 12**.
-
----
-
-## 🏛️ System Architecture
-
-- **Frontend**: Next.js 16 (App Router), React 19, Tailwind CSS, Lucide icons, `next/image` optimization.
-- **Backend API**: Fastify 5 REST API, `@fastify/jwt`, `@fastify/cors`, `@fastify/multipart`, structured logging.
-- **Database**: PostgreSQL with Drizzle ORM centralized in `packages/database`.
-- **Media Storage**: Cloudinary with secure backend-mediated signed uploads in `apps/api/src/integrations/cloudinary/`.
-- **Validation**: Shared Zod schemas and DTO types in `packages/shared`.
-- **Monorepo**: pnpm workspaces with strict package boundaries.
+A multi-tenant-ready, production-grade School Management System (Classes 1 to 12) built on a **Next.js App Router Modular Monolith**, **Supabase PostgreSQL & Auth**, **Cloudinary Media**, and **Razorpay UPI + Counter Cash Billing**.
 
 ---
 
-## 📋 Admission & Faculty Workflows
+## Architecture Overview
 
-### 1. Online Admission Application Flow
-```
-Student Details (Class 1-12, Stream)
-      ↓
-Parent / Guardian Details
-      ↓
-Residential Address (Indian States & 6-digit PIN)
-      ↓
-Academic Background
-      ↓
-Documents (Backend-Signed Cloudinary Uploads)
-      ↓
-Review & Submit
-      ↓
-Application Number Generated (ADM-2026-XXXXXX)
-      ↓
-Admin Review Desk
-      ↓
-Approve / Reject (Mandatory Reason) / Waitlist
+```text
+Clients (Public / Admin / Teacher / Student / Parent)
+  │
+  ├── Vercel (Primary Hosting) OR Optional Self-Hosted Nginx (:443 -> :3000)
+  ▼
+Next.js 16 App Router (`apps/web`)
+  ├── SSR UI & Portal Modules (`apps/web/src/app/*`)
+  └── Server Route Handlers & Services (`apps/web/src/app/api/*`, `apps/web/src/server/*`)
+        ├── Supabase PostgreSQL + Auth + RLS (`supabase/migrations/*`)
+        ├── Cloudinary Signed Uploads & Private Delivery (`server/integrations/cloudinary.ts`)
+        └── Razorpay UPI Checkout + Raw HMAC Webhooks (`server/integrations/razorpay.ts`)
 ```
 
-### 2. Faculty Management Flow
-```
-Admin opens Add Faculty Member
-      ↓
-Enters Employee Code, Official Email, Name, Qualification, Subject, Phone, Joining Date
-      ↓
-Validation & Normalization (Indian 10-digit mobile, ISO dates)
-      ↓
-POST /api/v1/teachers (Authenticated Admin)
-      ↓
-Duplicate Checks (Employee code & Email)
-      ↓
-Atomic User Account + Faculty Profile Creation in Transaction
-      ↓
-UI Refreshes with View / Edit / Deactivate Actions
-```
+- **Shared Validation & Types:** `packages/shared` (Zod schemas, integer-paise helpers, academic session utilities, error taxonomy)
+- **Canonical Database History:** `supabase/migrations/202612080001..0003.sql`
 
 ---
 
-## 🚀 Quick Start Guide
+## Development Modes
 
-### 1. Install Dependencies
+### Mode 1: Ordinary Development (Hosted Supabase Dev Project — No Docker Required)
+
+1. Install workspace dependencies:
+   ```bash
+   pnpm install
+   ```
+2. Copy `.env.example` to `apps/web/.env.local` and configure your isolated Supabase dev project (`NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `DATABASE_URL`), `AUTH_COOKIE_SECRET`, Cloudinary credentials, and Razorpay **test** keys (`rzp_test_*`).
+3. Start the application:
+   ```bash
+   pnpm dev
+   ```
+   Open [http://localhost:3000](http://localhost:3000).
+
+### Mode 2: Local Migration & RLS Verification (Optional Local Docker / Supabase CLI)
+
+Use only with an isolated local database (`localhost:5432` or `supabase start`) — **never** against a remote production Supabase database:
+
 ```bash
-pnpm install
+pnpm db:local-setup
+pnpm db:local-verify
 ```
 
-### 2. Configure Environment
-Ensure `.env` in the root repository contains your PostgreSQL connection string:
+Or with Supabase CLI:
+
 ```bash
-DATABASE_URL=postgresql://postgres:postgres@localhost:5432/sdicusasa_sms
-JWT_SECRET=super-secret-jwt-key-for-sdicusasa-sms-production
-CLOUDINARY_CLOUD_NAME=demo_cloud
-CLOUDINARY_API_KEY=123456789012345
-CLOUDINARY_API_SECRET=your_cloudinary_secret
-```
-
-### 3. Setup Database Schema & Seed Data
-```bash
-# Clean schema if necessary
-pnpm db:reset
-
-# Push Drizzle schema to PostgreSQL
-pnpm db:push
-
-# Run deterministic demo seed
-pnpm db:seed
-```
-
-### 4. Build & Verify
-```bash
-pnpm typecheck
-pnpm build
-```
-
-### 5. Start Development Servers
-In terminal 1 (Fastify API):
-```bash
-pnpm dev:api
-```
-
-In terminal 2 (Next.js Web):
-```bash
-pnpm dev:web
+supabase start
+pnpm db:supabase-status
 ```
 
 ---
 
-## 🔑 Demo Login Accounts
+## Verification & Build Scripts
 
-| Role | Email | Password | Dashboard URL |
-|---|---|---|---|
-| **Admin** | `admin@sdicusasa.edu.in` | `Admin@12345` | `http://localhost:3000/admin` |
-| **Teacher** | `teacher@sdicusasa.edu.in` | `Teacher@12345` | `http://localhost:3000/teacher` |
-| **Student** | `student@sdicusasa.edu.in` | `Student@12345` | `http://localhost:3000/student` |
+| Command | Purpose |
+|---|---|
+| `pnpm dev` | Run Next.js app & API route handlers on port `3000` |
+| `pnpm typecheck` | Run TypeScript type checking across all active workspace packages |
+| `pnpm lint` | Run ESLint on `apps/web` |
+| `pnpm test` | Run unit & security invariant test suites |
+| `pnpm test:integration` | Run live local Postgres RLS & tenant isolation verification |
+| `pnpm build` | Build `@sdicusasa/shared` and production Next.js bundle (`output: 'standalone'`) |
+| `pnpm verify:release` | Run full typecheck, lint, unit tests, and production build |
+
+---
+
+## Deployment
+
+- **Primary Target:** Vercel (`apps/web/vercel.json`) with scheduled cron jobs for outbox notifications and Razorpay payment reconciliation.
+- **Optional Self-Hosting:** Clean Nginx template provided at [deploy/nginx/school-management.conf.example](deploy/nginx/school-management.conf.example) with instructions in [deploy/nginx/README.md](deploy/nginx/README.md).

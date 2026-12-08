@@ -28,11 +28,15 @@ export type TeacherStatus = (typeof TEACHER_STATUSES)[keyof typeof TEACHER_STATU
 
 // Admission application statuses
 export const ADMISSION_STATUSES = {
+  RECEIVED: 'received',
   PENDING: 'pending',
   UNDER_REVIEW: 'under_review',
+  CORRECTION_REQUESTED: 'correction_requested',
   APPROVED: 'approved',
+  ENROLLED: 'enrolled',
   REJECTED: 'rejected',
   WAITLISTED: 'waitlisted',
+  CANCELLED: 'cancelled',
 } as const;
 export type AdmissionStatus = (typeof ADMISSION_STATUSES)[keyof typeof ADMISSION_STATUSES];
 

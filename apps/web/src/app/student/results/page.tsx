@@ -5,35 +5,203 @@ import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
 import { Badge } from '../../../components/ui/Badge';
 import { Button } from '../../../components/ui/Button';
+import { useAuth } from '../../../hooks/useAuth';
 import { api } from '../../../lib/api';
-import { Award, Printer, Download, CheckCircle2 } from 'lucide-react';
+import { Award, Printer, Users, Layers } from 'lucide-react';
 import { siteConfig } from '../../../config/site';
 
+interface RawReportCard {
+  id: string;
+  exam_id?: string;
+  exam_name: string;
+  session_name?: string;
+  snapshot_json?: {
+    studentName?: string;
+    admissionNumber?: string;
+    className?: string;
+    totalObtained?: number;
+    totalMax?: number;
+    percentage?: number;
+    subjects?: Record<string, unknown>[];
+  };
+}
+
 export default function StudentResultsPage() {
-  const [reportCard, setReportCard] = useState<any | null>(null);
+  const { user } = useAuth();
+  const isParent = user?.role === 'parent' || user?.activeRole === 'guardian';
+  const [children, setChildren] = useState<{ studentId: string; firstName: string; lastName: string }[]>([]);
+  const [selectedStudentId, setSelectedStudentId] = useState('');
+  const [enrollments, setEnrollments] = useState<{ academic_session_id: string; session_name: string; class_name: string; section_name: string; status: string }[]>([]);
+  const [selectedSessionId, setSelectedSessionId] = useState('');
+  const [rawCards, setRawCards] = useState<RawReportCard[]>([]);
+  const [selectedCardId, setSelectedCardId] = useState('');
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
-    async function loadReportCard() {
+    if (!user) return;
+    const controller = new AbortController();
+    async function resolveTarget() {
       try {
-        const meRes = await api.auth.me();
-        if (meRes.data?.profile) {
-          const res = await api.results.getReportCard({ studentId: meRes.data.profile.id });
-          if (res.data) setReportCard(res.data);
+        const queryStudentId =
+          typeof window !== 'undefined'
+            ? new URLSearchParams(window.location.search).get('studentId') || ''
+            : '';
+
+        if (isParent) {
+          const res = await api.guardians.myChildren(controller.signal);
+          const list = (res.data || []) as { studentId: string; firstName: string; lastName: string }[];
+          setChildren(list);
+          const chosen =
+            (queryStudentId && list.find((c) => c.studentId === queryStudentId)?.studentId) ||
+            list[0]?.studentId ||
+            '';
+          setSelectedStudentId(chosen);
+          if (!chosen) setIsLoading(false);
+        } else {
+          const meRes = await api.auth.me(controller.signal);
+          const stuId = meRes.data?.profile?.studentId || meRes.data?.user?.studentId || '';
+          setSelectedStudentId(stuId);
+          if (!stuId) setIsLoading(false);
         }
       } catch (err) {
-        console.error('Failed to load report card', err);
-      } finally {
-        setIsLoading(false);
+        if ((err as Error)?.name !== 'AbortError') setIsLoading(false);
       }
     }
-    loadReportCard();
-  }, []);
+    void resolveTarget();
+    return () => controller.abort();
+  }, [user, isParent]);
+
+  useEffect(() => {
+    if (!selectedStudentId) return;
+    const controller = new AbortController();
+    async function loadCards() {
+      setIsLoading(true);
+      try {
+        const histRes = await api.students.getHistory(selectedStudentId, controller.signal);
+        const enrList = ((histRes.data as { enrollments?: { academic_session_id: string; session_name: string; class_name: string; section_name: string; status: string }[] })?.enrollments || []);
+        setEnrollments(enrList);
+
+        const activeSession =
+          (selectedSessionId && enrList.some((e) => e.academic_session_id === selectedSessionId)
+            ? selectedSessionId
+            : enrList.find((e) => e.status === 'active')?.academic_session_id ||
+              enrList[0]?.academic_session_id) || '';
+
+        if (activeSession !== selectedSessionId) {
+          setSelectedSessionId(activeSession);
+        }
+
+        const res = await api.results.getReportCards(
+          selectedStudentId,
+          activeSession || undefined,
+          controller.signal
+        );
+        const list = Array.isArray(res.data) ? (res.data as RawReportCard[]) : [];
+        setRawCards(list);
+        setSelectedCardId(list[0]?.id || '');
+      } catch (err) {
+        if ((err as Error)?.name !== 'AbortError') {
+          console.error('Failed to load report card', err);
+        }
+      } finally {
+        if (!controller.signal.aborted) setIsLoading(false);
+      }
+    }
+    void loadCards();
+    return () => controller.abort();
+  }, [selectedStudentId, selectedSessionId]);
+
+  const activeRaw = rawCards.find((c) => c.id === selectedCardId) || rawCards[0] || null;
+  const snap = activeRaw?.snapshot_json || {};
+  const reportCard = activeRaw
+    ? {
+        examName: activeRaw.exam_name,
+        student: {
+          firstName: snap.studentName || '',
+          lastName: '',
+          admissionNumber: snap.admissionNumber || '',
+          class: { name: snap.className || '' },
+          academicSession: { name: activeRaw.session_name || '' },
+        },
+        subjects: (snap.subjects || []).map((s: Record<string, unknown>) => ({
+          subjectName: s.subject,
+          subjectCode: s.code || '--',
+          maxMarks: s.maxMarks,
+          passMarks: s.passMarks,
+          marksObtained: s.obtained ?? s.status,
+          grade: s.grade,
+        })),
+        summary: {
+          totalObtained: snap.totalObtained ?? 0,
+          totalMaxMarks: snap.totalMax ?? 0,
+          percentage: snap.percentage ?? 0,
+          result: (snap.percentage ?? 0) >= 33 ? 'PASS' : 'NEEDS IMPROVEMENT',
+          overallGrade: (snap.percentage ?? 0) >= 80 ? 'A' : (snap.percentage ?? 0) >= 60 ? 'B' : 'C',
+        },
+      }
+    : null;
 
   return (
-    <PortalLayout role="student" title="Academic Report Card" subtitle="Term-wise Subject Marks, Grades & Evaluation Summary">
-      {/* Action Toolbar (Hidden during Print) */}
-      <div className="flex justify-end mb-2 no-print print:hidden">
+    <PortalLayout
+      role={isParent ? 'parent' : 'student'}
+      title="Academic Report Card"
+      subtitle="Term-wise Subject Marks, Grades & Evaluation Summary"
+    >
+      {/* Filters & Print Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-2 no-print print:hidden">
+        <div className="flex flex-wrap items-center gap-3">
+          {isParent && children.length > 0 && (
+            <div className="flex items-center gap-1.5 text-xs">
+              <Users className="w-4 h-4 text-indigo-600" />
+              <select
+                value={selectedStudentId}
+                onChange={(e) => {
+                  setSelectedSessionId('');
+                  setSelectedStudentId(e.target.value);
+                }}
+                className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-white text-slate-900"
+              >
+                {children.map((c) => (
+                  <option key={c.studentId} value={c.studentId}>
+                    {c.firstName} {c.lastName}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {enrollments.length > 0 && (
+            <div className="flex items-center gap-1.5 text-xs">
+              <Layers className="w-4 h-4 text-indigo-600" />
+              <select
+                value={selectedSessionId}
+                onChange={(e) => setSelectedSessionId(e.target.value)}
+                className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-white text-slate-900"
+              >
+                {enrollments.map((enr) => (
+                  <option key={enr.academic_session_id} value={enr.academic_session_id}>
+                    {enr.session_name} ({enr.class_name}-{enr.section_name})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {rawCards.length > 1 && (
+            <select
+              value={selectedCardId}
+              onChange={(e) => setSelectedCardId(e.target.value)}
+              className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-white text-slate-900"
+            >
+              {rawCards.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.exam_name}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+
         <Button size="sm" variant="outline" onClick={() => window.print()} className="gap-1.5 text-xs bg-white shadow-xs hover:bg-slate-50 cursor-pointer">
           <Printer className="w-3.5 h-3.5 text-indigo-600" /> Print / Save Report Card
         </Button>

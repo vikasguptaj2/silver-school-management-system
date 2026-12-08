@@ -1,12 +1,10 @@
 import React from 'react';
 import { Navbar } from '../../components/layouts/Navbar';
 import { Footer } from '../../components/layouts/Footer';
-import { Badge } from '../../components/ui/Badge';
 import { Card } from '../../components/ui/Card';
-import { Input } from '../../components/ui/Input';
-import { Button } from '../../components/ui/Button';
+import { ContactInquiryForm } from '../../components/public/ContactInquiryForm';
 import { siteConfig } from '../../config/site';
-import { MapPin, Phone, Mail, Clock, Send, School, CheckCircle2 } from 'lucide-react';
+import { MapPin, Phone, Mail, Clock } from 'lucide-react';
 
 export const metadata = {
   title: 'Contact Us | Samudri Devi Inter College, Usasa, Ballia',
@@ -97,32 +95,7 @@ export default function ContactPage() {
                   </p>
                 </div>
 
-                <form className="space-y-4">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <Input label="Your Name" required placeholder="Full Name" />
-                    <Input label="Mobile Phone" required placeholder="10-digit Mobile Number" />
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <Input label="Email Address" type="email" placeholder="name@example.com" />
-                    <Input label="Inquiry For Class" placeholder="e.g. Class 9 or Class 11 Science" />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Your Message / Query
-                    </label>
-                    <textarea
-                      rows={4}
-                      placeholder="Please write your questions regarding admissions, transport, or fee structures..."
-                      className="w-full text-xs border border-slate-200 rounded-xl p-3 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600"
-                    />
-                  </div>
-
-                  <Button type="button" className="w-full sm:w-auto gap-2 bg-slate-900 hover:bg-slate-800 text-white font-bold">
-                    <Send className="w-4 h-4" /> Submit Inquiry
-                  </Button>
-                </form>
+                <ContactInquiryForm />
               </Card>
             </div>
           </div>

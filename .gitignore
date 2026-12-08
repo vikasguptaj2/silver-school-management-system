@@ -5,21 +5,27 @@ node_modules/
 # Environment files
 .env
 .env.local
-.env.development.local
-.env.test.local
-.env.production.local
+.env.*.local
 
-# Next.js
+# Next.js & Deployment
 .next/
 out/
+.vercel/
 
-# Build artifacts
+# Build & QA artifacts
 dist/
 build/
 *.tsbuildinfo
+playwright-report/
+test-results/
+coverage/
 
-# Drizzle artifacts (keep migrations, ignore meta if needed)
-# Keep drizzle/migrations checked in
+# Backups & raw database dumps (never commit live school exports)
+backups/
+*.dump
+*.bak
+*.sql
+!supabase/**/*.sql
 
 # Logs
 logs/

@@ -21,9 +21,19 @@ export interface ApiResponse<T = unknown> {
   success: boolean;
   message?: string;
   data?: T;
+  requestId?: string;
+  pagination?: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
   error?: {
     code: string;
     message: string;
+    requestId?: string;
+    retryable?: boolean;
+    fieldErrors?: { field: string; message: string }[];
     details?: unknown;
   };
 }

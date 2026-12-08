@@ -49,23 +49,27 @@ export default function AdminSettingsPage() {
   const [passwordSuccessMsg, setPasswordSuccessMsg] = useState<string | null>(null);
   const [passwordErrorMsg, setPasswordErrorMsg] = useState<string | null>(null);
 
-  // Load custom saved profile from localStorage if present
+  // Load saved school settings from PostgreSQL backend
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem('sdic_school_settings');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        setProfileForm((prev) => ({
-          ...prev,
-          ...parsed,
-          altPhone: parsed.altPhone || parsed.alternatePhone || prev.altPhone,
-          alternatePhone: parsed.alternatePhone || parsed.altPhone || prev.alternatePhone,
-        }));
-      }
-    } catch {}
+    const controller = new AbortController();
+    api.schoolSettings
+      .get(controller.signal)
+      .then((res) => {
+        const s = (res.data as { settings?: Record<string, string> })?.settings;
+        if (s && Object.keys(s).length > 0) {
+          setProfileForm((prev) => ({
+            ...prev,
+            ...s,
+            altPhone: s.altPhone || s.alternatePhone || prev.altPhone,
+            alternatePhone: s.alternatePhone || s.altPhone || prev.alternatePhone,
+          }));
+        }
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
   }, []);
 
-  // Handle Save School Profile
+  // Handle Save School Profile (Persisted in Supabase PostgreSQL)
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsSavingProfile(true);
@@ -78,13 +82,12 @@ export default function AdminSettingsPage() {
         alternatePhone: profileForm.alternatePhone || profileForm.altPhone,
       };
 
-      localStorage.setItem('sdic_school_settings', JSON.stringify(payload));
-      window.dispatchEvent(new Event('storage'));
+      await api.schoolSettings.update({ settings: payload });
       window.dispatchEvent(new Event('site-config-updated'));
-      setProfileSuccessMsg('School profile & institutional settings updated successfully! Changes are live across the portal and website.');
+      setProfileSuccessMsg('School profile & institutional settings saved to database successfully!');
       setTimeout(() => setProfileSuccessMsg(null), 5000);
-    } catch (err: any) {
-      alert('Failed to update school profile.');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to update school profile.');
     } finally {
       setIsSavingProfile(false);
     }

@@ -1,0 +1,63 @@
+name: SMS 2.0 Verification CI
+
+on:
+  push:
+    branches: [main, feat/sms-2.0]
+  pull_request:
+    branches: [main, feat/sms-2.0]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sms_user
+          POSTGRES_PASSWORD: sms_password
+          POSTGRES_DB: sdicusasa_sms_dev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql://sms_user:sms_password@127.0.0.1:5432/sdicusasa_sms_dev
+      APP_ENV: local
+      AUTH_COOKIE_SECRET: ci_test_cookie_secret_minimum_32_characters_long_001
+      CRON_SECRET: ci_test_cron_secret_001
+      NEXT_PUBLIC_APP_URL: http://127.0.0.1:3000
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Provision & seed local SMS 2.0 schema + verify RLS matrix
+        run: |
+          pnpm db:local-setup
+          pnpm db:local-verify
+
+      - name: TypeScript typecheck
+        run: pnpm typecheck
+
+      - name: Run unit and security invariant suite
+        run: pnpm test
+
+      - name: Production Next.js build check
+        run: pnpm --filter web run build

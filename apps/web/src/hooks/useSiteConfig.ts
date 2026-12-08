@@ -1,46 +1,63 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { defaultSiteConfig } from '../config/site';
+import { api } from '../lib/api';
 
 export function useSiteConfig() {
   const [config, setConfig] = useState(defaultSiteConfig);
 
-  useEffect(() => {
-    const sync = () => {
-      try {
-        const raw = localStorage.getItem('sdic_school_settings');
-        const parsed = raw ? JSON.parse(raw) : {};
-        const p1 = (parsed.phone || defaultSiteConfig.phone || '').trim();
-        const p2 = (parsed.altPhone || parsed.alternatePhone || defaultSiteConfig.altPhone || '').trim();
+  const syncFromServer = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const res = await api.schoolSettings.get(signal);
+      if (!res.success || !res.data) return;
 
-        // Load custom curriculum from localStorage if modified by admin
-        const rawCurriculum = localStorage.getItem('sdic_curriculum');
-        const parsedCurriculum = rawCurriculum ? JSON.parse(rawCurriculum) : null;
-        const activeCurriculum = Array.isArray(parsedCurriculum) && parsedCurriculum.length > 0
-          ? parsedCurriculum
-          : (parsed.curriculum || defaultSiteConfig.curriculum);
+      const serverData = res.data as {
+        settings?: Record<string, unknown>;
+        curriculum?: unknown[];
+        websiteContent?: Record<string, unknown>;
+        admissionOpen?: boolean;
+      };
 
-        setConfig({
-          ...defaultSiteConfig,
-          ...parsed,
-          phone: p1,
-          altPhone: p2,
-          alternatePhone: p2,
-          phones: [p1, p2].filter(Boolean),
-          curriculum: activeCurriculum,
-        });
-      } catch {}
-    };
+      const settingsObj = serverData.settings || {};
+      const phone1 = String(settingsObj.phone || defaultSiteConfig.phone || '').trim();
+      const phone2 = String(settingsObj.altPhone || settingsObj.alternatePhone || defaultSiteConfig.altPhone || '').trim();
 
-    sync();
-    window.addEventListener('storage', sync);
-    window.addEventListener('site-config-updated', sync);
-    return () => {
-      window.removeEventListener('storage', sync);
-      window.removeEventListener('site-config-updated', sync);
-    };
+      const serverCurriculum = Array.isArray(serverData.curriculum) && serverData.curriculum.length > 0
+        ? serverData.curriculum
+        : defaultSiteConfig.curriculum;
+
+      setConfig((prev) => ({
+        ...prev,
+        ...settingsObj,
+        phone: phone1,
+        altPhone: phone2,
+        alternatePhone: phone2,
+        phones: [phone1, phone2].filter(Boolean),
+        curriculum: serverCurriculum as typeof defaultSiteConfig.curriculum,
+      }));
+    } catch {
+      // Keep default fallback configuration safely for public presentation
+    }
   }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void syncFromServer(controller.signal);
+    }, 0);
+
+    const handleUpdated = () => {
+      void syncFromServer();
+    };
+
+    window.addEventListener('site-config-updated', handleUpdated);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+      window.removeEventListener('site-config-updated', handleUpdated);
+    };
+  }, [syncFromServer]);
 
   return config;
 }

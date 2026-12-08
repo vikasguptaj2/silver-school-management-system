@@ -2,10 +2,9 @@ import type { NextConfig } from 'next';
 import path from 'path';
 
 const nextConfig: NextConfig = {
-
   output: 'standalone',
-  
   transpilePackages: ['@sdicusasa/shared'],
+  serverExternalPackages: ['pg', 'cloudinary'],
   turbopack: {
     root: path.resolve(process.cwd(), '../../'),
   },
@@ -15,19 +14,25 @@ const nextConfig: NextConfig = {
         protocol: 'https',
         hostname: 'res.cloudinary.com',
       },
-      {
-        protocol: 'https',
-        hostname: 'images.unsplash.com',
-      },
     ],
     formats: ['image/avif', 'image/webp'],
   },
-  async rewrites() {
-    const apiUrl = process.env.INTERNAL_API_URL || 'http://api:5000';
+  async headers() {
     return [
       {
-        source: '/api/v1/:path*',
-        destination: `${apiUrl}/api/v1/:path*`,
+        source: '/(.*)',
+        headers: [
+          { key: 'X-Content-Type-Options', value: 'nosniff' },
+          { key: 'X-Frame-Options', value: 'DENY' },
+          { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+          { key: 'Permissions-Policy', value: 'camera=(), microphone=(), geolocation=()' },
+        ],
+      },
+      {
+        source: '/api/:path*',
+        headers: [
+          { key: 'Cache-Control', value: 'no-store, no-cache, must-revalidate, private' },
+        ],
       },
     ];
   },

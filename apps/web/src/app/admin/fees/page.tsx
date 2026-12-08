@@ -9,6 +9,7 @@ import { Button } from '../../../components/ui/Button';
 import { Input } from '../../../components/ui/Input';
 import { Select } from '../../../components/ui/Select';
 import { Modal } from '../../../components/ui/Modal';
+import { OfficialReceiptModal, type OfficialReceiptData } from '../../../components/finance/OfficialReceiptModal';
 import { api } from '../../../lib/api';
 import { formatCurrency, formatDate } from '../../../lib/utils';
 import {
@@ -37,7 +38,7 @@ import {
 } from '@sdicusasa/shared';
 
 export default function AdminFeesPage() {
-  const [activeTab, setActiveTab] = useState<'monthly' | 'matrix' | 'tariffs' | 'classes'>('monthly');
+  const [activeTab, setActiveTab] = useState<'monthly' | 'matrix' | 'tariffs' | 'classes' | 'closing' | 'reconciliation'>('monthly');
 
   // Stats State (Live from DB)
   const [stats, setStats] = useState({
@@ -96,23 +97,56 @@ export default function AdminFeesPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Dialog State: Mark Monthly Fee as Paid
+  // Dialog State: Mark Monthly Fee as Paid / Counter Cash
   const [isMarkPaidModalOpen, setIsMarkPaidModalOpen] = useState(false);
   const [targetFeeItem, setTargetFeeItem] = useState<any | null>(null);
   const [paymentDate, setPaymentDate] = useState(new Date().toISOString().split('T')[0]);
-  const [paymentMode, setPaymentMode] = useState<'cash' | 'upi'>('cash');
+  const [paymentAmountRupees, setPaymentAmountRupees] = useState('');
+  const [paymentMode, setPaymentMode] = useState<'cash'>('cash');
   const [paymentRef, setPaymentRef] = useState('');
   const [paymentRemarks, setPaymentRemarks] = useState('');
 
-  // Dialog State: View Paid Details / Reversal
+  // Dialog State: View Paid Details / Non-Destructive Reversal
   const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
   const [detailFeeItem, setDetailFeeItem] = useState<any | null>(null);
+  const [isReceiptOpen, setIsReceiptOpen] = useState(false);
+  const [receiptLoading, setReceiptLoading] = useState(false);
+  const [receiptError, setReceiptError] = useState<string | null>(null);
+  const [activeReceipt, setActiveReceipt] = useState<OfficialReceiptData | null>(null);
+
+  const handleOpenOfficialReceipt = async (lookupId: string) => {
+    setIsReceiptOpen(true);
+    setReceiptLoading(true);
+    setReceiptError(null);
+    setActiveReceipt(null);
+    try {
+      const res = await api.receipts.get(lookupId);
+      setActiveReceipt(res.data as OfficialReceiptData);
+    } catch (err: any) {
+      setReceiptError(err?.message || 'Unable to load official receipt.');
+    } finally {
+      setReceiptLoading(false);
+    }
+  };
 
   // Dialog State: Edit Class Fee Tariff
   const [isEditTariffModalOpen, setIsEditTariffModalOpen] = useState(false);
   const [editTariffItem, setEditTariffItem] = useState<any | null>(null);
   const [editTariffAmount, setEditTariffAmount] = useState('');
   const [editTariffDueDate, setEditTariffDueDate] = useState('');
+
+  // Dialog State: Generate Monthly Charges & Adjustment
+  const [sessions, setSessions] = useState<any[]>([]);
+  const [isGenerateModalOpen, setIsGenerateModalOpen] = useState(false);
+  const [genForm, setGenForm] = useState({ academicSessionId: '', periodKey: '', monthLabel: '', dueDate: '' });
+  const [adjustItem, setAdjustItem] = useState<any | null>(null);
+  const [adjustForm, setAdjustForm] = useState({ adjustmentType: 'discount' as 'discount' | 'waiver' | 'late_fee', amountRupees: '', reason: '' });
+
+  // Cash Closing & Reconciliation State
+  const [closingData, setClosingData] = useState<any | null>(null);
+  const [closingDeclaredRupees, setClosingDeclaredRupees] = useState('');
+  const [closingNotes, setClosingNotes] = useState('');
+  const [reconData, setReconData] = useState<any | null>(null);
 
   // Toast State
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -124,16 +158,45 @@ export default function AdminFeesPage() {
   // 1. Load Initial Classes & Structures
   const loadMetadata = async () => {
     try {
-      const [clsRes, catRes, structRes] = await Promise.all([
+      const [clsRes, catRes, structRes, sessRes] = await Promise.all([
         api.classes.list(),
         api.fees.getCategories(),
         api.fees.getStructures(),
+        api.classes.getSessions(),
       ]);
       if (clsRes.data) setClassesList(clsRes.data);
       if (catRes.data) setCategories(catRes.data);
       if (structRes.data) setStructures(structRes.data);
+      if (sessRes.data) {
+        setSessions(sessRes.data);
+        const cur = sessRes.data.find((s: any) => s.isDefault || s.isCurrent) || sessRes.data[0];
+        if (cur && !genForm.academicSessionId) {
+          setGenForm((prev) => ({ ...prev, academicSessionId: cur.id }));
+        }
+      }
     } catch (err) {
       console.error('Failed to load fee metadata', err);
+    }
+  };
+
+  const loadClosing = async () => {
+    try {
+      const res = await api.fees.getCashClosings();
+      if (res.data) {
+        setClosingData(res.data);
+        setClosingDeclaredRupees(String((res.data.liveSystemCashPaise || 0) / 100));
+      }
+    } catch (err) {
+      console.error('Failed to load cash closings', err);
+    }
+  };
+
+  const loadReconciliation = async () => {
+    try {
+      const res = await api.fees.getReconciliations();
+      if (res.data) setReconData(res.data);
+    } catch (err) {
+      console.error('Failed to load reconciliations', err);
     }
   };
 
@@ -197,38 +260,59 @@ export default function AdminFeesPage() {
     if (activeTab === 'monthly') loadMonthlyFees();
     if (activeTab === 'matrix') loadMatrixData();
     if (activeTab === 'classes') loadClassSummary();
+    if (activeTab === 'closing') loadClosing();
+    if (activeTab === 'reconciliation') loadReconciliation();
   }, [selectedMonth, selectedClass, selectedStatus, searchQuery, activeTab]);
 
-  // Action: Open Mark as Paid Dialog
+  // Action: Open Counter Cash Collection Dialog
   const handleOpenMarkPaid = (item: any) => {
+    const remainingPaise =
+      item.balancePaise ??
+      Math.max(0, (item.amountPaise || 0) - (item.discountPaise || 0) - (item.paidPaise || 0));
     setTargetFeeItem(item);
     setPaymentDate(new Date().toISOString().split('T')[0]);
+    setPaymentAmountRupees((remainingPaise / 100).toFixed(2));
     setPaymentMode('cash');
     setPaymentRef('');
     setPaymentRemarks('');
     setIsMarkPaidModalOpen(true);
   };
 
-  // Action: Submit Mark as Paid (Direct Admin Authority)
+  // Action: Submit Counter Cash Payment (Integer Paise + Idempotency-Key)
   const handleSubmitMarkPaid = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!targetFeeItem) return;
 
+    const amountPaise = Math.round(Number(paymentAmountRupees) * 100);
+    if (!Number.isFinite(amountPaise) || amountPaise <= 0) {
+      alert('Enter a valid positive INR collection amount.');
+      return;
+    }
+
     setIsSubmitting(true);
     try {
-      const res = await api.fees.markPaid({
-        studentFeeId: targetFeeItem.id,
-        paymentDate: paymentDate || new Date().toISOString().split('T')[0],
-        paymentMode,
-      });
+      const idempotencyKey = `cash-${targetFeeItem.id}-${amountPaise}-${Date.now()}`;
+      const res = await api.fees.markPaid(
+        {
+          studentId: targetFeeItem.studentId,
+          studentFeeId: targetFeeItem.id,
+          amountPaise,
+          paymentDate: paymentDate || new Date().toISOString().split('T')[0],
+          remarks: paymentRemarks.trim() || undefined,
+        },
+        idempotencyKey
+      );
 
-      showToast(res?.message || 'Payment recorded successfully as Paid.');
+      showToast(
+        res.data?.receiptNumber
+          ? `Cash payment posted cleanly! Official Receipt: ${res.data.receiptNumber}`
+          : 'Cash payment recorded successfully.'
+      );
       setIsMarkPaidModalOpen(false);
-      // Immediately refresh stats and lists
       await Promise.all([loadStats(), loadMonthlyFees()]);
     } catch (err: any) {
-      console.error('Mark paid failed:', err);
-      alert(err?.message || 'Failed to mark fee as paid. Please try again.');
+      console.error('Cash payment failed:', err);
+      alert(err?.message || 'Failed to record cash payment.');
     } finally {
       setIsSubmitting(false);
     }
@@ -240,30 +324,39 @@ export default function AdminFeesPage() {
     setIsDetailModalOpen(true);
   };
 
-  // Action: Revert / Correct Payment
+  // Action: Non-Destructive Refund / Payment Reversal (PAY-13)
   const handleRevertPayment = async () => {
     if (!detailFeeItem) return;
-    const reason = prompt('Please enter the reason for reverting this payment back to Due:');
-    if (reason === null) return;
+    if (!detailFeeItem.latestPaymentId) {
+      alert('No posted payment found to reverse on this fee item.');
+      return;
+    }
+    const reason = prompt('Mandatory reason for financial reversal/refund (minimum 5 characters):');
+    if (!reason || reason.trim().length < 5) return;
 
     setIsSubmitting(true);
     try {
-      const res = await api.fees.revertPayment(detailFeeItem.id, reason);
-      showToast(res.message || 'Payment reverted to Due.');
+      const refundPaise = detailFeeItem.paidPaise || Math.round((detailFeeItem.requiredFee || 0) * 100);
+      const idempotencyKey = `rev-${detailFeeItem.latestPaymentId}-${Date.now()}`;
+      const res = await api.fees.refundPayment(
+        detailFeeItem.latestPaymentId,
+        { amountPaise: refundPaise, reason: reason.trim() },
+        idempotencyKey
+      );
+      showToast(`Reversal confirmed cleanly (${res.data?.paymentStatus || 'reversed'}).`);
       setIsDetailModalOpen(false);
-      loadStats();
-      loadMonthlyFees();
+      await Promise.all([loadStats(), loadMonthlyFees()]);
     } catch (err: any) {
-      alert(err?.message || 'Failed to revert payment');
+      alert(err?.message || 'Failed to reverse payment');
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  // Action: Edit Class Fee Tariff
+  // Action: Edit Class Fee Tariff (Integer Paise + Versioned)
   const handleOpenEditTariff = (st: any) => {
     setEditTariffItem(st);
-    setEditTariffAmount(st.amount);
+    setEditTariffAmount(String(st.amount ?? (st.amountPaise ? st.amountPaise / 100 : '')));
     setEditTariffDueDate(st.dueDate);
     setIsEditTariffModalOpen(true);
   };
@@ -272,17 +365,110 @@ export default function AdminFeesPage() {
     e.preventDefault();
     if (!editTariffItem) return;
 
+    const amountPaise = Math.round(parseFloat(editTariffAmount) * 100);
+    if (!Number.isFinite(amountPaise) || amountPaise < 0) {
+      alert('Enter a valid non-negative INR tariff amount.');
+      return;
+    }
+
     setIsSubmitting(true);
     try {
       await api.fees.updateStructure(editTariffItem.id, {
-        amount: parseFloat(editTariffAmount),
+        amountPaise,
         dueDate: editTariffDueDate,
       });
-      showToast('Class fee tariff updated successfully.');
+      showToast('Fee tariff updated (versioned without altering previously billed ledger items).');
       setIsEditTariffModalOpen(false);
       loadMetadata();
     } catch (err: any) {
       alert(err?.message || 'Failed to update tariff');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleGenerateFees = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!genForm.academicSessionId || !genForm.periodKey.trim()) return;
+    setIsSubmitting(true);
+    try {
+      const res = await api.fees.generate({
+        academicSessionId: genForm.academicSessionId,
+        classOfferingId: undefined,
+        periodKey: genForm.periodKey.trim(),
+        monthLabel: genForm.monthLabel.trim() || undefined,
+        dueDate: genForm.dueDate || undefined,
+      });
+      setIsGenerateModalOpen(false);
+      showToast(
+        `Generated ${res.data?.generatedCount ?? 0} fee charges cleanly (skipped ${res.data?.skippedCount ?? 0} existing).`
+      );
+      await Promise.all([loadStats(), loadMonthlyFees()]);
+    } catch (err: any) {
+      alert(err?.message || 'Fee generation failed');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleSaveAdjustment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adjustItem) return;
+    const amountPaise = Math.round(Number(adjustForm.amountRupees) * 100);
+    if (!Number.isFinite(amountPaise) || amountPaise <= 0) {
+      alert('Enter a valid positive INR adjustment amount.');
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      await api.fees.applyAdjustment({
+        studentFeeId: adjustItem.id,
+        adjustmentType: adjustForm.adjustmentType,
+        amountPaise,
+        reason: adjustForm.reason.trim(),
+      });
+      setAdjustItem(null);
+      setAdjustForm({ adjustmentType: 'discount', amountRupees: '', reason: '' });
+      showToast('Fee adjustment applied and audited!');
+      await Promise.all([loadStats(), loadMonthlyFees()]);
+    } catch (err: any) {
+      alert(err?.message || 'Adjustment failed');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleRecordCashClosing = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const declaredCashPaise = Math.round(Number(closingDeclaredRupees) * 100);
+    if (!Number.isFinite(declaredCashPaise) || declaredCashPaise < 0) return;
+    setIsSubmitting(true);
+    try {
+      await api.fees.recordCashClosing({
+        closingDate: closingData?.targetDate || new Date().toISOString().slice(0, 10),
+        declaredCashPaise,
+        notes: closingNotes.trim() || undefined,
+      });
+      setClosingNotes('');
+      showToast('Daily cash drawer closing recorded cleanly!');
+      loadClosing();
+    } catch (err: any) {
+      alert(err?.message || 'Cash closing failed');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleRunUpiReconciliation = async () => {
+    setIsSubmitting(true);
+    try {
+      const res = await api.fees.runReconciliation();
+      showToast(
+        `Reconciliation run: checked ${res.data?.checked ?? 0}, recovered ${res.data?.postedRecovered ?? 0}, expired ${res.data?.expiredReleased ?? 0}.`
+      );
+      loadReconciliation();
+    } catch (err: any) {
+      alert(err?.message || 'Reconciliation failed');
     } finally {
       setIsSubmitting(false);
     }
@@ -434,6 +620,30 @@ export default function AdminFeesPage() {
             <BarChart3 className="w-4 h-4" />
             <span>Class Summary</span>
           </button>
+
+          <button
+            onClick={() => setActiveTab('closing')}
+            className={`pb-3 px-1 text-xs font-bold transition-all cursor-pointer border-b-2 flex items-center gap-2 shrink-0 ${
+              activeTab === 'closing'
+                ? 'border-indigo-600 text-indigo-700 font-extrabold'
+                : 'border-transparent text-slate-500 hover:text-slate-900'
+            }`}
+          >
+            <DollarSign className="w-4 h-4" />
+            <span>Cash Closing</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('reconciliation')}
+            className={`pb-3 px-1 text-xs font-bold transition-all cursor-pointer border-b-2 flex items-center gap-2 shrink-0 ${
+              activeTab === 'reconciliation'
+                ? 'border-indigo-600 text-indigo-700 font-extrabold'
+                : 'border-transparent text-slate-500 hover:text-slate-900'
+            }`}
+          >
+            <CheckCircle className="w-4 h-4" />
+            <span>UPI & Reconciliation</span>
+          </button>
         </div>
 
         {/* ========================================================================= */}
@@ -463,8 +673,13 @@ export default function AdminFeesPage() {
                 </select>
               </div>
 
-              <div className="text-xs font-semibold text-slate-500 self-start sm:self-auto">
-                Showing <span className="font-bold text-slate-900">{monthlyFeesData.items.length}</span> students for <span className="font-bold text-indigo-700">{selectedMonth}</span>
+              <div className="flex items-center gap-3 self-start sm:self-auto">
+                <span className="text-xs font-semibold text-slate-500">
+                  Showing <span className="font-bold text-slate-900">{monthlyFeesData.items.length}</span> fee items
+                </span>
+                <Button size="sm" variant="outline" onClick={() => setIsGenerateModalOpen(true)} className="text-xs gap-1.5">
+                  <Plus className="w-3.5 h-3.5" /> Generate Dues
+                </Button>
               </div>
             </div>
 
@@ -524,16 +739,28 @@ export default function AdminFeesPage() {
                           )}
                         </td>
                         <td className="py-3.5 px-4 text-right">
-                          {row.status === 'due' ? (
-                            <Button
-                              size="sm"
-                              onClick={() => handleOpenMarkPaid(row)}
-                              className="text-xs py-1.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold gap-1.5 cursor-pointer shrink-0 shadow-2xs"
-                            >
-                              <Check className="w-3.5 h-3.5" /> Collect Fee
-                            </Button>
-                          ) : (
-                            <div className="flex items-center justify-end">
+                          <div className="flex items-center justify-end gap-1.5">
+                            {row.status !== 'paid' && row.status !== 'waived' ? (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setAdjustItem(row);
+                                    setAdjustForm({ adjustmentType: 'discount', amountRupees: '', reason: '' });
+                                  }}
+                                  className="px-2 py-1 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 text-[11px] font-semibold cursor-pointer"
+                                >
+                                  Adjust
+                                </button>
+                                <Button
+                                  size="sm"
+                                  onClick={() => handleOpenMarkPaid(row)}
+                                  className="text-xs py-1.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold gap-1.5 cursor-pointer shrink-0 shadow-2xs"
+                                >
+                                  <Check className="w-3.5 h-3.5" /> Collect Cash
+                                </Button>
+                              </>
+                            ) : (
                               <button
                                 type="button"
                                 onClick={() => handleOpenDetail(row)}
@@ -541,8 +768,8 @@ export default function AdminFeesPage() {
                               >
                                 <Eye className="w-3.5 h-3.5" /> Receipt
                               </button>
-                            </div>
-                          )}
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -716,6 +943,106 @@ export default function AdminFeesPage() {
             </div>
           </div>
         )}
+        {activeTab === 'closing' && (
+          <div className="p-6 space-y-5 text-xs">
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+              <div>
+                <h4 className="text-sm font-bold text-slate-900">Daily Cash Drawer Reconciliation ({closingData?.targetDate})</h4>
+                <p className="text-slate-500 mt-0.5">
+                  Expected Cash Collected: <strong>{formatCurrency((closingData?.cashCollectedPaise || 0) / 100)}</strong> • Cash Refunds:{' '}
+                  <strong>{formatCurrency((closingData?.cashRefundedPaise || 0) / 100)}</strong> • Net Expected:{' '}
+                  <strong className="text-indigo-700">{formatCurrency((closingData?.liveSystemCashPaise || 0) / 100)}</strong>
+                </p>
+              </div>
+            </div>
+
+            <form onSubmit={handleRecordCashClosing} className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end p-4 rounded-xl border border-indigo-100 bg-indigo-50/40">
+              <Input
+                label="Physical Cash Counted (₹)"
+                type="number"
+                step="0.01"
+                required
+                value={closingDeclaredRupees}
+                onChange={(e) => setClosingDeclaredRupees(e.target.value)}
+              />
+              <Input
+                label="Closing Remarks"
+                placeholder="Drawer notes / deposit slip ref..."
+                value={closingNotes}
+                onChange={(e) => setClosingNotes(e.target.value)}
+              />
+              <Button type="submit" isLoading={isSubmitting}>Record Daily Closing</Button>
+            </form>
+
+            <div className="overflow-x-auto border border-slate-200 rounded-2xl">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[10px]">
+                  <tr>
+                    <th className="py-3 px-4">Date</th>
+                    <th className="py-3 px-4 text-right">System Expected</th>
+                    <th className="py-3 px-4 text-right">Physical Declared</th>
+                    <th className="py-3 px-4 text-right">Variance</th>
+                    <th className="py-3 px-4">Notes</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {(closingData?.closings || []).map((c: any) => (
+                    <tr key={c.id}>
+                      <td className="py-3 px-4 font-bold">{c.closingDate}</td>
+                      <td className="py-3 px-4 text-right font-mono">{formatCurrency(c.systemCashPaise / 100)}</td>
+                      <td className="py-3 px-4 text-right font-mono">{formatCurrency(c.declaredCashPaise / 100)}</td>
+                      <td className={`py-3 px-4 text-right font-mono font-bold ${c.variancePaise === 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                        {formatCurrency(c.variancePaise / 100)}
+                      </td>
+                      <td className="py-3 px-4 text-slate-600">{c.notes || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'reconciliation' && (
+          <div className="p-6 space-y-5 text-xs">
+            <div className="flex items-center justify-between">
+              <div>
+                <h4 className="text-sm font-bold text-slate-900">Razorpay UPI Settlements & Suspense Exceptions</h4>
+                <p className="text-slate-500">Recover stale pending orders and resolve concurrent payment conflicts.</p>
+              </div>
+              <Button size="sm" onClick={handleRunUpiReconciliation} isLoading={isSubmitting}>
+                Run UPI Reconciliation Now
+              </Button>
+            </div>
+
+            <div className="overflow-x-auto border border-slate-200 rounded-2xl">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[10px]">
+                  <tr>
+                    <th className="py-3 px-4">Receipt No</th>
+                    <th className="py-3 px-4">Student</th>
+                    <th className="py-3 px-4">Method</th>
+                    <th className="py-3 px-4 text-right">Amount</th>
+                    <th className="py-3 px-4">Status</th>
+                    <th className="py-3 px-4">Date</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {(reconData?.recentPayments || []).map((p: any) => (
+                    <tr key={p.id}>
+                      <td className="py-3 px-4 font-mono font-bold text-indigo-700">{p.receiptNumber || '—'}</td>
+                      <td className="py-3 px-4 font-semibold">{p.studentName} ({p.admissionNumber})</td>
+                      <td className="py-3 px-4 uppercase font-bold">{p.method}</td>
+                      <td className="py-3 px-4 text-right font-mono font-bold">{formatCurrency(p.amountPaise / 100)}</td>
+                      <td className="py-3 px-4"><Badge variant={p.status === 'posted' ? 'success' : 'warning'}>{p.status}</Badge></td>
+                      <td className="py-3 px-4">{p.collectionDate}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
       </Card>
 
       {/* ========================================================================= */}
@@ -754,7 +1081,18 @@ export default function AdminFeesPage() {
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-slate-700 font-bold mb-1">Payment Date</label>
+                <label className="block text-slate-700 font-bold mb-1">Amount Collecting (₹)</label>
+                <Input
+                  type="number"
+                  step="0.01"
+                  required
+                  value={paymentAmountRupees}
+                  onChange={(e) => setPaymentAmountRupees(e.target.value)}
+                />
+              </div>
+
+              <div>
+                <label className="block text-slate-700 font-bold mb-1">Collection Date</label>
                 <Input
                   type="date"
                   required
@@ -762,17 +1100,14 @@ export default function AdminFeesPage() {
                   onChange={(e) => setPaymentDate(e.target.value)}
                 />
               </div>
-
-              <Select
-                label="Payment Method"
-                value={paymentMode}
-                onChange={(e) => setPaymentMode(e.target.value as any)}
-                options={[
-                  { value: 'cash', label: 'Cash' },
-                  { value: 'upi', label: 'UPI Scan' },
-                ]}
-              />
             </div>
+
+            <Input
+              label="Counter Cash Remarks (Optional)"
+              placeholder="e.g. Received by cashier at school desk"
+              value={paymentRemarks}
+              onChange={(e) => setPaymentRemarks(e.target.value)}
+            />
 
             <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
               <Button type="button" variant="outline" onClick={() => setIsMarkPaidModalOpen(false)}>
@@ -783,7 +1118,7 @@ export default function AdminFeesPage() {
                 isLoading={isSubmitting}
                 className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
               >
-                Confirm Payment (Mark Paid)
+                Post Counter Cash Payment ({paymentMode.toUpperCase()})
               </Button>
             </div>
           </form>
@@ -842,7 +1177,7 @@ export default function AdminFeesPage() {
               </div>
             </div>
 
-            <div className="flex justify-between items-center pt-2 border-t border-slate-100">
+            <div className="flex justify-between items-center gap-2 pt-2 border-t border-slate-100">
               <Button
                 variant="outline"
                 onClick={handleRevertPayment}
@@ -851,9 +1186,20 @@ export default function AdminFeesPage() {
               >
                 <RotateCcw className="w-3.5 h-3.5" /> Revert to Due
               </Button>
-              <Button variant="outline" onClick={() => setIsDetailModalOpen(false)}>
-                Close
-              </Button>
+              <div className="flex items-center gap-2">
+                {(detailFeeItem.receiptNumber || detailFeeItem.latestPaymentId) && (
+                  <Button
+                    variant="outline"
+                    onClick={() => void handleOpenOfficialReceipt(detailFeeItem.receiptNumber || detailFeeItem.latestPaymentId)}
+                    className="text-indigo-700 border-indigo-200 hover:bg-indigo-50 text-xs gap-1"
+                  >
+                    <Receipt className="w-3.5 h-3.5" /> Print Official Receipt
+                  </Button>
+                )}
+                <Button variant="outline" onClick={() => setIsDetailModalOpen(false)}>
+                  Close
+                </Button>
+              </div>
             </div>
           </div>
         )}
@@ -898,6 +1244,91 @@ export default function AdminFeesPage() {
           </form>
         )}
       </Modal>
+      <Modal
+        isOpen={isGenerateModalOpen}
+        onClose={() => setIsGenerateModalOpen(false)}
+        title="Generate Student Fee Dues from Active Structures"
+        maxWidth="md"
+      >
+        <form onSubmit={handleGenerateFees} className="space-y-4 text-xs">
+          <Select
+            label="Academic Session"
+            required
+            value={genForm.academicSessionId}
+            onChange={(e) => setGenForm({ ...genForm, academicSessionId: e.target.value })}
+            options={sessions.map((s) => ({ value: s.id, label: s.name }))}
+          />
+          <Input
+            label="Billing Period Key (Idempotent)"
+            required
+            placeholder="e.g. 2026-08 or TERM-2"
+            value={genForm.periodKey}
+            onChange={(e) => setGenForm({ ...genForm, periodKey: e.target.value })}
+          />
+          <Input
+            label="Display Month / Label"
+            placeholder="e.g. August 2026"
+            value={genForm.monthLabel}
+            onChange={(e) => setGenForm({ ...genForm, monthLabel: e.target.value })}
+          />
+          <Input
+            label="Due Date Override (Optional)"
+            type="date"
+            value={genForm.dueDate}
+            onChange={(e) => setGenForm({ ...genForm, dueDate: e.target.value })}
+          />
+          <div className="flex justify-end gap-2 pt-2">
+            <Button type="button" variant="outline" onClick={() => setIsGenerateModalOpen(false)}>Cancel</Button>
+            <Button type="submit" isLoading={isSubmitting}>Generate Ledger Dues</Button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal
+        isOpen={Boolean(adjustItem)}
+        onClose={() => setAdjustItem(null)}
+        title={`Apply Fee Adjustment — ${adjustItem?.studentName || ''}`}
+        maxWidth="sm"
+      >
+        <form onSubmit={handleSaveAdjustment} className="space-y-4 text-xs">
+          <Select
+            label="Adjustment Type"
+            value={adjustForm.adjustmentType}
+            onChange={(e) => setAdjustForm({ ...adjustForm, adjustmentType: e.target.value as any })}
+            options={[
+              { value: 'discount', label: 'Fee Discount / Concession' },
+              { value: 'waiver', label: 'Full Remaining Waiver' },
+              { value: 'late_fee', label: 'Add Late Fee Fine' },
+            ]}
+          />
+          <Input
+            label="Amount (₹)"
+            type="number"
+            step="0.01"
+            required
+            value={adjustForm.amountRupees}
+            onChange={(e) => setAdjustForm({ ...adjustForm, amountRupees: e.target.value })}
+          />
+          <Input
+            label="Audit Reason"
+            required
+            placeholder="e.g. Sibling concession approved by principal"
+            value={adjustForm.reason}
+            onChange={(e) => setAdjustForm({ ...adjustForm, reason: e.target.value })}
+          />
+          <div className="flex justify-end gap-2 pt-2">
+            <Button type="button" variant="outline" onClick={() => setAdjustItem(null)}>Cancel</Button>
+            <Button type="submit" isLoading={isSubmitting}>Apply Adjustment</Button>
+          </div>
+        </form>
+      </Modal>
+      <OfficialReceiptModal
+        isOpen={isReceiptOpen}
+        isLoading={receiptLoading}
+        error={receiptError}
+        receipt={activeReceipt}
+        onClose={() => setIsReceiptOpen(false)}
+      />
     </PortalLayout>
   );
 }

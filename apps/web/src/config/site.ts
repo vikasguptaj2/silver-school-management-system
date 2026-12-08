@@ -350,7 +350,7 @@ export const defaultSiteConfig = {
     primaryWing: '/images/primary.png',
     middleSchool: '/images/middle.png',
     secondaryWing: '/images/secondary.png',
-    seniorSecondary: '/images/higer-secondary.png',
+    seniorSecondary: '/images/higher-secondary.png',
 
     // A Nurturing Environment for Every Child (Campus Facilities)
     scienceLab: '/images/lab.png',

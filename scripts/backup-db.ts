@@ -1,45 +1,25 @@
-import { execSync } from 'child_process';
-import path from 'path';
-import fs from 'fs';
-import * as dotenv from 'dotenv';
+import { execSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 
-dotenv.config({ path: path.resolve(process.cwd(), '.env') });
-
-async function backup() {
+function backup() {
   const dbUrl = process.env.DATABASE_URL;
   if (!dbUrl) {
-    console.error('❌ DATABASE_URL is required in .env');
+    console.error('DATABASE_URL environment variable is required to run database backup.');
     process.exit(1);
   }
 
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
   const backupsDir = path.resolve(process.cwd(), 'backups');
-  if (!fs.existsSync(backupsDir)) {
-    fs.mkdirSync(backupsDir, { recursive: true });
-  }
+  fs.mkdirSync(backupsDir, { recursive: true });
 
   const dumpPath = path.join(backupsDir, `sms_backup_${timestamp}.sql`);
-  console.log(`📦 Creating PostgreSQL database backup at: ${dumpPath}`);
+  console.log(`Creating PostgreSQL custom backup at: ${dumpPath}`);
 
-  try {
-    // Attempt local pg_dump first; if not in host PATH, attempt docker container execution
-    try {
-      execSync(`pg_dump "${dbUrl}" --clean --if-exists -f "${dumpPath}"`, {
-        stdio: 'inherit',
-      });
-    } catch {
-      console.log('ℹ️ Local pg_dump not found in host PATH. Attempting backup via Docker container sdicusasa-postgres...');
-      const dbName = process.env.POSTGRES_DB || 'sdicusasa_sms';
-      const dbUser = process.env.POSTGRES_USER || 'postgres';
-      execSync(`docker exec sdicusasa-postgres pg_dump -U "${dbUser}" --clean --if-exists "${dbName}" > "${dumpPath}"`, {
-        stdio: 'inherit',
-        shell: true as any,
-      });
-    }
-    console.log('✅ Backup completed successfully at:', dumpPath);
-  } catch (err) {
-    console.error('❌ Database backup failed. Ensure either local pg_dump is available or Docker container sdicusasa-postgres is running.', err);
-  }
+  execSync(`pg_dump "${dbUrl}" --clean --if-exists --no-owner -f "${dumpPath}"`, {
+    stdio: 'inherit',
+  });
+  console.log(`Backup written cleanly to ${dumpPath}`);
 }
 
 backup();

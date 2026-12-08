@@ -13,17 +13,21 @@ export default function StudentNoticesPage() {
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
+    const controller = new AbortController();
     async function loadNotices() {
       try {
-        const res = await api.notices.getPublic({ limit: 50 });
+        const res = await api.notices.list(undefined, controller.signal);
         if (res.data) setNotices(res.data);
       } catch (err) {
-        console.error('Failed to load notices', err);
+        if ((err as Error)?.name !== 'AbortError') {
+          console.error('Failed to load notices', err);
+        }
       } finally {
         setIsLoading(false);
       }
     }
-    loadNotices();
+    void loadNotices();
+    return () => controller.abort();
   }, []);
 
   return (

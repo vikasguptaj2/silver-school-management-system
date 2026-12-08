@@ -39,6 +39,8 @@ export default function AdminAdmissionsPage() {
   const [selectedAdmission, setSelectedAdmission] = useState<any | null>(null);
   const [reviewStatus, setReviewStatus] = useState<AdmissionStatus>('approved');
   const [adminRemarks, setAdminRemarks] = useState('Application and documents verified. Approved for enrollment.');
+  const [selectedSectionId, setSelectedSectionId] = useState('');
+  const [sectionsForClass, setSectionsForClass] = useState<any[]>([]);
   const [isUpdating, setIsUpdating] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -72,11 +74,64 @@ export default function AdminAdmissionsPage() {
     setTimeout(() => setToastMessage(null), 4000);
   };
 
-  const handleOpenReview = (adm: any) => {
+  const handleOpenReview = async (adm: any) => {
     setSelectedAdmission(adm);
-    setReviewStatus(adm.status as AdmissionStatus);
+    setReviewStatus(adm.status === 'enrolled' ? 'approved' : ((adm.status as AdmissionStatus) || 'under_review'));
     setAdminRemarks(adm.adminRemarks || (adm.status === 'approved' ? 'Verified and approved.' : ''));
+    setSelectedSectionId('');
+    setSectionsForClass([]);
     setStatusError(null);
+    try {
+      const [detailRes, structRes] = await Promise.allSettled([
+        api.admissions.get(adm.id),
+        api.classes.list(),
+      ]);
+      if (detailRes.status === 'fulfilled' && detailRes.value?.data) {
+        setSelectedAdmission(detailRes.value.data);
+      }
+      if (structRes.status === 'fulfilled' && structRes.value?.data) {
+        const clsMatch = structRes.value.data.find(
+          (c: any) =>
+            String(c.name).toLowerCase() === String(adm.applyingForClass).toLowerCase() ||
+            String(c.code).toLowerCase() === String(adm.applyingForClass).toLowerCase()
+        );
+        const secs = clsMatch?.sections || [];
+        setSectionsForClass(secs);
+        if (secs.length > 0) setSelectedSectionId(secs[0].id);
+      }
+    } catch {
+      // Keep base row data visible if detail fetch fails
+    }
+  };
+
+  const handleOpenDoc = async (doc: any) => {
+    if (!doc.mediaAssetId) {
+      if (doc.secureUrl) window.open(doc.secureUrl, '_blank', 'noreferrer');
+      return;
+    }
+    try {
+      const res = await api.media.getAccessUrl(doc.mediaAssetId);
+      if (res.data?.url) {
+        window.open(res.data.url, '_blank', 'noreferrer');
+      }
+    } catch (err: any) {
+      setStatusError(err?.message || 'Unable to generate secure document preview URL.');
+    }
+  };
+
+  const handleRetryProvisioning = async (admId: string) => {
+    setIsUpdating(true);
+    try {
+      const res = await api.admissions.retryProvisioning(admId);
+      showToast(`Provisioning status: ${res.data?.provisioningStatus || 'updated'}`);
+      const fresh = await api.admissions.get(admId);
+      if (fresh.data) setSelectedAdmission(fresh.data);
+      loadAdmissions();
+    } catch (err: any) {
+      setStatusError(err?.message || 'Retry provisioning failed.');
+    } finally {
+      setIsUpdating(false);
+    }
   };
 
   const handleUpdateStatus = async (e: React.FormEvent) => {
@@ -94,7 +149,8 @@ export default function AdminAdmissionsPage() {
     try {
       const res = await api.admissions.updateStatus(selectedAdmission.id, {
         status: reviewStatus,
-        adminRemarks: adminRemarks.trim() || null,
+        remarks: adminRemarks.trim() || undefined,
+        sectionId: reviewStatus === 'approved' && selectedSectionId ? selectedSectionId : undefined,
       });
 
       if (res.success) {
@@ -111,16 +167,18 @@ export default function AdminAdmissionsPage() {
 
   const getStatusBadge = (status: string) => {
     switch (status) {
+      case 'enrolled':
       case 'approved':
-        return <Badge variant="success">Approved</Badge>;
+        return <Badge variant="success">{status === 'enrolled' ? 'Enrolled' : 'Approved'}</Badge>;
       case 'rejected':
-        return <Badge variant="danger">Rejected</Badge>;
+      case 'cancelled':
+        return <Badge variant="danger">{status}</Badge>;
       case 'under_review':
         return <Badge variant="warning">Under Review</Badge>;
-      case 'waitlisted':
-        return <Badge variant="info">Waitlisted</Badge>;
+      case 'correction_requested':
+        return <Badge variant="info">Correction Needed</Badge>;
       default:
-        return <Badge variant="default">Pending</Badge>;
+        return <Badge variant="default">Received</Badge>;
     }
   };
 
@@ -155,10 +213,10 @@ export default function AdminAdmissionsPage() {
             className="text-xs border border-slate-200 rounded-xl px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 text-slate-700"
           >
             <option value="all">All Statuses</option>
-            <option value="pending">Pending</option>
+            <option value="received">Received</option>
             <option value="under_review">Under Review</option>
-            <option value="approved">Approved</option>
-            <option value="waitlisted">Waitlisted</option>
+            <option value="correction_requested">Correction Requested</option>
+            <option value="enrolled">Enrolled</option>
             <option value="rejected">Rejected</option>
           </select>
 
@@ -367,14 +425,13 @@ export default function AdminAdmissionsPage() {
                           <p className="text-[10px] text-slate-400 truncate">{doc.fileName}</p>
                         </div>
                       </div>
-                      <a
-                        href={doc.secureUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 text-xs font-semibold hover:bg-indigo-100 transition-colors shrink-0"
+                      <button
+                        type="button"
+                        onClick={() => handleOpenDoc(doc)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 text-xs font-semibold hover:bg-indigo-100 transition-colors shrink-0 cursor-pointer"
                       >
                         View <ExternalLink className="w-3 h-3" />
-                      </a>
+                      </button>
                     </div>
                   ))}
                 </div>
@@ -391,17 +448,29 @@ export default function AdminAdmissionsPage() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <Select
-                  label="Application Status"
+                  label="Application Decision"
                   required
                   value={reviewStatus}
                   onChange={(e) => setReviewStatus(e.target.value as AdmissionStatus)}
                   options={[
-                    { value: 'approved', label: 'Approve Admission' },
+                    { value: 'approved', label: 'Approve & Convert to Enrolled Student' },
                     { value: 'under_review', label: 'Mark Under Review' },
-                    { value: 'waitlisted', label: 'Place on Waitlist' },
+                    { value: 'correction_requested', label: 'Request Document Corrections' },
                     { value: 'rejected', label: 'Reject Application' },
                   ]}
                 />
+
+                {reviewStatus === 'approved' && sectionsForClass.length > 0 && (
+                  <Select
+                    label="Target Section for Enrollment"
+                    value={selectedSectionId}
+                    onChange={(e) => setSelectedSectionId(e.target.value)}
+                    options={sectionsForClass.map((s: any) => ({
+                      value: s.id,
+                      label: `Section ${s.name}${s.roomNumber ? ` (${s.roomNumber})` : ''}`,
+                    }))}
+                  />
+                )}
 
                 <Input
                   label={reviewStatus === 'rejected' ? 'Rejection Reason *' : 'Committee Remarks / Notes'}
@@ -411,6 +480,15 @@ export default function AdminAdmissionsPage() {
                   onChange={(e) => setAdminRemarks(e.target.value)}
                 />
               </div>
+
+              {selectedAdmission.status === 'enrolled' && selectedAdmission.provisioningStatus === 'failed' && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-between gap-3 text-xs text-amber-900">
+                  <span>Account provisioning failed: {selectedAdmission.provisioningError || 'retry required'}.</span>
+                  <Button type="button" size="sm" onClick={() => handleRetryProvisioning(selectedAdmission.id)} isLoading={isUpdating}>
+                    Retry Provisioning
+                  </Button>
+                </div>
+              )}
             </div>
 
             <div className="pt-2 flex justify-end gap-3 border-t border-slate-100">

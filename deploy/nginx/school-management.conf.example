@@ -1,0 +1,143 @@
+# ==============================================================================
+# School Management System 2.0 — Optional Self-Hosted Nginx Configuration
+# ==============================================================================
+# NOTE: Nginx is OPTIONAL for VPS / bare-metal self-hosting ONLY.
+# Vercel (primary deployment target) and ordinary hosted-Supabase localhost dev
+# do NOT require Nginx or Docker.
+#
+# Architecture:
+#   Client -> Nginx (HTTPS :443) -> Next.js Standalone Server (127.0.0.1:3000)
+#   Media Uploads / Delivery -> Direct signed flow to Cloudinary CDN
+#   Database & Auth -> Managed Supabase PostgreSQL + Supabase Auth
+# ==============================================================================
+
+# Rate-limiting zones (protect authentication and public lookup endpoints)
+limit_req_zone $binary_remote_addr zone=sms_api_general:10m rate=30r/s;
+limit_req_zone $binary_remote_addr zone=sms_auth_strict:10m rate=10r/m;
+limit_req_zone $binary_remote_addr zone=sms_public_lookup:10m rate=20r/m;
+
+# Redirect all HTTP traffic to HTTPS (retain ACME challenge path for Certbot)
+server {
+    listen 80;
+    listen [::]:80;
+    server_name school.example.edu www.school.example.edu;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# Primary HTTPS Reverse Proxy -> Next.js Standalone Node Server (:3000)
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name school.example.edu www.school.example.edu;
+
+    # TLS certificates managed via Certbot or enterprise PKI
+    ssl_certificate /etc/letsencrypt/live/school.example.edu/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/school.example.edu/privkey.pem;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers on;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    # Defense-in-depth security headers (matches apps/web/next.config.ts)
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+
+    # Allow payloads up to 15MB (admissions forms, CSV imports; files upload direct to Cloudinary)
+    client_max_body_size 15M;
+
+    # Logging (avoid logging sensitive query tokens or request bodies)
+    access_log /var/log/nginx/sms_access.log;
+    error_log /var/log/nginx/sms_error.log warn;
+
+    # 1. Strict Rate Limiting for Login & Password Change Endpoints
+    location ~ ^/api/v1/auth/(login|change-password|switch-role) {
+        limit_req zone=sms_auth_strict burst=5 nodelay;
+
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        add_header Cache-Control "no-store, no-cache, must-revalidate, private" always;
+    }
+
+    # 2. Public Application Status Lookup Rate Limit
+    location = /api/v1/admissions/status {
+        limit_req zone=sms_public_lookup burst=10 nodelay;
+
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        add_header Cache-Control "no-store, private" always;
+    }
+
+    # 3. Payment Webhooks (Razorpay) — preserve raw request bytes & x-razorpay-signature intact
+    location = /api/webhooks/razorpay {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_request_buffering off;
+        proxy_connect_timeout 30s;
+        proxy_send_timeout 30s;
+        proxy_read_timeout 30s;
+        add_header Cache-Control "no-store" always;
+    }
+
+    # 4. General Next.js API Route Handlers (Private / Authenticated / Non-Cacheable)
+    location /api/ {
+        limit_req zone=sms_api_general burst=50 nodelay;
+
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_connect_timeout 60s;
+        proxy_send_timeout 60s;
+        proxy_read_timeout 60s;
+        add_header Cache-Control "no-store, no-cache, must-revalidate, private" always;
+    }
+
+    # 5. Immutable Next.js Static Build Chunks
+    location /_next/static/ {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        expires 365d;
+        access_log off;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+    }
+
+    # 6. Next.js SSR / App Router Pages
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_cache_bypass $http_upgrade;
+    }
+}

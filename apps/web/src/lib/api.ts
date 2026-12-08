@@ -1,76 +1,34 @@
-import type {
-  LoginInput,
-  ChangePasswordInput,
-  CreateStudentInput,
-  UpdateStudentInput,
-  StudentQueryInput,
-  CreateTeacherInput,
-  UpdateTeacherInput,
-  TeacherQueryInput,
-  CreateAcademicSessionInput,
-  CreateClassInput,
-  CreateSubjectInput,
-  AssignTeacherInput,
-  PublicAdmissionInquiryInput,
-  UpdateAdmissionStatusInput,
-  MarkSingleAttendanceInput,
-  BulkMarkAttendanceInput,
-  AttendanceQueryInput,
-  CreateFeeCategoryInput,
-  CreateFeeStructureInput,
-  UpdateFeeStructureInput,
-  MarkFeePaidInput,
-  FeeQueryInput,
-  CreateExamInput,
-  CreateExamSubjectInput,
-  SubmitSubjectMarksInput,
-  ReportCardQueryInput,
-  CreateNoticeInput,
-  UpdateNoticeInput,
-  NoticeQueryInput,
-  CreateEventInput,
-  UpdateEventInput,
-  CreateHolidayInput,
-  UpdateHolidayInput,
-  CreateGalleryAlbumInput,
-  CreateGalleryImageInput,
-  ApiResponse,
-  PaginatedResponse,
-} from '@sdicusasa/shared';
+import type { ApiResponse } from '@sdicusasa/shared';
 
-// In the browser, relative path '/api/v1' routes through Nginx reverse proxy seamlessly.
-// For SSR or local development without Nginx, fallback to NEXT_PUBLIC_API_URL or localhost.
 const getBaseUrl = (): string => {
-  if (process.env.NEXT_PUBLIC_API_URL) {
-    return process.env.NEXT_PUBLIC_API_URL;
-  }
   if (typeof window !== 'undefined') {
     return '/api/v1';
   }
-  return 'http://localhost:5000/api/v1';
+  const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000';
+  return `${appUrl.replace(/\/$/, '')}/api/v1`;
 };
 
 const API_BASE_URL = getBaseUrl();
 
-class ApiClient {
-  private getToken(): string | null {
-    if (typeof window === 'undefined') return null;
-    return localStorage.getItem('sms_auth_token');
-  }
+export interface ApiRequestError extends Error {
+  status?: number;
+  code?: string;
+  requestId?: string;
+  fields?: unknown;
+  retryable?: boolean;
+}
 
+/* eslint-disable @typescript-eslint/no-explicit-any */
+class ApiClient {
   private async request<T>(
     endpoint: string,
-    options: RequestInit = {}
+    options: RequestInit & { idempotencyKey?: string } = {}
   ): Promise<T> {
-    const token = this.getToken();
     const headers: Record<string, string> = {
       ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(options.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : {}),
       ...(options.headers as Record<string, string>),
     };
-
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-    }
 
     const url = endpoint.startsWith('http')
       ? endpoint
@@ -78,437 +36,732 @@ class ApiClient {
 
     const res = await fetch(url, {
       ...options,
+      credentials: 'include',
+      cache: 'no-store',
       headers,
     });
 
     const data = await res.json().catch(() => ({}));
 
     if (!res.ok) {
-      if (res.status === 401 || (res.status === 404 && endpoint.includes('/auth/me'))) {
-        if (typeof window !== 'undefined') {
-          localStorage.removeItem('sms_auth_token');
-          localStorage.removeItem('sms_auth_user');
-          window.dispatchEvent(new Event('auth-session-expired'));
-        }
+      if (res.status === 401 && typeof window !== 'undefined' && !endpoint.includes('/auth/login')) {
+        window.dispatchEvent(new Event('auth-session-expired'));
       }
-      const errorMsg = data?.error?.message || res.statusText || 'API request failed';
-      const err = new Error(errorMsg) as any;
+      const errMsg = data?.error?.message || res.statusText || 'API request failed';
+      const err: ApiRequestError = new Error(errMsg);
       err.status = res.status;
-      err.fields = data?.error?.fields;
       err.code = data?.error?.code;
+      err.requestId = data?.error?.requestId;
+      err.fields = data?.error?.fieldErrors;
+      err.retryable = data?.error?.retryable;
       throw err;
     }
 
-    return data;
+    return data as T;
   }
 
-  // Health
   health = {
     check: () => this.request<ApiResponse<any>>('/health'),
   };
 
-  // Auth
   auth = {
-    login: (body: LoginInput) =>
-      this.request<ApiResponse<{ token: string; user: any }>>('/auth/login', {
+    login: (body: { email?: string; identifier?: string; password: string; schoolCode?: string }) =>
+      this.request<ApiResponse<{ user: any; portalPath: string }>>('/auth/login', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    me: () => this.request<ApiResponse<{ user: any; profile: any }>>('/auth/me'),
-    changePassword: (body: ChangePasswordInput) =>
+    logout: () =>
+      this.request<ApiResponse<{ loggedOut: boolean }>>('/auth/logout', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }),
+    me: (signal?: AbortSignal) =>
+      this.request<ApiResponse<{ user: any; profile: any }>>('/auth/me', { signal }),
+    switchRole: (role: string) =>
+      this.request<ApiResponse<{ user: any; portalPath: string }>>('/auth/switch-role', {
+        method: 'POST',
+        body: JSON.stringify({ role }),
+      }),
+    changePassword: (body: { currentPassword: string; newPassword: string }) =>
       this.request<ApiResponse<{ success: boolean }>>('/auth/change-password', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
   };
 
-  // Classes & Sessions
+  schoolSettings = {
+    get: (signal?: AbortSignal) => this.request<ApiResponse<any>>('/school-settings', { signal }),
+    update: (body: Record<string, unknown>) =>
+      this.request<ApiResponse<any>>('/school-settings', {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      }),
+  };
+
+  contact = {
+    submit: (body: { name: string; phone?: string; email: string; subject: string; message: string }) =>
+      this.request<ApiResponse<{ id: string; message: string }>>('/contact', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    list: () => this.request<ApiResponse<any[]>>('/contact'),
+    updateStatus: (id: string, status: 'new' | 'in_progress' | 'resolved' | 'archived') =>
+      this.request<ApiResponse<any>>(`/contact/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      }),
+  };
+
+  media = {
+    signUpload: (body: {
+      purpose: string;
+      fileName: string;
+      mimeType: string;
+      bytes: number;
+      ownerType?: string;
+      ownerId?: string;
+    }) =>
+      this.request<ApiResponse<any>>('/media/sign-upload', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    finalize: (body: {
+      assetId: string;
+      publicId: string;
+      resourceType: 'image' | 'raw' | 'video';
+      format: string;
+      bytes: number;
+      width?: number;
+      height?: number;
+      secureUrl: string;
+    }) =>
+      this.request<ApiResponse<any>>('/media/finalize', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    getAccessUrl: (assetId: string) =>
+      this.request<ApiResponse<{ url: string; deliveryMode: string }>>(`/media/${assetId}/access`),
+  };
+
   classes = {
-    getSessions: () => this.request<ApiResponse<any[]>>('/classes/sessions'),
-    createSession: (body: CreateAcademicSessionInput) =>
+    getSessions: (signal?: AbortSignal) => this.request<ApiResponse<any[]>>('/classes/sessions', { signal }),
+    createSession: (body: any) =>
       this.request<ApiResponse<any>>('/classes/sessions', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    list: () => this.request<ApiResponse<any[]>>('/classes'),
+    activateSession: (sessionId: string) =>
+      this.request<ApiResponse<any>>(`/classes/sessions/${sessionId}/activate`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }),
+    updateSessionStatus: (sessionId: string, status: 'active' | 'closing' | 'archived') =>
+      this.request<ApiResponse<any>>(`/classes/sessions/${sessionId}/status`, {
+        method: 'POST',
+        body: JSON.stringify({ status }),
+      }),
+    list: (academicSessionId?: string, signal?: AbortSignal) =>
+      this.request<ApiResponse<any[]>>(
+        `/classes${academicSessionId ? `?academicSessionId=${encodeURIComponent(academicSessionId)}` : ''}`,
+        { signal }
+      ),
+    getStructure: (academicSessionId?: string, signal?: AbortSignal) =>
+      this.request<ApiResponse<any>>(
+        `/classes/structure${academicSessionId ? `?academicSessionId=${encodeURIComponent(academicSessionId)}` : ''}`,
+        { signal }
+      ),
     get: (id: string) => this.request<ApiResponse<any>>(`/classes/${id}`),
     update: (id: string, body: any) =>
       this.request<ApiResponse<any>>(`/classes/${id}`, {
         method: 'PATCH',
         body: JSON.stringify(body),
       }),
-    getStudents: (id: string) => this.request<ApiResponse<any[]>>(`/classes/${id}/students`),
-    getTeachers: (id: string) => this.request<ApiResponse<any[]>>(`/classes/${id}/teachers`),
-    create: (body: CreateClassInput) =>
+    create: (body: any) =>
       this.request<ApiResponse<any>>('/classes', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    getSubjects: (classId?: string) =>
-      this.request<ApiResponse<any[]>>(`/classes/subjects${classId ? `?classId=${classId}` : ''}`),
-    createSubject: (body: CreateSubjectInput) =>
+    createSection: (body: { classOfferingId: string; name: string; capacity?: number; roomNumber?: string }) =>
+      this.request<ApiResponse<any>>('/classes/sections', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    getStudents: (id: string) => this.request<ApiResponse<any[]>>(`/classes/${id}/students`),
+    getTeachers: (id: string) => this.request<ApiResponse<any[]>>(`/classes/${id}/teachers`),
+    getSubjects: (classOfferingId?: string) =>
+      this.request<ApiResponse<any[]>>(
+        `/classes/subjects${classOfferingId ? `?classOfferingId=${encodeURIComponent(classOfferingId)}` : ''}`
+      ),
+    createSubject: (body: any) =>
       this.request<ApiResponse<any>>('/classes/subjects', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    getAllocations: (teacherId?: string, classId?: string) => {
-      const params = new URLSearchParams();
-      if (teacherId) params.append('teacherId', teacherId);
-      if (classId) params.append('classId', classId);
-      return this.request<ApiResponse<any[]>>(`/classes/allocations?${params.toString()}`);
-    },
-    assignTeacher: (body: AssignTeacherInput) =>
+    getAllocations: (academicSessionId?: string, signal?: AbortSignal) =>
+      this.request<ApiResponse<any[]>>(
+        `/classes/allocations${academicSessionId ? `?academicSessionId=${encodeURIComponent(academicSessionId)}` : ''}`,
+        { signal }
+      ),
+    assignTeacher: (body: any) =>
       this.request<ApiResponse<any>>('/classes/allocations', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
+    revokeAllocation: (id: string) =>
+      this.request<ApiResponse<any>>(`/classes/allocations/${id}`, {
+        method: 'DELETE',
+      }),
     deleteAllocation: (id: string) =>
-      this.request<ApiResponse<{ success: boolean; message: string }>>(`/classes/allocations/${id}`, {
+      this.request<ApiResponse<any>>(`/classes/allocations/${id}`, {
         method: 'DELETE',
       }),
   };
 
-  // Students
-  students = {
-    list: (query: Partial<StudentQueryInput> = {}) => {
-      const params = new URLSearchParams();
-      Object.entries(query).forEach(([k, v]) => {
-        if (v !== undefined && v !== null && v !== '') params.append(k, String(v));
+  admissions = {
+    getUploadParams: (fileName = 'document.pdf', mimeType = 'application/pdf', bytes = 1048576) =>
+      this.request<ApiResponse<any>>(
+        `/admissions/upload-params?fileName=${encodeURIComponent(fileName)}&mimeType=${encodeURIComponent(mimeType)}&bytes=${bytes}`
+      ),
+    submit: (body: any) =>
+      this.request<ApiResponse<any>>('/admissions', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    lookupStatus: (body: { applicationNumber: string; trackingToken: string }) =>
+      this.request<ApiResponse<any>>('/admissions/status', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    list: (params?: { status?: string; classId?: string; search?: string; page?: number; limit?: number }, signal?: AbortSignal) => {
+      const qs = new URLSearchParams();
+      if (params?.status) qs.set('status', params.status);
+      if (params?.classId) qs.set('classId', params.classId);
+      if (params?.search) qs.set('search', params.search);
+      if (params?.page) qs.set('page', String(params.page));
+      if (params?.limit) qs.set('limit', String(params.limit));
+      return this.request<ApiResponse<any[]>>(`/admissions?${qs.toString()}`, { signal });
+    },
+    get: (id: string, signal?: AbortSignal) => this.request<ApiResponse<any>>(`/admissions/${id}`, { signal }),
+    reviewStatus: (id: string, body: { status: 'under_review' | 'correction_requested' | 'rejected' | 'cancelled'; remarks?: string }) =>
+      this.request<ApiResponse<any>>(`/admissions/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      }),
+    updateStatus: (id: string, body: { status: string; remarks?: string; adminRemarks?: string | null; sectionId?: string }) => {
+      const resolvedRemarks = body.remarks ?? body.adminRemarks ?? undefined;
+      if (body.status === 'approved') {
+        return this.request<ApiResponse<any>>(`/admissions/${id}/approve`, {
+          method: 'POST',
+          body: JSON.stringify({ remarks: resolvedRemarks, sectionId: body.sectionId }),
+        });
+      }
+      return this.request<ApiResponse<any>>(`/admissions/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: body.status, remarks: resolvedRemarks }),
       });
-      return this.request<PaginatedResponse<any>>(`/students?${params.toString()}`);
+    },
+    approveAndEnroll: (id: string, body?: { sectionId?: string; rollNumber?: string; remarks?: string }, idempotencyKey?: string) =>
+      this.request<ApiResponse<any>>(`/admissions/${id}/approve`, {
+        method: 'POST',
+        body: JSON.stringify(body ?? {}),
+        idempotencyKey,
+      }),
+    retryProvisioning: (id: string) =>
+      this.request<ApiResponse<any>>(`/admissions/${id}/retry-provisioning`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }),
+  };
+
+  students = {
+    list: (params?: { academicSessionId?: string; classOfferingId?: string; classId?: string; sectionId?: string; search?: string; page?: number; limit?: number }, signal?: AbortSignal) => {
+      const qs = new URLSearchParams();
+      if (params?.academicSessionId) qs.set('academicSessionId', params.academicSessionId);
+      if (params?.classOfferingId) qs.set('classOfferingId', params.classOfferingId);
+      if (params?.classId) qs.set('classId', params.classId);
+      if (params?.sectionId) qs.set('sectionId', params.sectionId);
+      if (params?.search) qs.set('search', params.search);
+      if (params?.page) qs.set('page', String(params.page));
+      if (params?.limit) qs.set('limit', String(params.limit));
+      return this.request<ApiResponse<any[]>>(`/students?${qs.toString()}`, { signal });
     },
     get: (id: string) => this.request<ApiResponse<any>>(`/students/${id}`),
-    create: (body: CreateStudentInput) =>
+    getHistory: (id: string, signal?: AbortSignal) =>
+      this.request<ApiResponse<any>>(`/students/${id}`, { signal }),
+    create: (body: any) =>
       this.request<ApiResponse<any>>('/students', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    update: (id: string, body: UpdateStudentInput) =>
+    update: (id: string, body: any) =>
       this.request<ApiResponse<any>>(`/students/${id}`, {
         method: 'PATCH',
         body: JSON.stringify(body),
       }),
     delete: (id: string) =>
-      this.request<ApiResponse<{ success: boolean; message: string }>>(`/students/${id}`, {
+      this.request<ApiResponse<any>>(`/students/${id}`, {
         method: 'DELETE',
       }),
-    setPassword: (id: string, password: string) =>
-      this.request<ApiResponse<{ success: boolean; message: string }>>(`/students/${id}/password`, {
+    setPassword: (id: string, newPassword: string) =>
+      this.request<ApiResponse<any>>(`/students/${id}/reset-password`, {
         method: 'POST',
-        body: JSON.stringify({ password }),
+        body: JSON.stringify({ newPassword }),
+      }),
+    bulkImport: (body: { academicSessionId: string; dryRun: boolean; rows: any[] }) =>
+      this.request<ApiResponse<any>>('/students/import', {
+        method: 'POST',
+        body: JSON.stringify(body),
       }),
   };
 
-  // Teachers
+  guardians = {
+    myChildren: (signal?: AbortSignal) => this.request<ApiResponse<any[]>>('/guardians', { signal }),
+    inviteAndLink: (body: any) =>
+      this.request<ApiResponse<any>>('/guardians', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    revokeLink: (linkId: string, reason: string) =>
+      this.request<ApiResponse<any>>(`/guardians/${linkId}/revoke`, {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      }),
+  };
+
   teachers = {
-    list: (query: Partial<TeacherQueryInput> = {}) => {
-      const params = new URLSearchParams();
-      Object.entries(query).forEach(([k, v]) => {
-        if (v !== undefined && v !== null && v !== '') params.append(k, String(v));
-      });
-      return this.request<PaginatedResponse<any>>(`/teachers?${params.toString()}`);
-    },
+    list: (_params?: any, signal?: AbortSignal) => this.request<ApiResponse<any[]>>('/teachers', { signal }),
     get: (id: string) => this.request<ApiResponse<any>>(`/teachers/${id}`),
-    create: (body: CreateTeacherInput) =>
+    create: (body: any) =>
       this.request<ApiResponse<any>>('/teachers', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    update: (id: string, body: UpdateTeacherInput) =>
+    update: (id: string, body: any) =>
       this.request<ApiResponse<any>>(`/teachers/${id}`, {
         method: 'PATCH',
         body: JSON.stringify(body),
       }),
     delete: (id: string) =>
-      this.request<ApiResponse<{ success: boolean; message: string }>>(`/teachers/${id}`, {
-        method: 'DELETE',
-      }),
-    setPassword: (id: string, password: string) =>
-      this.request<ApiResponse<{ success: boolean; message: string }>>(`/teachers/${id}/password`, {
-        method: 'POST',
-        body: JSON.stringify({ password }),
-      }),
-  };
-
-  // Admissions
-  admissions = {
-    getUploadParams: () =>
-      this.request<ApiResponse<{
-        timestamp: number;
-        signature: string;
-        apiKey: string;
-        cloudName: string;
-        folder: string;
-        allowedFormats: string;
-      }>>('/admissions/upload-params'),
-    submitInquiry: (body: PublicAdmissionInquiryInput) =>
-      this.request<ApiResponse<any>>('/admissions', {
-        method: 'POST',
-        body: JSON.stringify(body),
-      }),
-    list: (query: { page?: number; limit?: number; status?: string; classId?: string; session?: string; search?: string } = {}) => {
-      const params = new URLSearchParams();
-      Object.entries(query).forEach(([k, v]) => {
-        if (v !== undefined && v !== null && v !== '' && v !== 'all') params.append(k, String(v));
-      });
-      return this.request<PaginatedResponse<any>>(`/admissions?${params.toString()}`);
-    },
-    get: (id: string) => this.request<ApiResponse<any>>(`/admissions/${id}`),
-    updateStatus: (id: string, body: UpdateAdmissionStatusInput) =>
-      this.request<ApiResponse<any>>(`/admissions/${id}/status`, {
+      this.request<ApiResponse<any>>(`/teachers/${id}`, {
         method: 'PATCH',
-        body: JSON.stringify(body),
+        body: JSON.stringify({ status: 'inactive' }),
+      }),
+    setPassword: (id: string, newPassword: string) =>
+      this.request<ApiResponse<any>>(`/teachers/${id}/reset-password`, {
+        method: 'POST',
+        body: JSON.stringify({ newPassword }),
       }),
   };
 
-  // Attendance
+  promotions = {
+    preview: (body: any) =>
+      this.request<ApiResponse<any>>('/promotions/preview', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    execute: (body: any, idempotencyKey: string) =>
+      this.request<ApiResponse<any>>('/promotions/execute', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        idempotencyKey,
+      }),
+  };
+
   attendance = {
-    list: (query: AttendanceQueryInput = {}) => {
-      const params = new URLSearchParams();
-      Object.entries(query).forEach(([k, v]) => {
-        if (v) params.append(k, String(v));
-      });
-      return this.request<ApiResponse<any[]>>(`/attendance?${params.toString()}`);
-    },
-    getSummary: (studentId: string, sessionId?: string) =>
-      this.request<ApiResponse<any>>(
-        `/attendance/summary/${studentId}${sessionId ? `?academicSessionId=${sessionId}` : ''}`
+    getRoster: (academicSessionId: string, sectionId: string, date: string, signal?: AbortSignal) =>
+      this.request<ApiResponse<any[]>>(
+        `/attendance?academicSessionId=${encodeURIComponent(academicSessionId)}&sectionId=${encodeURIComponent(sectionId)}&date=${encodeURIComponent(date)}`,
+        { signal }
       ),
-    markSingle: (body: MarkSingleAttendanceInput) =>
-      this.request<ApiResponse<any>>('/attendance/single', {
+    list: (params?: { date?: string; classId?: string; sectionId?: string; academicSessionId?: string }, signal?: AbortSignal) => {
+      const qs = new URLSearchParams();
+      if (params?.date) qs.set('date', params.date);
+      if (params?.classId) qs.set('classId', params.classId);
+      if (params?.sectionId) qs.set('sectionId', params.sectionId);
+      if (params?.academicSessionId) qs.set('academicSessionId', params.academicSessionId);
+      return this.request<ApiResponse<any[]>>(`/attendance?${qs.toString()}`, { signal });
+    },
+    bulkMark: (body: any) =>
+      this.request<ApiResponse<any>>('/attendance', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    bulkMark: (body: BulkMarkAttendanceInput) =>
-      this.request<ApiResponse<any>>('/attendance/bulk', {
+    getSummary: (studentId: string, academicSessionId?: string, signal?: AbortSignal) =>
+      this.request<ApiResponse<any>>(
+        `/attendance/student/${studentId}${academicSessionId ? `?academicSessionId=${encodeURIComponent(academicSessionId)}` : ''}`,
+        { signal }
+      ),
+    getCorrections: (params?: { date?: string; limit?: number }, signal?: AbortSignal) => {
+      const qs = new URLSearchParams();
+      if (params?.date) qs.set('date', params.date);
+      if (params?.limit) qs.set('limit', String(params.limit));
+      return this.request<ApiResponse<any[]>>(`/attendance/corrections?${qs.toString()}`, { signal });
+    },
+    applyCorrection: (body: { attendanceId: string; newStatus: 'present' | 'absent' | 'late' | 'leave' | 'half_day'; remarks?: string; reason: string }) =>
+      this.request<ApiResponse<any>>('/attendance/corrections', {
         method: 'POST',
-        body: JSON.stringify(body),
+        body: JSON.stringify({ action: 'correct', ...body }),
+      }),
+    toggleLock: (body: { date: string; isLocked: boolean; classId?: string; sectionId?: string; reason?: string }) =>
+      this.request<ApiResponse<any>>('/attendance/corrections', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'toggle_lock', ...body }),
       }),
   };
 
-  // Fees
   fees = {
-    getStats: (month?: string, classId?: string) => {
-      const params = new URLSearchParams();
-      if (month && month !== 'all' && month !== 'All') params.append('month', month);
-      if (classId) params.append('classId', classId);
-      return this.request<ApiResponse<any>>(`/fees/stats?${params.toString()}`);
+    list: (params?: { academicSessionId?: string; status?: string; search?: string; page?: number; limit?: number }, signal?: AbortSignal) => {
+      const qs = new URLSearchParams();
+      if (params?.academicSessionId) qs.set('academicSessionId', params.academicSessionId);
+      if (params?.status) qs.set('status', params.status);
+      if (params?.search) qs.set('search', params.search);
+      if (params?.page) qs.set('page', String(params.page));
+      if (params?.limit) qs.set('limit', String(params.limit));
+      return this.request<ApiResponse<any[]>>(`/fees?${qs.toString()}`, { signal });
     },
-    getMonthlyFees: (query: Partial<FeeQueryInput> = {}) => {
-      const params = new URLSearchParams();
-      Object.entries(query).forEach(([k, v]) => {
-        if (v !== undefined && v !== null && v !== '' && v !== 'all') params.append(k, String(v));
-      });
-      return this.request<ApiResponse<{ items: any[]; total: number; page: number; limit: number }>>(`/fees/monthly-fees?${params.toString()}`);
-    },
-    getMonthlyMatrix: (query: { classId?: string; search?: string } = {}) => {
-      const params = new URLSearchParams();
-      if (query.classId) params.append('classId', query.classId);
-      if (query.search) params.append('search', query.search);
-      return this.request<ApiResponse<any[]>>(`/fees/monthly-matrix?${params.toString()}`);
-    },
-    getClassSummary: (month?: string) => {
-      const params = new URLSearchParams();
-      if (month && month !== 'all' && month !== 'All') params.append('month', month);
-      return this.request<ApiResponse<any[]>>(`/fees/class-summary?${params.toString()}`);
-    },
-    markPaid: (body: MarkFeePaidInput) =>
-      this.request<ApiResponse<{ success: boolean; message: string; receiptNumber: string }>>('/fees/mark-paid', {
-        method: 'POST',
-        body: JSON.stringify(body),
-      }),
-    revertPayment: (id: string, reason?: string) =>
-      this.request<ApiResponse<{ success: boolean; message: string }>>(`/fees/payments/${id}/revert`, {
-        method: 'POST',
-        body: JSON.stringify({ reason }),
-      }),
-    getStudentLedger: (studentId: string) =>
-      this.request<ApiResponse<any>>(`/fees/student/${studentId}/ledger`),
-    getStudentDues: (query?: { studentId?: string } | string) => {
-      const studentId = typeof query === 'string' ? query : query?.studentId;
-      return this.fees.getStudentLedger(studentId!);
-    },
+    getStats: (_month?: string, _classId?: string) => this.request<ApiResponse<any>>('/fees/stats'),
     getCategories: () => this.request<ApiResponse<any[]>>('/fees/categories'),
-    createCategory: (body: CreateFeeCategoryInput) =>
+    createCategory: (body: { code: string; name: string; description?: string }) =>
       this.request<ApiResponse<any>>('/fees/categories', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    getStructures: (sessionId?: string, classId?: string) => {
-      const params = new URLSearchParams();
-      if (sessionId) params.append('sessionId', sessionId);
-      if (classId) params.append('classId', classId);
-      return this.request<ApiResponse<any[]>>(`/fees/structures?${params.toString()}`);
-    },
-    createStructure: (body: CreateFeeStructureInput) =>
+    getStructures: (academicSessionId?: string) =>
+      this.request<ApiResponse<any[]>>(
+        `/fees/structures${academicSessionId ? `?academicSessionId=${encodeURIComponent(academicSessionId)}` : ''}`
+      ),
+    createStructure: (body: any) =>
       this.request<ApiResponse<any>>('/fees/structures', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    updateStructure: (id: string, body: UpdateFeeStructureInput) =>
-      this.request<ApiResponse<any>>(`/fees/structures/${id}`, {
+    updateStructure: (id: string, body: any) =>
+      this.request<ApiResponse<any>>('/fees/structures', {
+        method: 'PATCH',
+        body: JSON.stringify({ id, ...body }),
+      }),
+    generate: (body: { academicSessionId: string; classOfferingId?: string; feeStructureId?: string; periodKey: string; monthLabel?: string; dueDate?: string }, idempotencyKey?: string) =>
+      this.request<ApiResponse<any>>('/fees/generate', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        idempotencyKey,
+      }),
+    applyAdjustment: (body: { studentFeeId: string; adjustmentType: 'discount' | 'waiver' | 'late_fee' | 'correction'; amountPaise: number; reason: string }) =>
+      this.request<ApiResponse<any>>('/fees/adjustments', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    getCashClosings: (closingDate?: string) =>
+      this.request<ApiResponse<any>>(`/fees/cash-closing${closingDate ? `?closingDate=${encodeURIComponent(closingDate)}` : ''}`),
+    recordCashClosing: (body: { closingDate: string; declaredCashPaise: number; notes?: string }) =>
+      this.request<ApiResponse<any>>('/fees/cash-closing', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    getReconciliations: () => this.request<ApiResponse<any>>('/fees/reconciliations'),
+    runReconciliation: () =>
+      this.request<ApiResponse<any>>('/fees/reconciliations', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }),
+    resolveReconciliation: (body: { reconciliationId: string; state: 'resolved' | 'ignored'; resolutionNote: string }) =>
+      this.request<ApiResponse<any>>('/fees/reconciliations', {
         method: 'PATCH',
         body: JSON.stringify(body),
       }),
+    getMonthlyFees: async (params?: any) => {
+      const qs = new URLSearchParams();
+      if (params?.status && params.status !== 'all') qs.set('status', params.status);
+      if (params?.classId) qs.set('classId', params.classId);
+      if (params?.search) qs.set('search', params.search);
+      if (params?.limit) qs.set('limit', String(params.limit));
+      const res = await this.request<any>(`/fees?${qs.toString()}`);
+      const items = Array.isArray(res.data) ? res.data : [];
+      return {
+        ...res,
+        data: {
+          items,
+          total: res?.meta?.total ?? items.length,
+          page: res?.meta?.page ?? 1,
+          limit: res?.meta?.limit ?? items.length,
+        },
+      };
+    },
+    getMonthlyMatrix: (_params?: any) => this.request<ApiResponse<any[]>>('/fees?limit=100'),
+    getClassSummary: (_month?: string) => this.request<ApiResponse<any[]>>('/fees/structures'),
+    getStudentStatement: (studentId: string, academicSessionId?: string, signal?: AbortSignal) =>
+      this.request<ApiResponse<any>>(
+        `/fees/student/${studentId}${academicSessionId ? `?academicSessionId=${encodeURIComponent(academicSessionId)}` : ''}`,
+        { signal }
+      ),
+    getStudentLedger: (studentId: string, academicSessionId?: string, signal?: AbortSignal) =>
+      this.request<ApiResponse<any>>(
+        `/fees/student/${studentId}${academicSessionId ? `?academicSessionId=${encodeURIComponent(academicSessionId)}` : ''}`,
+        { signal }
+      ),
+    collectCash: (body: any, idempotencyKey: string) =>
+      this.request<ApiResponse<any>>('/fees/payments/cash', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        idempotencyKey,
+      }),
+    markPaid: (body: { studentId: string; studentFeeId: string; amountPaise: number; paymentDate?: string; remarks?: string }, idempotencyKey?: string) =>
+      this.request<ApiResponse<any>>('/fees/payments/cash', {
+        method: 'POST',
+        body: JSON.stringify({
+          studentId: body.studentId,
+          allocations: [{ studentFeeId: body.studentFeeId, amountPaise: body.amountPaise }],
+          collectionDate: body.paymentDate,
+          remarks: body.remarks,
+        }),
+        idempotencyKey: idempotencyKey || `cash-${body.studentFeeId}-${body.amountPaise}`,
+      }),
+    createUpiOrder: (body: { studentId: string; allocations: { studentFeeId: string; amountPaise: number }[] }, idempotencyKey: string) =>
+      this.request<ApiResponse<any>>('/fees/payments/upi/order', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        idempotencyKey,
+      }),
+    verifyUpiCheckout: (body: { intentId: string; razorpayOrderId: string; razorpayPaymentId: string; razorpaySignature: string }) =>
+      this.request<ApiResponse<any>>('/fees/payments/upi/verify', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    refundPayment: (paymentId: string, body: { amountPaise: number; reason: string }, idempotencyKey: string) =>
+      this.request<ApiResponse<any>>(`/fees/payments/${paymentId}/refund`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+        idempotencyKey,
+      }),
   };
 
-  // Results
+  receipts = {
+    get: (id: string, signal?: AbortSignal) =>
+      this.request<ApiResponse<any>>(`/receipts/${encodeURIComponent(id)}`, { signal }),
+  };
+
   results = {
-    getExams: (sessionId?: string) =>
+    listExams: (academicSessionId?: string, signal?: AbortSignal) =>
       this.request<ApiResponse<any[]>>(
-        `/results/exams${sessionId ? `?academicSessionId=${sessionId}` : ''}`
+        `/results/exams${academicSessionId ? `?academicSessionId=${encodeURIComponent(academicSessionId)}` : ''}`,
+        { signal }
       ),
-    createExam: (body: CreateExamInput) =>
+    getExams: (academicSessionId?: string, signal?: AbortSignal) =>
+      this.request<ApiResponse<any[]>>(
+        `/results/exams${academicSessionId ? `?academicSessionId=${encodeURIComponent(academicSessionId)}` : ''}`,
+        { signal }
+      ),
+    createExam: (body: any) =>
       this.request<ApiResponse<any>>('/results/exams', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    updateExam: (id: string, body: Partial<CreateExamInput>) =>
+    updateExam: (id: string, body: any) =>
       this.request<ApiResponse<any>>(`/results/exams/${id}`, {
         method: 'PATCH',
         body: JSON.stringify(body),
       }),
     deleteExam: (id: string) =>
-      this.request<ApiResponse<{ success: boolean; message: string }>>(`/results/exams/${id}`, {
+      this.request<ApiResponse<any>>(`/results/exams/${id}`, {
         method: 'DELETE',
       }),
-    getSubjects: (examId?: string, classId?: string) => {
-      const params = new URLSearchParams();
-      if (examId) params.append('examId', examId);
-      if (classId) params.append('classId', classId);
-      return this.request<ApiResponse<any[]>>(`/results/subjects?${params.toString()}`);
-    },
-    createSubject: (body: CreateExamSubjectInput) =>
-      this.request<ApiResponse<any>>('/results/subjects', {
-        method: 'POST',
-        body: JSON.stringify(body),
-      }),
-    submitMarks: (body: SubmitSubjectMarksInput) =>
+    getSubjects: (examId: string) =>
+      this.request<ApiResponse<any[]>>(`/results/subjects?examId=${encodeURIComponent(examId)}`),
+    getSubjectRoster: (examSubjectId: string, sectionId?: string) =>
+      this.request<ApiResponse<any>>(
+        `/results/subjects?examSubjectId=${encodeURIComponent(examSubjectId)}${sectionId ? `&sectionId=${encodeURIComponent(sectionId)}` : ''}`
+      ),
+    submitMarks: (body: any) =>
       this.request<ApiResponse<any>>('/results/marks', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    getReportCard: (query: ReportCardQueryInput) => {
-      const params = new URLSearchParams({ studentId: query.studentId });
-      if (query.examId) params.append('examId', query.examId);
-      if (query.academicSessionId) params.append('academicSessionId', query.academicSessionId);
-      return this.request<ApiResponse<any>>(`/results/report-card?${params.toString()}`);
-    },
+    publishExam: (examId: string) =>
+      this.request<ApiResponse<any>>(`/results/exams/${examId}/publish`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }),
+    reviewExam: (examId: string, decision: 'reviewed' | 'correction_requested', reason?: string) =>
+      this.request<ApiResponse<any>>(`/results/exams/${examId}/review`, {
+        method: 'POST',
+        body: JSON.stringify({ decision, reason }),
+      }),
+    getReportCards: (studentId: string, academicSessionId?: string, signal?: AbortSignal) =>
+      this.request<ApiResponse<any[]>>(
+        `/results/student/${studentId}${academicSessionId ? `?academicSessionId=${encodeURIComponent(academicSessionId)}` : ''}`,
+        { signal }
+      ),
+    getReportCard: (params: { studentId: string; academicSessionId?: string }) =>
+      this.request<ApiResponse<any[]>>(
+        `/results/student/${params.studentId}${params.academicSessionId ? `?academicSessionId=${encodeURIComponent(params.academicSessionId)}` : ''}`
+      ),
   };
 
-  // Notices
+  timetable = {
+    get: (params?: { academicSessionId?: string; sectionId?: string }, signal?: AbortSignal) => {
+      const qs = new URLSearchParams();
+      if (params?.academicSessionId) qs.set('academicSessionId', params.academicSessionId);
+      if (params?.sectionId) qs.set('sectionId', params.sectionId);
+      return this.request<ApiResponse<any>>(`/timetable?${qs.toString()}`, { signal });
+    },
+    createSlot: (body: any) =>
+      this.request<ApiResponse<any>>('/timetable', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+  };
+
+  homework = {
+    list: (params?: { academicSessionId?: string; studentId?: string }, signal?: AbortSignal) => {
+      const qs = new URLSearchParams();
+      if (params?.academicSessionId) qs.set('academicSessionId', params.academicSessionId);
+      if (params?.studentId) qs.set('studentId', params.studentId);
+      return this.request<ApiResponse<any[]>>(`/homework?${qs.toString()}`, { signal });
+    },
+    create: (body: any) =>
+      this.request<ApiResponse<any>>('/homework', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    submit: (homeworkId: string, body: { submissionText: string; attachmentAssetId?: string | null }) =>
+      this.request<ApiResponse<any>>(`/homework/${encodeURIComponent(homeworkId)}/submit`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    listSubmissions: (homeworkId: string) =>
+      this.request<ApiResponse<any[]>>(`/homework/${encodeURIComponent(homeworkId)}/submit`),
+    reviewSubmission: (homeworkId: string, body: { submissionId: string; teacherFeedback: string }) =>
+      this.request<ApiResponse<any>>(`/homework/${encodeURIComponent(homeworkId)}/submit`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      }),
+  };
+
+  certificates = {
+    list: (signal?: AbortSignal) => this.request<ApiResponse<any[]>>('/certificates', { signal }),
+    issue: (body: any) =>
+      this.request<ApiResponse<any>>('/certificates', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+  };
+
   notices = {
-    getPublic: (query: Partial<NoticeQueryInput> = {}) => {
-      const params = new URLSearchParams();
-      Object.entries(query).forEach(([k, v]) => {
-        if (v) params.append(k, String(v));
-      });
-      return this.request<PaginatedResponse<any>>(`/notices/public?${params.toString()}`);
+    getPublic: (_params?: any, signal?: AbortSignal) => this.request<ApiResponse<any[]>>('/notices/public', { signal }),
+    list: (paramsOrCategory?: string | { category?: string; limit?: number }, signal?: AbortSignal) => {
+      const cat = typeof paramsOrCategory === 'string' ? paramsOrCategory : paramsOrCategory?.category;
+      return this.request<ApiResponse<any[]>>(
+        `/notices${cat ? `?category=${encodeURIComponent(cat)}` : ''}`,
+        { signal }
+      );
     },
-    listPublic: (query: Partial<NoticeQueryInput> = {}) => {
-      const params = new URLSearchParams();
-      Object.entries(query).forEach(([k, v]) => {
-        if (v) params.append(k, String(v));
-      });
-      return this.request<PaginatedResponse<any>>(`/notices/public?${params.toString()}`);
-    },
-    list: (query: Partial<NoticeQueryInput> = {}) => {
-      const params = new URLSearchParams();
-      Object.entries(query).forEach(([k, v]) => {
-        if (v) params.append(k, String(v));
-      });
-      return this.request<PaginatedResponse<any>>(`/notices?${params.toString()}`);
-    },
-    get: (id: string) => this.request<ApiResponse<any>>(`/notices/${id}`),
-    create: (body: CreateNoticeInput) =>
+    create: (body: any) =>
       this.request<ApiResponse<any>>('/notices', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    update: (id: string, body: UpdateNoticeInput) =>
-      this.request<ApiResponse<any>>(`/notices/${id}`, {
-        method: 'PATCH',
-        body: JSON.stringify(body),
-      }),
     delete: (id: string) =>
-      this.request<ApiResponse<{ success: boolean; message: string }>>(`/notices/${id}`, {
+      this.request<ApiResponse<any>>(`/notices/${id}`, {
         method: 'DELETE',
       }),
   };
 
-  // Events & Holidays
   events = {
-    list: (publicOnly = false) =>
-      this.request<ApiResponse<any[]>>(`/events${publicOnly ? '?publicOnly=true' : ''}`),
-    create: (body: CreateEventInput) =>
-      this.request<ApiResponse<any>>('/events', {
-        method: 'POST',
-        body: JSON.stringify(body),
-      }),
-    update: (id: string, body: UpdateEventInput) =>
-      this.request<ApiResponse<any>>(`/events/${id}`, {
-        method: 'PATCH',
-        body: JSON.stringify(body),
-      }),
-    delete: (id: string) =>
-      this.request<ApiResponse<{ success: boolean; message: string }>>(`/events/${id}`, {
-        method: 'DELETE',
-      }),
+    list: (includeDrafts = false, signal?: AbortSignal) =>
+      this.request<ApiResponse<any[]>>(`/events${includeDrafts ? '?includeDrafts=true' : ''}`, { signal }),
   };
 
   holidays = {
-    list: (sessionId?: string) =>
+    list: (academicSessionId?: string, signal?: AbortSignal) =>
       this.request<ApiResponse<any[]>>(
-        `/holidays${sessionId ? `?sessionId=${sessionId}` : ''}`
+        `/holidays${academicSessionId ? `?academicSessionId=${encodeURIComponent(academicSessionId)}` : ''}`,
+        { signal }
       ),
-    create: (body: CreateHolidayInput) =>
-      this.request<ApiResponse<any>>('/holidays', {
-        method: 'POST',
-        body: JSON.stringify(body),
-      }),
-    update: (id: string, body: UpdateHolidayInput) =>
-      this.request<ApiResponse<any>>(`/holidays/${id}`, {
+  };
+
+  notifications = {
+    list: (signal?: AbortSignal) => this.request<ApiResponse<any[]>>('/notifications', { signal }),
+    markAsRead: (id: string) =>
+      this.request<ApiResponse<any>>(`/notifications/${id}/read`, {
         method: 'PATCH',
-        body: JSON.stringify(body),
-      }),
-    delete: (id: string) =>
-      this.request<ApiResponse<{ success: boolean; message: string }>>(`/holidays/${id}`, {
-        method: 'DELETE',
+        body: JSON.stringify({}),
       }),
   };
 
-  // Gallery
   gallery = {
-    getAlbums: (publicOnly = false) =>
-      this.request<ApiResponse<any[]>>(`/gallery/albums${publicOnly ? '?publicOnly=true' : ''}`),
-    getAlbum: (id: string) => this.request<ApiResponse<any>>(`/gallery/albums/${id}`),
-    createAlbum: (body: CreateGalleryAlbumInput) =>
+    getAlbums: (publicOnlyOrOptions?: boolean | { includeDrafts?: boolean }, signal?: AbortSignal) => {
+      const includeDrafts =
+        typeof publicOnlyOrOptions === 'boolean'
+          ? !publicOnlyOrOptions
+          : Boolean(publicOnlyOrOptions?.includeDrafts);
+      return this.request<ApiResponse<any[]>>(
+        `/gallery/albums${includeDrafts ? '?includeDrafts=true' : ''}`,
+        { signal }
+      );
+    },
+    getAlbum: (id: string, signal?: AbortSignal) =>
+      this.request<ApiResponse<any>>(`/gallery/albums/${id}`, { signal }),
+    getSignedUpload: (_folder?: string) =>
+      this.request<ApiResponse<any>>('/media/sign-upload', {
+        method: 'POST',
+        body: JSON.stringify({
+          purpose: 'gallery_image',
+          fileName: 'gallery-photo.jpg',
+          mimeType: 'image/jpeg',
+          bytes: 2 * 1024 * 1024,
+        }),
+      }),
+    createAlbum: (body: any) =>
       this.request<ApiResponse<any>>('/gallery/albums', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
+    updateAlbum: (id: string, body: any) =>
+      this.request<ApiResponse<any>>(`/gallery/albums/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      }),
     deleteAlbum: (id: string) =>
-      this.request<ApiResponse<{ success: boolean; message: string }>>(`/gallery/albums/${id}`, {
+      this.request<ApiResponse<any>>(`/gallery/albums/${id}`, {
         method: 'DELETE',
       }),
-    addImage: (body: CreateGalleryImageInput) =>
+    addImage: (body: any) =>
       this.request<ApiResponse<any>>('/gallery/images', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
     deleteImage: (id: string) =>
-      this.request<ApiResponse<{ success: boolean; message: string }>>(`/gallery/images/${id}`, {
+      this.request<ApiResponse<any>>(`/gallery/images/${id}`, {
         method: 'DELETE',
       }),
-    getSignedUpload: (folder?: string) =>
-      this.request<ApiResponse<any>>(`/gallery/signed-upload${folder ? `?folder=${folder}` : ''}`),
   };
 
-  // Notifications
-  notifications = {
-    list: () => this.request<ApiResponse<any[]>>('/notifications'),
-    markRead: (id: string) =>
-      this.request<ApiResponse<any>>(`/notifications/${id}/read`, { method: 'PATCH' }),
+  admin = {
+    getDashboard: (academicSessionId?: string, signal?: AbortSignal) =>
+      this.request<ApiResponse<any>>(
+        `/admin/dashboard${academicSessionId ? `?academicSessionId=${encodeURIComponent(academicSessionId)}` : ''}`,
+        { signal }
+      ),
+    getAuditLogs: (limit = 50, signal?: AbortSignal) =>
+      this.request<ApiResponse<any[]>>(`/admin/audit-logs?limit=${limit}`, { signal }),
+  };
+
+  reports = {
+    fetch: (reportType: string, academicSessionId?: string, signal?: AbortSignal) => {
+      const qs = new URLSearchParams();
+      qs.set('format', 'json');
+      if (academicSessionId) qs.set('academicSessionId', academicSessionId);
+      return this.request<ApiResponse<any>>(
+        `/reports/${encodeURIComponent(reportType)}?${qs.toString()}`,
+        { signal }
+      );
+    },
+    getCsvUrl: (reportType: string, academicSessionId?: string) => {
+      const qs = new URLSearchParams();
+      qs.set('format', 'csv');
+      if (academicSessionId) qs.set('academicSessionId', academicSessionId);
+      return `/api/v1/reports/${encodeURIComponent(reportType)}?${qs.toString()}`;
+    },
   };
 }
 

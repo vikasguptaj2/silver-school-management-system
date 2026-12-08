@@ -107,8 +107,16 @@ export default function AdmissionPage() {
   const [isUploading, setIsUploading] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submissionError, setSubmissionError] = useState<string | null>(null);
-  const [submittedApp, setSubmittedApp] = useState<{ applicationNumber: string } | null>(null);
+  const [submittedApp, setSubmittedApp] = useState<{ applicationNumber: string; trackingToken?: string } | null>(null);
   const [copied, setCopied] = useState(false);
+
+  // Public Status Lookup State
+  const [showLookup, setShowLookup] = useState(false);
+  const [lookupAppNo, setLookupAppNo] = useState('');
+  const [lookupToken, setLookupToken] = useState('');
+  const [lookupLoading, setLookupLoading] = useState(false);
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  const [lookupResult, setLookupResult] = useState<any | null>(null);
 
   // Load saved draft on mount
   useEffect(() => {
@@ -202,36 +210,17 @@ export default function AdmissionPage() {
     setUploadErrors((prev) => ({ ...prev, [docType]: '' }));
 
     try {
-      // 1. Get signed params from backend API
-      const paramsRes = await api.admissions.getUploadParams();
+      // 1. Request purpose-scoped signed upload parameters from SMS 2.0 Media Service
+      const paramsRes = await api.media.signUpload({
+        purpose: 'admission_document',
+        fileName: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        bytes: file.size,
+      });
       if (!paramsRes.data) {
-        throw new Error('Could not retrieve upload credentials from server');
+        throw new Error('Could not retrieve upload signature from server');
       }
-      const { apiKey, cloudName, folder, signature, timestamp, allowedFormats } = paramsRes.data;
-
-      // 2. Direct upload to Cloudinary (or mock fallback)
-      if (apiKey === 'mock_api_key' || !cloudName) {
-        // Local simulation
-        setTimeout(() => {
-          const newDoc: AdmissionDocument = {
-            documentType: docType,
-            fileName: file.name,
-            publicId: `school/students/${Date.now()}_${file.name}`,
-            secureUrl: URL.createObjectURL(file),
-            resourceType: file.type.startsWith('image') ? 'image' : 'raw',
-            format: file.name.split('.').pop(),
-            size: file.size,
-            uploadedAt: new Date().toISOString(),
-          };
-
-          setFormData((prev) => ({
-            ...prev,
-            documents: [...prev.documents.filter((d) => d.documentType !== docType), newDoc],
-          }));
-          setIsUploading(null);
-        }, 600);
-        return;
-      }
+      const { assetId, apiKey, folder, publicId, signature, timestamp, type, uploadUrl } = paramsRes.data;
 
       const uploadData = new FormData();
       uploadData.append('file', file);
@@ -239,17 +228,29 @@ export default function AdmissionPage() {
       uploadData.append('timestamp', String(timestamp));
       uploadData.append('signature', signature);
       uploadData.append('folder', folder);
-      const formats = allowedFormats || 'jpg,jpeg,png,webp,pdf';
-      uploadData.append('allowed_formats', formats);
+      uploadData.append('public_id', publicId);
+      uploadData.append('type', type);
 
-      const uploadRes = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/auto/upload`, {
+      const uploadRes = await fetch(uploadUrl, {
         method: 'POST',
         body: uploadData,
       });
 
       const json = await uploadRes.json();
-      if (json.secure_url) {
-        const newDoc: AdmissionDocument = {
+      if (json.secure_url && json.public_id) {
+        await api.media.finalize({
+          assetId,
+          publicId: json.public_id,
+          resourceType: json.resource_type || 'image',
+          format: json.format || file.name.split('.').pop() || 'pdf',
+          bytes: Number(json.bytes || file.size),
+          width: json.width,
+          height: json.height,
+          secureUrl: json.secure_url,
+        });
+
+        const newDoc: AdmissionDocument & { assetId?: string } = {
+          assetId,
           documentType: docType,
           fileName: file.name,
           publicId: json.public_id,
@@ -292,14 +293,19 @@ export default function AdmissionPage() {
     setSubmissionError(null);
 
     try {
+      const documentAssetIds = formData.documents
+        .map((d) => (d as AdmissionDocument & { assetId?: string }).assetId)
+        .filter((id): id is string => Boolean(id));
+
       const payload = {
         ...formData,
         phone: formData.phone.replace(/\D/g, ''),
-        alternatePhone: formData.alternatePhone ? formData.alternatePhone.replace(/\D/g, '') : null,
-        stream: isSeniorClass ? formData.stream : null,
+        alternatePhone: formData.alternatePhone ? formData.alternatePhone.replace(/\D/g, '') : undefined,
+        stream: isSeniorClass ? formData.stream : undefined,
+        documentAssetIds,
       };
 
-      const res = await api.admissions.submitInquiry(payload as any);
+      const res = await api.admissions.submit(payload);
       if (res.success && res.data) {
         setSubmittedApp(res.data);
         localStorage.removeItem('sdicusasa_admission_draft');
@@ -326,6 +332,24 @@ export default function AdmissionPage() {
     setTimeout(() => setCopied(false), 2000);
   };
 
+  const handleLookupStatus = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLookupError(null);
+    setLookupResult(null);
+    setLookupLoading(true);
+    try {
+      const res = await api.admissions.lookupStatus({
+        applicationNumber: lookupAppNo.trim(),
+        trackingToken: lookupToken.trim(),
+      });
+      setLookupResult(res.data || null);
+    } catch (err: any) {
+      setLookupError(err?.message || 'Unable to find matching application status.');
+    } finally {
+      setLookupLoading(false);
+    }
+  };
+
   return (
     <div className="flex flex-col min-h-screen bg-slate-50">
       <Navbar />
@@ -341,7 +365,52 @@ export default function AdmissionPage() {
             <p className="text-slate-600 text-xs sm:text-sm max-w-xl mx-auto">
               Classes 1 through 12 (U.P. Board). Complete the step-by-step registration below.
             </p>
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={() => setShowLookup((v) => !v)}
+                className="text-xs font-semibold text-indigo-600 hover:text-indigo-800 underline cursor-pointer"
+              >
+                {showLookup ? 'Hide Application Status Tracker' : 'Already applied? Track your application status'}
+              </button>
+            </div>
           </div>
+
+          {showLookup && (
+            <Card className="p-5 sm:p-6 bg-white border-indigo-200 max-w-2xl mx-auto mb-8 space-y-4">
+              <h3 className="text-sm font-bold text-slate-900">Track Admission Application Status</h3>
+              <form onSubmit={handleLookupStatus} className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                <Input
+                  label="Application Number"
+                  required
+                  placeholder="e.g. APP-2026-00001"
+                  value={lookupAppNo}
+                  onChange={(e) => setLookupAppNo(e.target.value)}
+                />
+                <Input
+                  label="Tracking Token"
+                  required
+                  placeholder="Issued on submission"
+                  value={lookupToken}
+                  onChange={(e) => setLookupToken(e.target.value)}
+                />
+                <Button type="submit" isLoading={lookupLoading} className="w-full sm:w-auto">
+                  Check Status
+                </Button>
+              </form>
+              {lookupError && <p className="text-xs text-rose-600 font-medium">{lookupError}</p>}
+              {lookupResult && (
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <strong className="text-slate-900">{lookupResult.applicationNumber}</strong> — {lookupResult.applyingForClass} ({lookupResult.studentFirstName} {lookupResult.studentLastName})
+                  </div>
+                  <Badge variant={lookupResult.status === 'enrolled' ? 'success' : lookupResult.status === 'rejected' ? 'danger' : 'info'}>
+                    {String(lookupResult.status).replace('_', ' ').toUpperCase()}
+                  </Badge>
+                </div>
+              )}
+            </Card>
+          )}
 
           {submittedApp ? (
             /* ========================================================================= */
@@ -374,6 +443,16 @@ export default function AdmissionPage() {
                   </button>
                 </div>
                 <p className="text-[11px] text-slate-500">Status: <strong className="text-amber-600">Pending Administrative Review</strong></p>
+                {submittedApp.trackingToken && (
+                  <div className="mt-3 pt-3 border-t border-indigo-200/70 text-left">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-800 block">
+                      One-Time Status Tracking Token (Save Now)
+                    </span>
+                    <code className="block mt-1 px-2.5 py-1.5 rounded-lg bg-white border border-indigo-200 font-mono text-[11px] text-slate-800 break-all">
+                      {submittedApp.trackingToken}
+                    </code>
+                  </div>
+                )}
               </div>
 
               <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 text-left space-y-2">

@@ -4,110 +4,321 @@ import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { PortalLayout } from '../../components/layouts/PortalLayout';
 import { StatCard } from '../../components/ui/StatCard';
-import { Card, CardHeader, CardTitle } from '../../components/ui/Card';
+import { Card } from '../../components/ui/Card';
 import { Badge } from '../../components/ui/Badge';
-import { Button } from '../../components/ui/Button';
+import { useAuth } from '../../hooks/useAuth';
 import { api } from '../../lib/api';
 import { formatDate, formatCurrency } from '../../lib/utils';
-import { CalendarCheck, Award, CreditCard, Bell, ArrowRight, User } from 'lucide-react';
+import { CalendarCheck, Award, CreditCard, AlertCircle, Layers, Users } from 'lucide-react';
+
+interface StudentProfileSummary {
+  id: string;
+  admission_number?: string;
+  admissionNumber?: string;
+  first_name?: string;
+  firstName?: string;
+  last_name?: string;
+  lastName?: string;
+  date_of_birth?: string;
+  dateOfBirth?: string;
+  contact_phone?: string;
+}
+
+interface EnrollmentItem {
+  id: string;
+  academic_session_id: string;
+  session_name: string;
+  session_status: string;
+  class_name: string;
+  section_name: string;
+  roll_number: string | null;
+  status: string;
+}
 
 export default function StudentDashboardPage() {
-  const [profile, setProfile] = useState<any | null>(null);
-  const [attendanceSummary, setAttendanceSummary] = useState<any | null>(null);
-  const [reportCard, setReportCard] = useState<any | null>(null);
-  const [feeLedger, setFeeLedger] = useState<any | null>(null);
+  const { user } = useAuth();
+  const isParent = user?.role === 'parent' || user?.activeRole === 'guardian';
+  const [children, setChildren] = useState<{ studentId: string; firstName: string; lastName: string; admissionNumber?: string }[]>([]);
+  const [targetStudentId, setTargetStudentId] = useState<string>('');
+  const [student, setStudent] = useState<StudentProfileSummary | null>(null);
+  const [enrollments, setEnrollments] = useState<EnrollmentItem[]>([]);
+  const [selectedSessionId, setSelectedSessionId] = useState<string>('');
+  const [attendanceSummary, setAttendanceSummary] = useState<{
+    percentage: number | null;
+    presentDays: number;
+    totalDays: number;
+  } | null>(null);
+  const [latestReportCard, setLatestReportCard] = useState<{
+    exam_name: string;
+    snapshot_json?: { percentage?: number };
+  } | null>(null);
+  const [feeSummary, setFeeSummary] = useState<{
+    totalDuePaise: number;
+    totalPaidPaise: number;
+    totalOutstandingPaise: number;
+  } | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
-    async function loadStudentData() {
+    if (!user) return;
+    const controller = new AbortController();
+    async function resolveTargetStudent() {
       try {
-        const meRes = await api.auth.me();
-        if (meRes.data?.profile) {
-          const stu = meRes.data.profile;
-          setProfile(stu);
+        const queryStudentId =
+          typeof window !== 'undefined'
+            ? new URLSearchParams(window.location.search).get('studentId') || ''
+            : '';
 
-          // Load authenticated student statistics
-          const [attRes, repRes, feeRes] = await Promise.all([
-            api.attendance.getSummary(stu.id).catch(() => ({ data: null })),
-            api.results.getReportCard({ studentId: stu.id }).catch(() => ({ data: null })),
-            api.fees.getStudentLedger(stu.id).catch(() => ({ data: null })),
-          ]);
-
-          if (attRes?.data) setAttendanceSummary(attRes.data);
-          if (repRes?.data) setReportCard(repRes.data);
-          if (feeRes?.data) setFeeLedger(feeRes.data);
+        if (isParent) {
+          const childRes = await api.guardians.myChildren(controller.signal);
+          const list = (childRes.data || []) as { studentId: string; firstName: string; lastName: string; admissionNumber?: string }[];
+          setChildren(list);
+          const resolved =
+            (queryStudentId && list.find((c) => c.studentId === queryStudentId)?.studentId) ||
+            list[0]?.studentId ||
+            '';
+          if (!resolved) {
+            setLoadError('No linked verified child profile found for this guardian account.');
+            setIsLoading(false);
+            return;
+          }
+          setTargetStudentId(resolved);
+        } else {
+          const meRes = await api.auth.me(controller.signal);
+          const resolved = meRes.data?.profile?.studentId || meRes.data?.user?.studentId || '';
+          if (!resolved) {
+            setLoadError('No linked student profile found for this account.');
+            setIsLoading(false);
+            return;
+          }
+          setTargetStudentId(resolved);
         }
-      } catch (err) {
-        console.error('Failed to load student data', err);
-      } finally {
-        setIsLoading(false);
+      } catch (err: unknown) {
+        if ((err as Error)?.name !== 'AbortError') {
+          setLoadError(err instanceof Error ? err.message : 'Unable to resolve student profile.');
+          setIsLoading(false);
+        }
       }
     }
-    loadStudentData();
-  }, []);
+    void resolveTargetStudent();
+    return () => controller.abort();
+  }, [user, isParent]);
 
-  const totalDuesPending = (feeLedger?.months || []).filter((f: any) => f.status !== 'paid').length;
+  useEffect(() => {
+    if (!targetStudentId) return;
+    const controller = new AbortController();
+
+    async function loadStudentData() {
+      setIsLoading(true);
+      setLoadError(null);
+      try {
+        const histRes = await api.students.getHistory(targetStudentId, controller.signal);
+        const histData = histRes.data as { student?: StudentProfileSummary; enrollments?: EnrollmentItem[] };
+        if (histData?.student) setStudent(histData.student);
+        const enrList = histData?.enrollments || [];
+        setEnrollments(enrList);
+
+        const activeSession =
+          (selectedSessionId && enrList.some((e) => e.academic_session_id === selectedSessionId)
+            ? selectedSessionId
+            : enrList.find((e) => e.status === 'active')?.academic_session_id ||
+              enrList[0]?.academic_session_id) ||
+          '';
+
+        if (!selectedSessionId && activeSession) {
+          setSelectedSessionId(activeSession);
+        }
+
+        const [attRes, repRes, feeRes] = await Promise.all([
+          api.attendance.getSummary(targetStudentId, activeSession || undefined, controller.signal),
+          api.results.getReportCards(targetStudentId, activeSession || undefined, controller.signal),
+          api.fees.getStudentStatement(targetStudentId, activeSession || undefined, controller.signal),
+        ]);
+
+        if (attRes.data) setAttendanceSummary(attRes.data);
+        if (Array.isArray(repRes.data) && repRes.data.length > 0) {
+          setLatestReportCard(repRes.data[0]);
+        } else {
+          setLatestReportCard(null);
+        }
+        if (feeRes.data?.summary) {
+          setFeeSummary(feeRes.data.summary);
+        }
+      } catch (err: unknown) {
+        if ((err as Error)?.name === 'AbortError') return;
+        setLoadError(err instanceof Error ? err.message : 'Unable to load student academic records.');
+      } finally {
+        if (!controller.signal.aborted) setIsLoading(false);
+      }
+    }
+
+    void loadStudentData();
+    return () => controller.abort();
+  }, [targetStudentId, selectedSessionId]);
+
+  const currentEnrollment =
+    enrollments.find((e) => e.academic_session_id === selectedSessionId) || enrollments[0];
+
+  const firstName = student?.first_name || student?.firstName || 'Student';
+  const lastName = student?.last_name || student?.lastName || '';
+  const admissionNo = student?.admission_number || student?.admissionNumber || '--';
+  const dob = student?.date_of_birth || student?.dateOfBirth;
 
   return (
     <PortalLayout
-      role="student"
-      title={`Welcome, ${profile?.firstName || 'Student'}`}
-      subtitle={`Admission No: ${profile?.admissionNumber || '--'} • ${profile?.class?.name || 'Class'}`}
+      role={isParent ? 'parent' : 'student'}
+      title={`Welcome, ${firstName}`}
+      subtitle={`Admission No: ${admissionNo} • ${currentEnrollment ? `${currentEnrollment.class_name} (${currentEnrollment.section_name})` : 'Academic Workspace'}`}
     >
+      {loadError && (
+        <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>{loadError}</span>
+        </div>
+      )}
+
+      {/* Child & Session Context Selectors */}
+      {((isParent && children.length > 0) || enrollments.length > 0) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-white px-5 py-3 rounded-2xl border border-slate-200">
+          {isParent && children.length > 0 && (
+            <div className="flex items-center gap-2 text-xs text-slate-600 font-semibold">
+              <Users className="w-4 h-4 text-indigo-600" />
+              <span>Child:</span>
+              <select
+                value={targetStudentId}
+                onChange={(e) => {
+                  setSelectedSessionId('');
+                  setTargetStudentId(e.target.value);
+                }}
+                aria-label="Select Child"
+                className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-slate-50 text-slate-800"
+              >
+                {children.map((c) => (
+                  <option key={c.studentId} value={c.studentId}>
+                    {c.firstName} {c.lastName} ({c.admissionNumber || ''})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {enrollments.length > 0 && (
+            <div className="flex items-center gap-2 text-xs text-slate-600 font-semibold ml-auto">
+              <Layers className="w-4 h-4 text-indigo-600" />
+              <span>Academic Session:</span>
+              <select
+                value={selectedSessionId}
+                onChange={(e) => setSelectedSessionId(e.target.value)}
+                aria-label="Select Academic Session"
+                className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-slate-50 text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+              >
+                {enrollments.map((enr) => (
+                  <option key={enr.id} value={enr.academic_session_id}>
+                    {enr.session_name} — {enr.class_name} ({enr.section_name})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Metrics Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">
         <StatCard
           title="Attendance Record"
-          value={isLoading ? '...' : (attendanceSummary ? `${attendanceSummary.percentage}%` : 'N/A')}
-          description={attendanceSummary ? `${attendanceSummary.presentDays} of ${attendanceSummary.totalDays} days attended` : 'No attendance logs'}
+          value={
+            isLoading
+              ? '...'
+              : loadError
+              ? 'Unavailable'
+              : attendanceSummary?.percentage !== null && attendanceSummary?.percentage !== undefined
+              ? `${attendanceSummary.percentage}%`
+              : 'No Logs'
+          }
+          description={
+            attendanceSummary
+              ? `${attendanceSummary.presentDays} of ${attendanceSummary.totalDays} days attended`
+              : 'Attendance summary'
+          }
           icon={<CalendarCheck className="w-5 h-5" />}
           color="emerald"
         />
         <StatCard
           title="Academic Performance"
-          value={isLoading ? '...' : (reportCard?.summary?.overallGrade ? `Grade ${reportCard.summary.overallGrade}` : 'Pending')}
-          description={reportCard?.summary?.percentage ? `Overall Score: ${reportCard.summary.percentage}%` : 'Term exam assessment'}
+          value={
+            isLoading
+              ? '...'
+              : loadError
+              ? 'Unavailable'
+              : latestReportCard?.snapshot_json?.percentage !== undefined
+              ? `${latestReportCard.snapshot_json.percentage}%`
+              : 'Pending'
+          }
+          description={latestReportCard?.exam_name || 'Published exam assessment'}
           icon={<Award className="w-5 h-5" />}
           color="indigo"
         />
         <StatCard
-          title="Fee Status"
-          value={isLoading ? '...' : (!feeLedger ? 'Up to date' : (totalDuesPending > 0 ? `${totalDuesPending} Months Due` : 'All Paid'))}
-          description={feeLedger?.summary?.outstanding > 0 ? `${formatCurrency(feeLedger.summary.outstanding)} outstanding` : 'Fee account cleared'}
+          title="Fee Balance"
+          value={
+            isLoading
+              ? '...'
+              : loadError || !feeSummary
+              ? 'Unavailable'
+              : feeSummary.totalOutstandingPaise > 0
+              ? formatCurrency(feeSummary.totalOutstandingPaise / 100)
+              : 'All Paid'
+          }
+          description={
+            feeSummary
+              ? `Paid: ${formatCurrency(feeSummary.totalPaidPaise / 100)}`
+              : 'Fee statement could not load'
+          }
           icon={<CreditCard className="w-5 h-5" />}
-          color={totalDuesPending > 0 ? 'amber' : 'emerald'}
+          color={feeSummary && feeSummary.totalOutstandingPaise > 0 ? 'amber' : 'emerald'}
         />
       </div>
 
       {/* Profile & Quick Links Card */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Student Bio */}
         <Card className="lg:col-span-1 p-6 bg-white border-slate-200 space-y-4">
           <div className="flex items-center gap-3 border-b border-slate-100 pb-3">
             <div className="w-12 h-12 rounded-xl bg-indigo-100 text-indigo-700 flex items-center justify-center font-bold text-base">
-              {profile?.firstName ? profile.firstName[0] : 'S'}
+              {firstName[0]}
             </div>
             <div>
               <h3 className="font-bold text-base text-slate-900 leading-tight">
-                {profile?.firstName} {profile?.lastName}
+                {firstName} {lastName}
               </h3>
               <p className="text-xs font-semibold text-indigo-600">
-                {profile?.class?.name}
+                {currentEnrollment ? `${currentEnrollment.class_name} — Sec ${currentEnrollment.section_name}` : '--'}
               </p>
             </div>
           </div>
 
           <div className="space-y-2 text-xs text-slate-600">
-            <p><strong>Admission No:</strong> <span className="font-mono">{profile?.admissionNumber || '--'}</span></p>
-            <p><strong>Roll No:</strong> <span className="font-mono">{profile?.rollNumber || '--'}</span></p>
-            <p><strong>Date of Birth:</strong> {formatDate(profile?.dateOfBirth)}</p>
-            <p><strong>Father:</strong> {profile?.fatherName || 'N/A'}</p>
-            <p><strong>Mother:</strong> {profile?.motherName || 'N/A'}</p>
-            <p><strong>Academic Session:</strong> {profile?.academicSession?.name || '2026–27'}</p>
+            <p><strong>Admission No:</strong> <span className="font-mono">{admissionNo}</span></p>
+            <p><strong>Roll No:</strong> <span className="font-mono">{currentEnrollment?.roll_number || '--'}</span></p>
+            <p><strong>Date of Birth:</strong> {dob ? formatDate(dob) : '--'}</p>
+            <p><strong>Academic Session:</strong> {currentEnrollment?.session_name || '--'}</p>
+            {enrollments.length > 1 && (
+              <div className="pt-2 border-t border-slate-100 space-y-1">
+                <span className="text-[11px] font-bold text-slate-500 uppercase block">Enrollment History</span>
+                {enrollments.map((enr) => (
+                  <div key={enr.id} className="flex items-center justify-between text-[11px]">
+                    <span>{enr.session_name}: {enr.class_name}-{enr.section_name}</span>
+                    <Badge variant={enr.status === 'active' ? 'success' : 'default'} className="text-[10px]">
+                      {enr.status}
+                    </Badge>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </Card>
 
-        {/* Quick Portal Navigation */}
         <Card className="lg:col-span-2 p-6 bg-white border-slate-200 flex flex-col justify-between">
           <div>
             <h3 className="font-bold text-slate-900 text-base mb-1">Academic Records & Services</h3>
@@ -115,22 +326,22 @@ export default function StudentDashboardPage() {
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <Link href="/student/attendance" className="p-4 rounded-xl bg-slate-50 border border-slate-200 hover:border-indigo-300 transition-all block">
+            <Link href={targetStudentId ? `/student/attendance?studentId=${targetStudentId}` : '/student/attendance'} className="p-4 rounded-xl bg-slate-50 border border-slate-200 hover:border-indigo-300 transition-all block">
               <CalendarCheck className="w-5 h-5 text-emerald-600 mb-2" />
               <strong className="block text-xs text-slate-900 font-bold">Attendance Register</strong>
               <span className="text-[11px] text-slate-500">Day-wise log & summary</span>
             </Link>
 
-            <Link href="/student/results" className="p-4 rounded-xl bg-slate-50 border border-slate-200 hover:border-indigo-300 transition-all block">
+            <Link href={targetStudentId ? `/student/results?studentId=${targetStudentId}` : '/student/results'} className="p-4 rounded-xl bg-slate-50 border border-slate-200 hover:border-indigo-300 transition-all block">
               <Award className="w-5 h-5 text-indigo-600 mb-2" />
               <strong className="block text-xs text-slate-900 font-bold">Exam Results</strong>
-              <span className="text-[11px] text-slate-500">Subject marks & grades</span>
+              <span className="text-[11px] text-slate-500">Published report cards</span>
             </Link>
 
-            <Link href="/student/fees" className="p-4 rounded-xl bg-slate-50 border border-slate-200 hover:border-indigo-300 transition-all block">
+            <Link href={targetStudentId ? `/student/fees?studentId=${targetStudentId}` : '/student/fees'} className="p-4 rounded-xl bg-slate-50 border border-slate-200 hover:border-indigo-300 transition-all block">
               <CreditCard className="w-5 h-5 text-sky-600 mb-2" />
-              <strong className="block text-xs text-slate-900 font-bold">Fee Receipts</strong>
-              <span className="text-[11px] text-slate-500">Invoices & payments</span>
+              <strong className="block text-xs text-slate-900 font-bold">Fees & Razorpay UPI</strong>
+              <span className="text-[11px] text-slate-500">Pay dues & view receipts</span>
             </Link>
           </div>
         </Card>

@@ -65,29 +65,22 @@ export default function TeacherAttendancePage() {
       setErrorMsg(null);
 
       try {
-        const [stuRes, attRes] = await Promise.all([
-          api.students.list({
-            classId: currentAlloc.classId,
-            limit: 100,
-          }),
-          api.attendance.list({
-            classId: currentAlloc.classId,
-            date: selectedDate,
-          }),
-        ]);
+        const targetSessionId = currentAlloc.academicSessionId || session?.id;
+        if (!targetSessionId || !currentAlloc.sectionId) {
+          setStudents([]);
+          return;
+        }
+        const attRes = await api.attendance.getRoster(targetSessionId, currentAlloc.sectionId, selectedDate);
+        const rosterList = attRes.data || [];
+        setStudents(rosterList);
 
-        const studentList = stuRes.data || [];
-        setStudents(studentList);
-
-        // Map existing attendance records or default to present
         const existingMap: Record<string, 'present' | 'absent' | 'late' | 'half_day'> = {};
-        const attRecords = attRes.data || [];
-
-        studentList.forEach((stu: any) => {
-          const found = attRecords.find((a: any) => a.studentId === stu.id);
-          existingMap[stu.id] = (found?.status as any) || 'present';
+        rosterList.forEach((row: any) => {
+          const rowKey = row.enrollmentId || row.studentId;
+          if (row.status && row.status !== 'unmarked' && row.status !== 'leave') {
+            existingMap[rowKey] = row.status as any;
+          }
         });
-
         setAttendanceMap(existingMap);
       } catch (err) {
         console.error('Failed to load attendance details', err);
@@ -109,7 +102,7 @@ export default function TeacherAttendancePage() {
   const handleMarkAll = (status: 'present' | 'absent') => {
     const updated: Record<string, 'present' | 'absent' | 'late' | 'half_day'> = {};
     students.forEach((s) => {
-      updated[s.id] = status;
+      updated[s.enrollmentId || s.studentId || s.id] = status;
     });
     setAttendanceMap(updated);
   };
@@ -121,14 +114,18 @@ export default function TeacherAttendancePage() {
     setErrorMsg(null);
 
     try {
-      const records = students.map((s) => ({
-        studentId: s.id,
-        status: attendanceMap[s.id] || 'present',
-      }));
+      const records = students.map((s) => {
+        const key = s.enrollmentId || s.studentId || s.id;
+        return {
+          enrollmentId: s.enrollmentId,
+          studentId: s.studentId || s.id,
+          status: attendanceMap[key] || 'present',
+        };
+      });
 
       await api.attendance.bulkMark({
         academicSessionId: currentAlloc.academicSessionId || session.id,
-        classId: currentAlloc.classId,
+        sectionId: currentAlloc.sectionId,
         date: selectedDate,
         records,
       });
@@ -290,14 +287,16 @@ export default function TeacherAttendancePage() {
                   </tr>
                 ) : (
                   students.map((student) => {
-                    const status = attendanceMap[student.id] || 'present';
+                    const rowKey = student.enrollmentId || student.studentId || student.id;
+                    const status = attendanceMap[rowKey];
                     return (
-                      <tr key={student.id} className="hover:bg-slate-50/80 transition-colors">
+                      <tr key={rowKey} className="hover:bg-slate-50/80 transition-colors">
                         <td className="py-3.5 px-4 font-mono font-bold text-slate-900">
                           {student.rollNumber || '--'}
                         </td>
                         <td className="py-3.5 px-4 font-bold text-slate-900">
                           {student.firstName} {student.lastName}
+                          {!status && <span className="ml-2 text-[10px] font-semibold text-amber-600">(Unmarked)</span>}
                         </td>
                         <td className="py-3.5 px-4 font-mono text-slate-500">
                           {student.admissionNumber}
@@ -306,7 +305,7 @@ export default function TeacherAttendancePage() {
                           <div className="flex items-center justify-center gap-1.5">
                             <button
                               type="button"
-                              onClick={() => handleStatusChange(student.id, 'present')}
+                              onClick={() => handleStatusChange(rowKey, 'present')}
                               className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                                 status === 'present'
                                   ? 'bg-emerald-600 text-white shadow-xs'
@@ -317,7 +316,7 @@ export default function TeacherAttendancePage() {
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleStatusChange(student.id, 'absent')}
+                              onClick={() => handleStatusChange(rowKey, 'absent')}
                               className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                                 status === 'absent'
                                   ? 'bg-rose-600 text-white shadow-xs'
@@ -328,7 +327,7 @@ export default function TeacherAttendancePage() {
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleStatusChange(student.id, 'late')}
+                              onClick={() => handleStatusChange(rowKey, 'late')}
                               className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                                 status === 'late'
                                   ? 'bg-amber-600 text-white shadow-xs'
@@ -339,7 +338,7 @@ export default function TeacherAttendancePage() {
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleStatusChange(student.id, 'half_day')}
+                              onClick={() => handleStatusChange(rowKey, 'half_day')}
                               className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                                 status === 'half_day'
                                   ? 'bg-purple-600 text-white shadow-xs'

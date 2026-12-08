@@ -37,8 +37,13 @@ export default function AdminClassesPage() {
   const [allTeachers, setAllTeachers] = useState<any[]>([]);
   const [allSessions, setAllSessions] = useState<any[]>([]);
   const [assignTeacherId, setAssignTeacherId] = useState('');
+  const [assignSectionId, setAssignSectionId] = useState('');
   const [assignSubjectId, setAssignSubjectId] = useState('');
   const [assignSessionId, setAssignSessionId] = useState('');
+  const [newSectionName, setNewSectionName] = useState('');
+  const [newSectionRoom, setNewSectionRoom] = useState('');
+  const [isSessionModalOpen, setIsSessionModalOpen] = useState(false);
+  const [newSessionForm, setNewSessionForm] = useState({ name: '', startDate: '', endDate: '', setAsDefault: false });
   const [isAssigning, setIsAssigning] = useState(false);
   const [assignError, setAssignError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -92,12 +97,22 @@ export default function AdminClassesPage() {
     setActiveTab('students');
 
     try {
-      const [stuRes, teachRes] = await Promise.all([
+      const [stuRes, teachRes, subRes] = await Promise.all([
         api.classes.getStudents(cls.id),
         api.classes.getTeachers(cls.id),
+        api.classes.getSubjects(cls.offeringId || undefined),
       ]);
       if (stuRes.data) setClassStudents(stuRes.data);
       if (teachRes.data) setClassTeachers(teachRes.data);
+      if (subRes.data) {
+        cls.subjects = subRes.data;
+        setSelectedClass({ ...cls, subjects: subRes.data });
+      }
+      if (cls.sections && cls.sections.length > 0) {
+        setAssignSectionId(cls.sections[0].id);
+      } else {
+        setAssignSectionId('');
+      }
     } catch (err) {
       console.error('Failed to load class roster/faculty', err);
     } finally {
@@ -125,8 +140,8 @@ export default function AdminClassesPage() {
 
   const handleAssignTeacherToClass = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedClass || !assignTeacherId || !assignSessionId) {
-      setAssignError('Please select both a Teacher and an Academic Session.');
+    if (!selectedClass || !assignTeacherId || !assignSessionId || !assignSectionId || !selectedClass.offeringId) {
+      setAssignError('Please select a Teacher, Section, and Academic Session.');
       return;
     }
 
@@ -136,16 +151,17 @@ export default function AdminClassesPage() {
     try {
       await api.classes.assignTeacher({
         teacherId: assignTeacherId,
-        classId: selectedClass.id,
-        subjectId: assignSubjectId || undefined,
         academicSessionId: assignSessionId,
+        classOfferingId: selectedClass.offeringId,
+        sectionId: assignSectionId,
+        subjectId: assignSubjectId || null,
+        assignmentType: assignSubjectId ? 'subject_teacher' : 'class_teacher',
       });
 
-      showToast('Faculty assigned to class successfully!');
+      showToast('Faculty assigned to class section successfully!');
       setAssignTeacherId('');
       setAssignSubjectId('');
 
-      // Refresh teachers list for this class
       const freshTeachRes = await api.classes.getTeachers(selectedClass.id);
       if (freshTeachRes.data) setClassTeachers(freshTeachRes.data);
       loadClasses();
@@ -156,11 +172,70 @@ export default function AdminClassesPage() {
     }
   };
 
+  const handleCreateSection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedClass?.offeringId || !newSectionName.trim()) return;
+    try {
+      await api.classes.createSection({
+        classOfferingId: selectedClass.offeringId,
+        name: newSectionName.trim(),
+        roomNumber: newSectionRoom.trim() || undefined,
+      });
+      setNewSectionName('');
+      setNewSectionRoom('');
+      showToast('Section added cleanly!');
+      loadClasses();
+    } catch (err: any) {
+      alert(err?.message || 'Failed to add section');
+    }
+  };
+
+  const handleCreateSession = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await api.classes.createSession(newSessionForm);
+      setIsSessionModalOpen(false);
+      setNewSessionForm({ name: '', startDate: '', endDate: '', setAsDefault: false });
+      const sessRes = await api.classes.getSessions();
+      if (sessRes.data) setAllSessions(sessRes.data);
+      showToast('Academic session created!');
+      loadClasses();
+    } catch (err: any) {
+      alert(err?.message || 'Failed to create session');
+    }
+  };
+
+  const handleActivateSession = async (sessionId: string) => {
+    if (!confirm('Activate and set this academic session as school default?')) return;
+    try {
+      await api.classes.activateSession(sessionId);
+      const sessRes = await api.classes.getSessions();
+      if (sessRes.data) setAllSessions(sessRes.data);
+      showToast('Active academic session updated cleanly!');
+      loadClasses();
+    } catch (err: any) {
+      alert(err?.message || 'Failed to activate session');
+    }
+  };
+
+  const handleTransitionSession = async (sessionId: string, status: 'closing' | 'archived') => {
+    if (!confirm(`Transition this academic session to "${status.toUpperCase()}" state?`)) return;
+    try {
+      await api.classes.updateSessionStatus(sessionId, status);
+      const sessRes = await api.classes.getSessions();
+      if (sessRes.data) setAllSessions(sessRes.data);
+      showToast(`Academic session marked ${status}.`);
+      loadClasses();
+    } catch (err: any) {
+      alert(err?.message || `Failed to mark session ${status}`);
+    }
+  };
+
   const handleRemoveAllocation = async (allocationId: string) => {
     if (!confirm('Are you sure you want to remove this faculty assignment?')) return;
 
     try {
-      await api.classes.deleteAllocation(allocationId);
+      await api.classes.revokeAllocation(allocationId);
       showToast('Faculty assignment removed.');
 
       if (selectedClass) {
@@ -195,15 +270,20 @@ export default function AdminClassesPage() {
         <div>
           <h4 className="font-bold text-sm text-indigo-950 flex items-center gap-2">
             <Layers className="w-4 h-4 text-indigo-600" />
-            Samudri Devi Inter College — Standard Class Hierarchy (1 to 12)
+            Samudri Devi Inter College — Standard Class Hierarchy & Sections
           </h4>
           <p className="text-slate-600 mt-0.5">
-            Students belong directly to their respective class with no section fragmentation.
+            Configure academic sessions, sections, class offerings, and scoped teacher assignments.
           </p>
         </div>
-        <Badge variant="info" className="font-mono text-xs px-3 py-1 shrink-0">
-          12 Core Classes
-        </Badge>
+        <div className="flex items-center gap-2 shrink-0">
+          <Button size="sm" variant="outline" onClick={() => setIsSessionModalOpen(true)} className="text-xs gap-1.5">
+            <Plus className="w-3.5 h-3.5" /> Academic Sessions
+          </Button>
+          <Badge variant="info" className="font-mono text-xs px-3 py-1 shrink-0">
+            {classesList.length} Classes
+          </Badge>
+        </div>
       </div>
 
       {/* Classes Table */}
@@ -445,7 +525,21 @@ export default function AdminClassesPage() {
                     </div>
                   )}
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <Select
+                      label="Section"
+                      required
+                      value={assignSectionId}
+                      onChange={(e) => setAssignSectionId(e.target.value)}
+                      options={[
+                        { value: '', label: 'Select Section...' },
+                        ...(selectedClass.sections || []).map((sec: any) => ({
+                          value: sec.id,
+                          label: `Section ${sec.name}${sec.roomNumber ? ` (${sec.roomNumber})` : ''}`,
+                        })),
+                      ]}
+                    />
+
                     <Select
                       label="Select Faculty Member"
                       required
@@ -480,6 +574,34 @@ export default function AdminClassesPage() {
                     </Button>
                   </div>
                 </form>
+
+                {selectedClass.offeringId && (
+                  <form onSubmit={handleCreateSection} className="p-3 bg-slate-50 rounded-xl border border-slate-200 flex flex-wrap items-end gap-2 text-xs">
+                    <div className="flex-1 min-w-[120px]">
+                      <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Add Section</label>
+                      <input
+                        type="text"
+                        placeholder="Section e.g. B or C"
+                        value={newSectionName}
+                        onChange={(e) => setNewSectionName(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs"
+                      />
+                    </div>
+                    <div className="flex-1 min-w-[120px]">
+                      <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Room (Optional)</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. R-204"
+                        value={newSectionRoom}
+                        onChange={(e) => setNewSectionRoom(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs"
+                      />
+                    </div>
+                    <Button type="submit" size="sm" variant="outline">
+                      + Add Section
+                    </Button>
+                  </form>
+                )}
               </div>
             )}
 
@@ -490,6 +612,74 @@ export default function AdminClassesPage() {
             </div>
           </div>
         )}
+      </Modal>
+      <Modal
+        isOpen={isSessionModalOpen}
+        onClose={() => setIsSessionModalOpen(false)}
+        title="Academic Sessions & Year Switching"
+        maxWidth="lg"
+      >
+        <div className="space-y-4 text-xs">
+          <div className="space-y-2 max-h-48 overflow-y-auto">
+            {allSessions.map((sess) => (
+              <div key={sess.id} className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-3">
+                <div>
+                  <strong className="text-slate-900">{sess.name}</strong>
+                  <p className="text-[11px] text-slate-500">{sess.startDate} to {sess.endDate} • Status: {sess.status}</p>
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {(sess.isDefault || sess.isCurrent) ? (
+                    <Badge variant="success">Active Default</Badge>
+                  ) : sess.status !== 'archived' ? (
+                    <Button size="sm" variant="outline" onClick={() => handleActivateSession(sess.id)}>
+                      Set Active
+                    </Button>
+                  ) : null}
+                  {sess.status === 'active' && (
+                    <Button size="sm" variant="outline" onClick={() => handleTransitionSession(sess.id, 'closing')}>
+                      Mark Closing
+                    </Button>
+                  )}
+                  {sess.status !== 'archived' && !(sess.isDefault || sess.isCurrent) && (
+                    <Button size="sm" variant="outline" onClick={() => handleTransitionSession(sess.id, 'archived')} className="text-rose-600 border-rose-200 hover:bg-rose-50">
+                      Archive Year
+                    </Button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+          <form onSubmit={handleCreateSession} className="p-4 rounded-xl bg-indigo-50/60 border border-indigo-100 space-y-3">
+            <h4 className="font-bold text-indigo-950">Create New Academic Session</h4>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <input
+                type="text"
+                required
+                placeholder="Name e.g. 2028-29"
+                value={newSessionForm.name}
+                onChange={(e) => setNewSessionForm({ ...newSessionForm, name: e.target.value })}
+                className="px-2.5 py-2 rounded-lg border border-slate-200 bg-white"
+              />
+              <input
+                type="date"
+                required
+                value={newSessionForm.startDate}
+                onChange={(e) => setNewSessionForm({ ...newSessionForm, startDate: e.target.value })}
+                className="px-2.5 py-2 rounded-lg border border-slate-200 bg-white"
+              />
+              <input
+                type="date"
+                required
+                value={newSessionForm.endDate}
+                onChange={(e) => setNewSessionForm({ ...newSessionForm, endDate: e.target.value })}
+                className="px-2.5 py-2 rounded-lg border border-slate-200 bg-white"
+              />
+            </div>
+            <div className="flex justify-end">
+              <Button type="submit" size="sm">Create Session</Button>
+            </div>
+          </form>
+        </div>
       </Modal>
     </PortalLayout>
   );

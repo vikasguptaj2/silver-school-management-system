@@ -2,7 +2,7 @@
 
 import React, { useState } from 'react';
 import Link from 'next/link';
-import { Shield, UserCheck, Users, Lock, Mail, AlertCircle, ArrowLeft, KeyRound } from 'lucide-react';
+import { AlertCircle, ArrowLeft } from 'lucide-react';
 import { Input } from '../../components/ui/Input';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
@@ -10,26 +10,12 @@ import { useAuth } from '../../hooks/useAuth';
 import { SchoolLogo } from '../../components/public/SchoolLogo';
 
 export default function LoginPage() {
-  const [identifier, setIdentifier] = useState('ADMIN001');
-  const [password, setPassword] = useState('Admin@12345');
+  const [identifier, setIdentifier] = useState('');
+  const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
 
   const { login } = useAuth();
-
-  const handleDemoFill = (role: 'admin' | 'teacher' | 'student') => {
-    setError(null);
-    if (role === 'admin') {
-      setIdentifier('ADMIN001');
-      setPassword('Admin@12345');
-    } else if (role === 'teacher') {
-      setIdentifier('EMP0001');
-      setPassword('Teacher@2026');
-    } else if (role === 'student') {
-      setIdentifier('ADM20260001');
-      setPassword('Student@2026');
-    }
-  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -37,7 +23,7 @@ export default function LoginPage() {
     setIsLoading(true);
 
     try {
-      const res = await login({ email: identifier.trim(), password });
+      const res = await login({ identifier: identifier.trim(), password });
       if (!res.success) {
         setError(res.error || 'Authentication failed. Check credentials.');
       }
@@ -66,7 +52,7 @@ export default function LoginPage() {
         </div>
 
         <p className="text-xs text-slate-400">
-          Sign in to access your administrative, teacher, or student workspace
+          Sign in to access your administrative, teacher, student, or parent workspace
         </p>
       </div>
 
@@ -81,10 +67,11 @@ export default function LoginPage() {
 
           <form onSubmit={handleSubmit} className="space-y-4">
             <Input
-              label="Login ID / Employee ID / Admission No / Email"
+              label="Login ID / Employee ID / Admission No / Email / Parent Phone"
               type="text"
               required
-              placeholder="e.g. EMP2026001, ADM2026001, or email"
+              autoComplete="username"
+              placeholder="e.g. EMP-DEMO-001, ADM-DEMO-001, or email"
               value={identifier}
               onChange={(e) => setIdentifier(e.target.value)}
             />
@@ -93,6 +80,7 @@ export default function LoginPage() {
               label="Password"
               type="password"
               required
+              autoComplete="current-password"
               placeholder="••••••••"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -107,34 +95,13 @@ export default function LoginPage() {
             </Button>
           </form>
 
-          {/* Quick Demo Fill Buttons */}
-          <div className="pt-4 border-t border-slate-100 space-y-3">
-            <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block text-center">
-              Quick Demo Accounts
+          <div className="pt-4 border-t border-slate-100 text-center space-y-1.5">
+            <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
+              Supported Portals
             </span>
-            <div className="grid grid-cols-3 gap-2">
-              <button
-                type="button"
-                onClick={() => handleDemoFill('admin')}
-                className="p-2 rounded-xl bg-slate-50 border border-slate-200 text-slate-700 hover:bg-indigo-50 hover:text-indigo-900 hover:border-indigo-200 text-xs font-bold transition-all text-center cursor-pointer"
-              >
-                Admin
-              </button>
-              <button
-                type="button"
-                onClick={() => handleDemoFill('teacher')}
-                className="p-2 rounded-xl bg-slate-50 border border-slate-200 text-slate-700 hover:bg-indigo-50 hover:text-indigo-900 hover:border-indigo-200 text-xs font-bold transition-all text-center cursor-pointer"
-              >
-                Teacher (EMP)
-              </button>
-              <button
-                type="button"
-                onClick={() => handleDemoFill('student')}
-                className="p-2 rounded-xl bg-slate-50 border border-slate-200 text-slate-700 hover:bg-indigo-50 hover:text-indigo-900 hover:border-indigo-200 text-xs font-bold transition-all text-center cursor-pointer"
-              >
-                Student (ADM)
-              </button>
-            </div>
+            <p className="text-[11px] text-slate-500 leading-relaxed">
+              Administrators, Faculty (`EMP-*`), Students (`ADM-*`), and Verified Guardians sign in above with school-issued credentials.
+            </p>
           </div>
         </Card>
       </div>

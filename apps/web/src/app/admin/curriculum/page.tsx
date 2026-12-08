@@ -13,6 +13,7 @@ import {
   CurriculumSection,
   CurriculumColumn,
 } from '../../../config/site';
+import { api } from '../../../lib/api';
 import {
   Layers,
   Plus,
@@ -55,34 +56,37 @@ export default function AdminCurriculumPage() {
   // Expanded sections state
   const [expandedSectionIds, setExpandedSectionIds] = useState<Record<string, boolean>>({});
 
-  // Load from localStorage or defaults
+  // Load curriculum from PostgreSQL backend or fallback defaults
   useEffect(() => {
-    try {
-      const raw = localStorage.getItem('sdic_curriculum');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setSections(parsed);
-          // expand all by default
-          const exp: Record<string, boolean> = {};
-          parsed.forEach((s) => {
-            exp[s.id] = true;
-          });
-          setExpandedSectionIds(exp);
-          setIsLoaded(true);
-          return;
-        }
-      }
-    } catch {}
+    const controller = new AbortController();
+    api.schoolSettings
+      .get(controller.signal)
+      .then((res) => {
+        const rawCurr = (res.data as { curriculum?: CurriculumSection[] })?.curriculum;
+        const active =
+          Array.isArray(rawCurr) && rawCurr.length > 0 && rawCurr[0]?.columns
+            ? rawCurr
+            : JSON.parse(JSON.stringify(defaultCurriculumSections));
+        setSections(active);
+        const exp: Record<string, boolean> = {};
+        active.forEach((s: CurriculumSection) => {
+          exp[s.id] = true;
+        });
+        setExpandedSectionIds(exp);
+        setIsLoaded(true);
+      })
+      .catch(() => {
+        const fallback = JSON.parse(JSON.stringify(defaultCurriculumSections));
+        setSections(fallback);
+        const exp: Record<string, boolean> = {};
+        fallback.forEach((s: CurriculumSection) => {
+          exp[s.id] = true;
+        });
+        setExpandedSectionIds(exp);
+        setIsLoaded(true);
+      });
 
-    // Fallback to foundation defaults
-    setSections(JSON.parse(JSON.stringify(defaultCurriculumSections)));
-    const exp: Record<string, boolean> = {};
-    defaultCurriculumSections.forEach((s) => {
-      exp[s.id] = true;
-    });
-    setExpandedSectionIds(exp);
-    setIsLoaded(true);
+    return () => controller.abort();
   }, []);
 
   const toggleSectionExpand = (id: string) => {
@@ -92,34 +96,39 @@ export default function AdminCurriculumPage() {
     }));
   };
 
-  // Save to localStorage and fire sync events
-  const handleSave = () => {
+  // Save to PostgreSQL and fire sync event
+  const handleSave = async () => {
     setIsSaving(true);
     try {
-      localStorage.setItem('sdic_curriculum', JSON.stringify(sections));
-      window.dispatchEvent(new Event('storage'));
+      await api.schoolSettings.update({ curriculum: sections });
       window.dispatchEvent(new Event('site-config-updated'));
       setHasChanges(false);
-      setSuccessMessage('Academic curriculum updated successfully! Live website reflects all changes.');
+      setSuccessMessage('Academic curriculum saved to database! Live website reflects all changes.');
       setTimeout(() => setSuccessMessage(null), 4000);
-    } catch {
-      alert('Failed to save curriculum changes.');
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to save curriculum changes.');
     } finally {
       setIsSaving(false);
     }
   };
 
   // Reset to foundation structure
-  const handleResetToFoundation = () => {
+  const handleResetToFoundation = async () => {
     const defaults = JSON.parse(JSON.stringify(defaultCurriculumSections));
-    setSections(defaults);
-    localStorage.removeItem('sdic_curriculum');
-    window.dispatchEvent(new Event('storage'));
-    window.dispatchEvent(new Event('site-config-updated'));
-    setHasChanges(false);
-    setIsResetModalOpen(false);
-    setSuccessMessage('Reset to foundation curriculum structure successfully.');
-    setTimeout(() => setSuccessMessage(null), 4000);
+    setIsSaving(true);
+    try {
+      await api.schoolSettings.update({ curriculum: defaults });
+      setSections(defaults);
+      window.dispatchEvent(new Event('site-config-updated'));
+      setHasChanges(false);
+      setIsResetModalOpen(false);
+      setSuccessMessage('Reset to foundation curriculum structure successfully.');
+      setTimeout(() => setSuccessMessage(null), 4000);
+    } catch {
+      alert('Failed to reset curriculum.');
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   // Move wing up/down

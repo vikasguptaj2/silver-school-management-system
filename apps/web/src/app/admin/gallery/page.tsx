@@ -136,26 +136,30 @@ export default function AdminGalleryPage() {
     setPhotoPublicId('');
 
     try {
-      // 1. Get signed upload parameters from API
-      const signRes = await api.gallery.getSignedUpload('school/gallery');
+      // 1. Get purpose-scoped signed upload parameters from SMS 2.0 Media Service
+      const signRes = await api.media.signUpload({
+        purpose: 'gallery_image',
+        fileName: file.name,
+        mimeType: file.type || 'image/jpeg',
+        bytes: file.size,
+      });
       if (!signRes.data) {
         throw new Error('Could not retrieve upload signature from server.');
       }
-      const { signature, timestamp, apiKey, cloudName, folder, allowedFormats } = signRes.data;
+      const { assetId, signature, timestamp, apiKey, cloudName, folder, publicId, type, uploadUrl } = signRes.data;
 
-      // 2. Direct upload to Cloudinary matching signed parameters
+      // 2. Direct upload to Cloudinary matching signed parameters cleanly
       const formData = new FormData();
       formData.append('file', file);
       formData.append('api_key', apiKey);
       formData.append('timestamp', String(timestamp));
       formData.append('signature', signature);
       formData.append('folder', folder);
-      if (allowedFormats) {
-        formData.append('allowed_formats', allowedFormats);
-      }
+      formData.append('public_id', publicId);
+      formData.append('type', type);
 
       const uploadRes = await fetch(
-        `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`,
+        uploadUrl || `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`,
         {
           method: 'POST',
           body: formData,
@@ -164,11 +168,20 @@ export default function AdminGalleryPage() {
 
       const uploadData = await uploadRes.json();
 
-      if (uploadData.secure_url) {
+      if (uploadData.secure_url && uploadData.public_id) {
+        await api.media.finalize({
+          assetId,
+          publicId: uploadData.public_id,
+          resourceType: 'image',
+          format: uploadData.format || 'jpg',
+          bytes: Number(uploadData.bytes || file.size),
+          width: uploadData.width,
+          height: uploadData.height,
+          secureUrl: uploadData.secure_url,
+        });
         setPhotoUrl(uploadData.secure_url);
-        setPhotoPublicId(uploadData.public_id);
+        setPhotoPublicId(assetId);
         if (!photoTitle) {
-          // Set friendly default title from file name
           const cleanName = file.name
             .replace(/\.[^/.]+$/, '')
             .replace(/[-_]/g, ' ')
@@ -215,11 +228,9 @@ export default function AdminGalleryPage() {
     try {
       await api.gallery.addImage({
         albumId: targetAlbumId,
+        mediaAssetId: photoPublicId,
         title: photoTitle.trim() || 'Campus Photograph',
         caption: photoCaption.trim() || undefined,
-        publicId: photoPublicId,
-        secureUrl: photoUrl,
-        resourceType: 'image',
         isFeatured: false,
       });
 

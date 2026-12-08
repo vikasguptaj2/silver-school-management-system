@@ -1,16 +1,16 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { useRouter, usePathname } from 'next/navigation';
+import { useRouter } from 'next/navigation';
 import { PortalSidebar } from './PortalSidebar';
 import { PortalHeader } from './PortalHeader';
 import { useAuth } from '../../hooks/useAuth';
-import { ShieldAlert, ArrowLeft, LogIn } from 'lucide-react';
+import { ShieldAlert } from 'lucide-react';
 import { Button } from '../ui/Button';
 
 export interface PortalLayoutProps {
   children: React.ReactNode;
-  role: 'admin' | 'teacher' | 'student';
+  role: 'admin' | 'teacher' | 'student' | 'parent';
   title: string;
   subtitle?: string;
 }
@@ -23,13 +23,7 @@ export function PortalLayout({
 }: PortalLayoutProps) {
   const { user, isAuthenticated, isLoading } = useAuth();
   const router = useRouter();
-  const pathname = usePathname();
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
-
-  // Close mobile sidebar whenever route changes
-  useEffect(() => {
-    setIsMobileSidebarOpen(false);
-  }, [pathname]);
 
   useEffect(() => {
     if (!isLoading && !isAuthenticated) {
@@ -76,6 +70,7 @@ export function PortalLayout({
               onClick={() => {
                 if (user.role === 'admin') router.push('/admin');
                 else if (user.role === 'teacher') router.push('/teacher');
+                else if (user.role === 'parent') router.push('/parent');
                 else if (user.role === 'student') router.push('/student');
                 else router.push('/');
               }}

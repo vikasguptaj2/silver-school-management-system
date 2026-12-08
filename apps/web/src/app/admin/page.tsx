@@ -41,42 +41,44 @@ export default function AdminDashboardPage() {
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
+    const controller = new AbortController();
     async function loadDashboardData() {
       try {
-        const [studentsRes, teachersRes, admissionsRes, classesRes, feeStatsRes] = await Promise.all([
-          api.students.list({ limit: 5 }),
-          api.teachers.list({ limit: 5 }),
-          api.admissions.list({ limit: 5 }),
-          api.classes.list(),
+        const [dashRes, feeStatsRes, admissionsRes, studentsRes] = await Promise.all([
+          api.admin.getDashboard(undefined, controller.signal),
           api.fees.getStats(),
+          api.admissions.list({ limit: 5 }, controller.signal),
+          api.students.list({ limit: 5 }, controller.signal),
         ]);
 
+        const dash = dashRes.data || {};
         const feeData = feeStatsRes.data || {};
 
         setStats({
-          totalStudents: studentsRes.pagination?.total || 0,
-          totalTeachers: teachersRes.pagination?.total || 0,
-          admissionsPending: admissionsRes.pagination?.total || 0,
-          classesCount: classesRes.data?.length || 0,
-          totalCollected: feeData.totalPaid || 0,
-          totalOutstanding: feeData.totalDue || 0,
-          collectionRate: feeData.collectionRate || 0,
-          pendingApprovalsCount: feeData.pendingApprovalsCount || 0,
-          dueCount: feeData.dueCount || 0,
+          totalStudents: dash.studentsCount ?? studentsRes.pagination?.total ?? 0,
+          totalTeachers: dash.teachersCount ?? 0,
+          admissionsPending: dash.pendingAdmissionsCount ?? 0,
+          classesCount: 0,
+          totalCollected: feeData.totalPaid ?? 0,
+          totalOutstanding: feeData.totalDue ?? 0,
+          collectionRate: feeData.collectionRate ?? 0,
+          pendingApprovalsCount: dash.reconciliationOpenCount ?? 0,
+          dueCount: feeData.dueCount ?? 0,
         });
 
         if (admissionsRes.data) setRecentAdmissions(admissionsRes.data);
         if (studentsRes.data) setRecentStudents(studentsRes.data);
-      } catch (err: any) {
-        if (err?.status !== 403 && err?.status !== 401) {
-          console.warn('Dashboard stats unavailable:', err?.message);
+      } catch (err: unknown) {
+        if ((err as Error)?.name !== 'AbortError') {
+          console.warn('Dashboard stats unavailable:', err instanceof Error ? err.message : '');
         }
       } finally {
-        setIsLoading(false);
+        if (!controller.signal.aborted) setIsLoading(false);
       }
     }
 
-    loadDashboardData();
+    void loadDashboardData();
+    return () => controller.abort();
   }, []);
 
   return (

@@ -40,6 +40,7 @@ export default function AdminStudentsPage() {
     dateOfBirth: '2012-05-15',
     gender: 'male' as 'male' | 'female' | 'other',
     classId: '',
+    sectionId: '',
     academicSessionId: '',
     admissionDate: '2026-04-01',
     contactPhone: '',
@@ -53,6 +54,17 @@ export default function AdminStudentsPage() {
     email: '',
     password: '',
   });
+  const [studentDetail, setStudentDetail] = useState<{ enrollments: any[]; guardians: any[] } | null>(null);
+  const [guardianForm, setGuardianForm] = useState({
+    fullName: '',
+    phone: '',
+    email: '',
+    relationship: 'father' as 'father' | 'mother' | 'legal_guardian' | 'sibling' | 'grandparent' | 'other',
+    accessScope: 'full' as 'full' | 'academics_only' | 'fees_only',
+  });
+  const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const [importCsvText, setImportCsvText] = useState('');
+  const [importPreview, setImportPreview] = useState<any | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -77,7 +89,11 @@ export default function AdminStudentsPage() {
         const activeClasses = classRes.value.data.filter((c: any) => c.status === 'active' || !c.status);
         setClasses(activeClasses);
         if (!newStudent.classId && activeClasses.length > 0) {
-          setNewStudent((prev) => ({ ...prev, classId: activeClasses[0].id }));
+          setNewStudent((prev) => ({
+            ...prev,
+            classId: activeClasses[0].id,
+            sectionId: activeClasses[0].sections?.[0]?.id || '',
+          }));
         }
       }
       if (sessRes.status === 'fulfilled' && sessRes.value?.data) {
@@ -107,8 +123,11 @@ export default function AdminStudentsPage() {
     setFormError(null);
 
     try {
+      const targetCls = classes.find((c) => c.id === newStudent.classId);
+      const resolvedSectionId = newStudent.sectionId || targetCls?.sections?.[0]?.id || '';
       const payload = {
         ...newStudent,
+        sectionId: resolvedSectionId,
         admissionNumber: newStudent.admissionNumber.trim().toUpperCase(),
       };
       const res = await api.students.create(payload as any);
@@ -123,7 +142,8 @@ export default function AdminStudentsPage() {
           dateOfBirth: '2012-05-15',
           gender: 'male',
           classId: classes.length > 0 ? classes[0].id : '',
-          academicSessionId: sessions.length > 0 ? (sessions.find((s) => s.isCurrent)?.id || sessions[0].id) : '',
+          sectionId: classes[0]?.sections?.[0]?.id || '',
+          academicSessionId: sessions.length > 0 ? (sessions.find((s) => s.isCurrent || s.isDefault)?.id || sessions[0].id) : '',
           admissionDate: '2026-04-01',
           contactPhone: '',
           addressLine1: 'Village Usasa, Rasra Road',
@@ -154,6 +174,115 @@ export default function AdminStudentsPage() {
       setFormError(msg);
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const handleOpenStudentOverview = async (stu: any) => {
+    setSelectedStudent(stu);
+    setStudentDetail(null);
+    try {
+      const res = await api.students.getHistory(stu.id);
+      if (res.data) {
+        setStudentDetail({
+          enrollments: res.data.enrollments || [],
+          guardians: res.data.guardians || [],
+        });
+      }
+    } catch {}
+  };
+
+  const handleInviteGuardian = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedStudent || !guardianForm.fullName || !guardianForm.phone) return;
+    try {
+      await api.guardians.inviteAndLink({
+        studentId: selectedStudent.id,
+        fullName: guardianForm.fullName,
+        phone: guardianForm.phone,
+        email: guardianForm.email || undefined,
+        relationship: guardianForm.relationship,
+        accessScope: guardianForm.accessScope,
+        isPrimary: true,
+      });
+      setGuardianForm({ fullName: '', phone: '', email: '', relationship: 'father', accessScope: 'full' });
+      showToast('Verified guardian linked to student portal!');
+      handleOpenStudentOverview(selectedStudent);
+    } catch (err: any) {
+      alert(err?.message || 'Failed to link guardian');
+    }
+  };
+
+  const handleRevokeGuardian = async (linkId: string) => {
+    const reason = prompt('Reason for revoking guardian portal access (min 3 chars):');
+    if (!reason || reason.trim().length < 3 || !selectedStudent) return;
+    try {
+      await api.guardians.revokeLink(linkId, reason.trim());
+      showToast('Guardian portal access revoked cleanly.');
+      handleOpenStudentOverview(selectedStudent);
+    } catch (err: any) {
+      alert(err?.message || 'Failed to revoke guardian access');
+    }
+  };
+
+  const handleIssueCertificate = async (certType: 'bonafide' | 'transfer' | 'character' | 'fee_clearance') => {
+    if (!selectedStudent) return;
+    const activeEnr = studentDetail?.enrollments?.[0];
+    if (!activeEnr?.id) {
+      alert('No enrollment record available for certificate issue.');
+      return;
+    }
+    try {
+      const res = await api.certificates.issue({
+        studentId: selectedStudent.id,
+        enrollmentId: activeEnr.id,
+        certificateType: certType,
+      });
+      showToast(`Issued certificate ${res.data?.certificateNumber || ''}`);
+    } catch (err: any) {
+      alert(err?.message || 'Failed to issue certificate');
+    }
+  };
+
+  const handleRunBulkImport = async (dryRun: boolean) => {
+    const activeSess = sessions.find((s) => s.isCurrent || s.isDefault) || sessions[0];
+    const defaultSectionId = classes[0]?.sections?.[0]?.id;
+    if (!activeSess || !defaultSectionId) {
+      alert('Select or configure an active session and class section first.');
+      return;
+    }
+    const lines = importCsvText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const rows = lines.map((line, i) => {
+      const [firstName = '', lastName = '', dob = '2014-01-01', gender = 'male', phone = '9000000000', rollNumber = ''] =
+        line.split(',').map((c) => c.trim());
+      return {
+        rowNumber: i + 1,
+        firstName,
+        lastName,
+        dateOfBirth: dob,
+        gender: (gender === 'female' || gender === 'other' ? gender : 'male') as 'male' | 'female' | 'other',
+        sectionId: defaultSectionId,
+        rollNumber: rollNumber || undefined,
+        contactPhone: phone,
+        addressLine1: 'School Admission Registry',
+        city: 'Firozabad',
+        state: 'Uttar Pradesh',
+        pincode: '283203',
+      };
+    });
+    try {
+      const res = await api.students.bulkImport({
+        academicSessionId: activeSess.id,
+        dryRun,
+        rows,
+      });
+      setImportPreview(res.data);
+      if (!dryRun) {
+        showToast('Bulk student import committed!');
+        setIsImportModalOpen(false);
+        loadData();
+      }
+    } catch (err: any) {
+      alert(err?.message || 'Bulk import failed');
     }
   };
 
@@ -265,9 +394,14 @@ export default function AdminStudentsPage() {
           </select>
         </div>
 
-        <Button onClick={() => setIsModalOpen(true)} className="gap-2 shrink-0 w-full sm:w-auto justify-center bg-indigo-600 hover:bg-indigo-700 text-white font-bold">
-          <Plus className="w-4 h-4" /> Register New Student
-        </Button>
+        <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto">
+          <Button variant="outline" onClick={() => setIsImportModalOpen(true)} className="text-xs shrink-0">
+            Bulk Import CSV
+          </Button>
+          <Button onClick={() => setIsModalOpen(true)} className="gap-2 shrink-0 flex-1 sm:flex-initial justify-center bg-indigo-600 hover:bg-indigo-700 text-white font-bold">
+            <Plus className="w-4 h-4" /> Register New Student
+          </Button>
+        </div>
       </div>
 
       {/* Students Data Table */}
@@ -334,7 +468,7 @@ export default function AdminStudentsPage() {
                           <KeyRound className="w-4 h-4" />
                         </button>
                         <button
-                          onClick={() => setSelectedStudent(stu)}
+                          onClick={() => handleOpenStudentOverview(stu)}
                           className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 transition-colors cursor-pointer"
                           title="View Full Profile"
                         >
@@ -472,11 +606,30 @@ export default function AdminStudentsPage() {
               label="Class"
               required
               value={newStudent.classId}
-              onChange={(e) => setNewStudent({ ...newStudent, classId: e.target.value })}
+              onChange={(e) => {
+                const nextCls = classes.find((c) => c.id === e.target.value);
+                setNewStudent({
+                  ...newStudent,
+                  classId: e.target.value,
+                  sectionId: nextCls?.sections?.[0]?.id || '',
+                });
+              }}
               options={
                 classes.length > 0
-                  ? classes.map((c) => ({ value: c.id, label: `${c.name} (${c.stream})` }))
+                  ? classes.map((c) => ({ value: c.id, label: `${c.name}${c.sections?.length ? ` (${c.sections.length} sec)` : ''}` }))
                   : [{ value: '', label: 'Loading classes...' }]
+              }
+            />
+            <Select
+              label="Section"
+              required
+              value={newStudent.sectionId}
+              onChange={(e) => setNewStudent({ ...newStudent, sectionId: e.target.value })}
+              options={
+                (classes.find((c) => c.id === newStudent.classId)?.sections || []).map((sec: any) => ({
+                  value: sec.id,
+                  label: `Section ${sec.name}`,
+                }))
               }
             />
             <Select
@@ -581,9 +734,76 @@ export default function AdminStudentsPage() {
               </div>
               <div className="p-3 bg-white rounded-xl border border-slate-100 space-y-1">
                 <span className="text-slate-400 font-semibold block">Admission Date</span>
-                <span className="font-bold text-slate-800">{formatDate(selectedStudent.admissionDate)}</span>
+                <span className="font-bold text-slate-800">{formatDate(selectedStudent.admissionDate || selectedStudent.initialAdmittedAt)}</span>
               </div>
             </div>
+
+            {studentDetail && (
+              <div className="space-y-3 pt-2 border-t border-slate-100">
+                <div>
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block mb-1">
+                    Enrollment Timeline ({studentDetail.enrollments.length})
+                  </span>
+                  <div className="space-y-1 max-h-28 overflow-y-auto">
+                    {studentDetail.enrollments.map((enr: any) => (
+                      <div key={enr.id} className="px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-100 flex justify-between text-[11px]">
+                        <span>{enr.sessionName} — {enr.className} (Sec {enr.sectionName})</span>
+                        <Badge variant={enr.status === 'active' ? 'success' : 'default'}>{enr.status}</Badge>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block mb-1">
+                    Verified Guardians ({studentDetail.guardians.length})
+                  </span>
+                  <div className="space-y-1">
+                    {studentDetail.guardians.map((g: any) => (
+                      <div key={g.linkId} className="px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-100 flex items-center justify-between text-[11px]">
+                        <span>{g.fullName} ({g.relationship}) • {g.phone} [{g.verificationStatus}]</span>
+                        {g.verificationStatus === 'verified' && (
+                          <button type="button" onClick={() => handleRevokeGuardian(g.linkId)} className="text-rose-600 font-semibold hover:underline cursor-pointer">
+                            Revoke
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                  <form onSubmit={handleInviteGuardian} className="mt-2 grid grid-cols-3 gap-1.5">
+                    <input
+                      type="text"
+                      required
+                      placeholder="Guardian Name"
+                      value={guardianForm.fullName}
+                      onChange={(e) => setGuardianForm({ ...guardianForm, fullName: e.target.value })}
+                      className="px-2 py-1 rounded border border-slate-200 text-[11px]"
+                    />
+                    <input
+                      type="text"
+                      required
+                      placeholder="Phone"
+                      value={guardianForm.phone}
+                      onChange={(e) => setGuardianForm({ ...guardianForm, phone: e.target.value })}
+                      className="px-2 py-1 rounded border border-slate-200 text-[11px]"
+                    />
+                    <Button type="submit" size="sm" variant="outline" className="text-[11px]">Link Parent</Button>
+                  </form>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  <Button type="button" size="sm" variant="outline" onClick={() => handleIssueCertificate('bonafide')} className="text-[11px]">
+                    Issue Bonafide
+                  </Button>
+                  <Button type="button" size="sm" variant="outline" onClick={() => handleIssueCertificate('fee_clearance')} className="text-[11px]">
+                    Fee Clearance Cert
+                  </Button>
+                  <Button type="button" size="sm" variant="outline" onClick={() => handleIssueCertificate('transfer')} className="text-[11px]">
+                    Issue TC
+                  </Button>
+                </div>
+              </div>
+            )}
 
             <div className="flex justify-between items-center pt-3 border-t border-slate-100">
               <Button
@@ -614,6 +834,34 @@ export default function AdminStudentsPage() {
             </div>
           </div>
         )}
+      </Modal>
+      <Modal
+        isOpen={isImportModalOpen}
+        onClose={() => setIsImportModalOpen(false)}
+        title="Bulk Student CSV Import (Dry-Run + Atomic Commit)"
+        maxWidth="lg"
+      >
+        <div className="space-y-4 text-xs">
+          <p className="text-slate-600">
+            Paste rows as <code className="bg-slate-100 px-1 rounded">FirstName, LastName, YYYY-MM-DD, gender, phone, rollNumber</code> (one student per line):
+          </p>
+          <textarea
+            rows={5}
+            value={importCsvText}
+            onChange={(e) => setImportCsvText(e.target.value)}
+            placeholder="Rohan, Sharma, 2013-06-15, male, 9876543210, 14"
+            className="w-full p-3 rounded-xl border border-slate-200 font-mono text-xs"
+          />
+          {importPreview && (
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+              Preview: Valid {importPreview.validRows ?? 0} / Total {importPreview.totalRows ?? 0} • Errors: {importPreview.failedRows ?? 0}
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="outline" onClick={() => handleRunBulkImport(true)}>Dry-Run Validate</Button>
+            <Button type="button" onClick={() => handleRunBulkImport(false)}>Commit Import</Button>
+          </div>
+        </div>
       </Modal>
     </PortalLayout>
   );

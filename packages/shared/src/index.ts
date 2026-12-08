@@ -14,5 +14,8 @@ export * from './validation/notice';
 export * from './validation/event';
 export * from './validation/holiday';
 export * from './validation/gallery';
+export * from './validation/sms2';
+export * from './errors/domain-errors';
 export * from './types/index';
 export * from './utils/academic-session';
+export * from './utils/money';

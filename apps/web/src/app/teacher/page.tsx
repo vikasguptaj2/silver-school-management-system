@@ -38,14 +38,16 @@ export default function TeacherDashboardPage() {
             setStudentsCount(stuRes.data.length);
           }
 
-          // Check if today's attendance has been marked for any assigned class
-          if (allocs.length > 0) {
+          // Check if today's attendance has been marked for any assigned class section
+          if (allocs.length > 0 && allocs[0].academicSessionId && allocs[0].sectionId) {
             const today = new Date().toISOString().split('T')[0];
-            const attRes = await api.attendance.list({
-              classId: allocs[0].classId,
-              date: today,
-            });
-            if (attRes.data && attRes.data.length > 0) {
+            const attRes = await api.attendance.getRoster(
+              allocs[0].academicSessionId,
+              allocs[0].sectionId,
+              today
+            );
+            const rosterRows = Array.isArray(attRes.data) ? attRes.data : [];
+            if (rosterRows.some((row: { status?: string }) => row.status && row.status !== 'unmarked')) {
               setTodayAttendanceStatus('Marked');
             } else {
               setTodayAttendanceStatus('Pending');

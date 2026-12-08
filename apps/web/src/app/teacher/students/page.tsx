@@ -144,14 +144,14 @@ export default function TeacherStudentsPage() {
             <tbody className="divide-y divide-slate-100">
               {isLoading ? (
                 <tr>
-                  <td colSpan={5} className="py-16 text-center text-slate-400">
+                  <td colSpan={6} className="py-16 text-center text-slate-400">
                     <div className="w-8 h-8 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>
                     <p className="text-xs font-semibold">Loading assigned students...</p>
                   </td>
                 </tr>
               ) : students.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="py-16 text-center bg-white text-slate-500">
+                  <td colSpan={6} className="py-16 text-center bg-white text-slate-500">
                     <Users className="w-10 h-10 text-slate-300 mx-auto mb-2" />
                     <h4 className="font-bold text-sm text-slate-800">No Students Found</h4>
                     <p className="text-xs text-slate-400 mt-1">

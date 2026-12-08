@@ -1,42 +1,57 @@
-# Controlled Cleanup Report (Phase 00)
+# Controlled Infrastructure Cleanup & Legacy Cutover Report
 
-> **Status:** **PROPOSED — PENDING USER APPROVAL AT PHASE 00 GATE**
-> No files have been deleted yet. Every removal candidate below was checked for imports, scripts, build hooks, and runtime references before proposal.
-
----
-
-## 1. Safety Verification Method
-
-Before proposing removal of any file or code block:
-- Verified whether any `package.json` script, `tsconfig.json`, `next.config.ts`, `docker-compose.yml`, or source `import` references the target.
-- Verified whether any legacy server (`apps/api`) still backs active UI routes (`apps/web/src/lib/api.ts`) so nothing breaks prematurely.
+> **Target Architecture:** Next.js App Router Modular Monolith (`apps/web`) + Shared Contracts (`packages/shared`) + Supabase PostgreSQL & Auth (`supabase/`) + Cloudinary + Razorpay UPI + Vercel Primary (+ Optional Nginx Self-Hosting).
 
 ---
 
-## 2. Candidate Removals — Batch A (Safe Boilerplate & Mock Cleanups — Phase 01)
+## 1. Completed Code, Config & Dependency Cleanups
 
-| Target | Category | Reference Check | Proposed Action | Risk |
-|---|---|---|---|---|
-| `apps/web/README.md` | Unused Boilerplate | Default `create-next-app` README (`100%` generic; superseded by root `README.md` and `docs/`) | Remove after Git checkpoint | None |
-| `apps/web/CLAUDE.md` | Redundant Pointer | Single-line `@AGENTS.md` pointer alongside `apps/web/AGENTS.md`; confirm not referenced by scripts | Remove after verifying `AGENTS.md` stands alone (or keep if user tooling reads it) | Minimal |
-| Silent Unsplash URL fallback in `apps/api/src/integrations/cloudinary/cloudinary.service.ts` & `blob:` URL fallback in `apps/web/src/app/admission/page.tsx:214-226` | Dangerous Mock / Fallback | Masks unconfigured storage and persists broken URLs in production DB | Replace with explicit validation error / authenticated signed test upload flow in Phase 02 | Low (improves correctness) |
-| Hardcoded demo passwords & prefilled admin credentials in `apps/web/src/app/login/page.tsx:13-32` | Security Hazard | Client JS bundle exposes admin login defaults | Remove in Phase 02 alongside SSR cookie login & optional clearly gated non-prod helper | None |
+### Authentication & Dependency Simplification
+- **Removed native `bcrypt` & `@types/bcrypt` dependency** from `apps/web/package.json`, `pnpm-workspace.yaml` (`allowBuilds`), and `apps/web/next.config.ts` (`serverExternalPackages`).
+- Refactored `apps/web/src/server/auth/auth.service.ts` and `apps/web/src/server/modules/admissions/admissions.service.ts`:
+  - When Supabase Auth is configured (`isSupabaseAuthConfigured()`), login verification, password change (`signInWithPassword` + `admin.auth.admin.updateUserById`), and account provisioning (`admin.auth.admin.createUser`) delegate exclusively to Supabase Auth APIs without directly touching internal `auth.users` password hashes.
+  - When running against an isolated local Postgres instance without GoTrue (`!isSupabaseAuthConfigured()`), password verification and hashing use PostgreSQL's built-in `pgcrypto` extension (`crypt(..., encrypted_password)` / `gen_salt('bf', 10)`), removing native C++ build dependencies on Windows and Vercel.
+- Fixed a schema column bug in `getAdmissionDetailForAdmin` (`admissions.service.ts`): `ad.verified_status` -> `ad.verification_status`.
+- Previously removed `localStorage` plaintext JWT storage, hardcoded login credentials/demo arrays, and legacy Fastify `/api/v1/*` rewrites (`next.config.ts`).
+
+### Environment, Scripts, Git & Hosting Simplification
+- Cleaned `.env.example`: removed obsolete `INTERNAL_API_URL=http://127.0.0.1:5000` Fastify fallback and clarified public vs server-only Supabase/Cloudinary/Razorpay configuration for Dockerless hosted Supabase dev & local testing.
+- Cleaned root `package.json`: removed legacy Fastify & Drizzle scripts (`dev:api`, `build:api`, `db:generate`, `db:push`, `db:reset`, `db:migrate`, `db:seed`, `db:init-admin`), added `test:integration`, `db:supabase-push`, `db:supabase-status`, `db:types`, and `verify:release`, and constrained `build:packages` to `@sdicusasa/shared`.
+- Cleaned `.gitignore`: removed obsolete `!packages/database/drizzle/migrations/*.sql` rule.
+- Cleaned `scripts/backup-db.ts` and `scripts/restore-db.ts`: removed hardcoded `sdicusasa-postgres` Docker container assumptions and added an explicit safety block preventing accidental restore overwrites onto `*.supabase.co`.
+
+### Optional Self-Hosted Nginx & Documentation Cleanup
+- Added `deploy/nginx/school-management.conf.example` and `deploy/nginx/README.md` proxying solely to Next.js standalone on `127.0.0.1:3000`, removing former-client domains (`sdicusasa.edu.in`), hardcoded cert paths, and retired Fastify port `5000` proxies, while keeping Razorpay raw webhook body integrity and `/api/` non-cacheability.
+- Added `supabase/tests/rls_and_invariants.sql` for rolled-back RLS multi-tenant SQL assertions.
+- Rewrote `README.md`, `docs/deployment.md`, and `docs/PRODUCTION_DEPLOYMENT.md` to reflect Next.js + Supabase + Vercel (+ optional Nginx) workflows with no hardcoded demo credentials or Docker Compose prerequisites.
 
 ---
 
-## 3. Candidate Removals — Batch B (VPS Infrastructure Files — Needs User Confirmation)
+## 2. Retired Legacy Files & Directories (Awaiting Physical Removal via User PowerShell)
 
-| Target | Category | Reference Check | Recommendation |
-|---|---|---|---|
-| `nginx/sdicusasa.conf` | VPS Reverse Proxy Config | Referenced by deployment docs (`docs/PRODUCTION_DEPLOYMENT.md`), unused in localhost/Supabase + Next.js deployment | Archive or remove once deployment target is finalized (Phase 01/07) |
-| `docker/api.Dockerfile` | Separate API Container Build | Paired with `docker-compose.yml` for VPS `api` service | Keep local Postgres service in `docker-compose.yml` for localhost testing; remove container build files only after confirming VPS Docker deployment is retired |
-| `docker/web.Dockerfile` | Standalone Web Container Build | Paired with `docker-compose.yml` | Same as above — evaluate at Phase 00/01 gate with user |
+All code, script, workspace, and deployment references to these obsolete artifacts have been eliminated. Delete them cleanly via the PowerShell command provided in the final handoff (not deleted directly by the assistant per the user's no-command-execution rule):
+
+| Path | Replacement / Reason for Removal |
+|---|---|
+| `apps/api/` | Retired Fastify 5 backend (`port 5000`, custom `@fastify/jwt`) — 100% replaced by Next.js Route Handlers (`apps/web/src/app/api/*`) and server domain modules (`apps/web/src/server/*`) |
+| `packages/database/` | Retired Drizzle ORM package & competing schema history — replaced by canonical `supabase/migrations/202612080001..0003.sql` and transactional `pg` pool (`apps/web/src/server/db/pool.ts`) |
+| `docker-compose.yml`, `.dockerignore`, `docker/` (`api.Dockerfile`, `web.Dockerfile`) | Obsolete container orchestration; ordinary dev uses hosted Supabase without Docker, and production deploys via Vercel (with optional Node standalone + Nginx) |
+| `nginx/` (`nginx/sdicusasa.conf`) | Replaced by generic, template-safe `deploy/nginx/school-management.conf.example` and `deploy/nginx/README.md` |
+| `scripts/init-admin.ts`, `scripts/reset-db.ts`, `scripts/seed-db.ts` | Legacy wrappers importing retired `packages/database/*` — replaced by `supabase/migrations/*`, `supabase/seed.sql`, `scripts/setup-local-db.mjs`, and `scripts/verify-local-db.mjs` |
+| `apps/web/README.md` | Generic `create-next-app` boilerplate superseded by root `README.md` |
+
+*(Note: `apps/web/AGENTS.md` and `supabase/config.toml` are intentionally preserved per Next.js generated rules and optional local Supabase CLI support.)*
 
 ---
 
-## 4. Deferred Removals (MUST RETAIN Until Parity Verified)
+## 3. Retained Transitional Dependencies & Rationale
 
-| Target | Reason Retained Now | Retirement Trigger |
-|---|---|---|
-| `apps/api/**` | Currently serves all `/api/v1/*` portal & public requests proxied by `apps/web/next.config.ts` | Retire ONLY after all routes are migrated to Next.js BFF Route Handlers / Server Actions, parity tests pass, and `next.config.ts` rewrite is retired (Phase 06–07). |
-| Existing `packages/database/drizzle/migrations/0000_burly_swarm.sql` | Baseline schema history snapshot | Retain as historical migration baseline or cleanly supersede with stamped canonical Supabase SQL migration chain after ADR-001 approval. |
+- `apps/web/src/server/db/pool.ts` (`pg`) & HMAC `sms_session` HTTP-only cookies alongside Supabase Auth (`@supabase/ssr`, `@supabase/supabase-js`):
+  - **Why retained:** Provides transactional multi-step SQL integrity (`BEGIN ... SELECT ... FOR UPDATE`, atomic allocations, `withRlsTransaction` role switching) across both hosted Supabase PostgreSQL and offline local PostgreSQL (`pgcrypto` + `local_postgres_init.sql`) without breaking local CI verification or custom multi-identifier login (`admission_number`, `employee_code`, `staff_code`, email) and instant multi-role switching (`user_sessions`).
+- `@base-ui/react`: Preserved in `apps/web/package.json` alongside shadcn configuration (`apps/web/components.json`) to avoid destabilizing UI primitives.
+
+---
+
+## 4. Verification Status
+
+- File edits and configuration cleanups are written to the workspace; **runtime execution (`pnpm install`, `pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm build`) is pending manual execution by the user** per the user's command-execution rule.

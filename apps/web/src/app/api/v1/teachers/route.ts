@@ -1,0 +1,47 @@
+import { NextRequest } from 'next/server';
+import { z } from 'zod';
+import { requireActor } from '@/server/auth/guards';
+import { camelizeRow, camelizeRows } from '@/server/db/pool';
+import { createTeacherOnboarding, listTeachers } from '@/server/modules/operations/ops.service';
+import { getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
+
+const createSchema = z.object({
+  email: z.string().trim().email().max(255),
+  firstName: z.string().trim().min(1).max(100),
+  middleName: z.string().trim().max(100).optional(),
+  lastName: z.string().trim().min(1).max(100),
+  dateOfBirth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  gender: z.enum(['male', 'female', 'other']),
+  phone: z.string().trim().min(8).max(24),
+  qualification: z.string().trim().min(2).max(150),
+  specialization: z.string().trim().min(2).max(150),
+  experienceYears: z.number().int().min(0).max(60).optional(),
+  joiningDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  addressLine1: z.string().trim().min(2).max(255),
+  city: z.string().trim().min(2).max(100),
+  state: z.string().trim().min(2).max(100),
+  pincode: z.string().trim().min(4).max(20),
+});
+
+export async function GET(req: NextRequest) {
+  const requestId = getRequestId(req);
+  try {
+    const actor = await requireActor(req, { verifyCsrf: false });
+    const rows = await listTeachers(actor);
+    return jsonOk(camelizeRows(rows as Record<string, unknown>[]), requestId);
+  } catch (err) {
+    return toErrorResponse(err, requestId, { operation: 'teachers.list' });
+  }
+}
+
+export async function POST(req: NextRequest) {
+  const requestId = getRequestId(req);
+  try {
+    const actor = await requireActor(req);
+    const body = createSchema.parse(await req.json().catch(() => null));
+    const created = await createTeacherOnboarding({ actor, ...body, requestId });
+    return jsonOk(camelizeRow(created as Record<string, unknown>), requestId, { status: 201 });
+  } catch (err) {
+    return toErrorResponse(err, requestId, { operation: 'teachers.create' });
+  }
+}

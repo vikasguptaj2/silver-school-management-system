@@ -81,28 +81,25 @@ export default function TeacherResultsPage() {
       setErrorMsg(null);
 
       try {
-        const stuRes = await api.students.list({
-          classId: currentExamSub.classId,
-          limit: 100,
-        });
+        const res = await api.results.getSubjectRoster(currentExamSub.id);
+        const roster = res.data?.roster || [];
+        setStudents(roster);
 
-        const studentList = stuRes.data || [];
-        setStudents(studentList);
-
-        // Map existing marks
         const existingMarks: Record<string, number> = {};
         const existingRemarks: Record<string, string> = {};
-        const marksList = currentExamSub.marks || [];
 
-        marksList.forEach((m: any) => {
-          existingMarks[m.studentId] = parseFloat(m.marksObtained);
-          if (m.remarks) existingRemarks[m.studentId] = m.remarks;
+        roster.forEach((m: any) => {
+          const rowKey = m.enrollmentId || m.studentId || m.id;
+          if (m.assessmentStatus === 'present' && m.marksObtained !== null && m.marksObtained !== undefined) {
+            existingMarks[rowKey] = Number(m.marksObtained);
+          }
+          if (m.remarks) existingRemarks[rowKey] = m.remarks;
         });
 
         setMarksMap(existingMarks);
         setRemarksMap(existingRemarks);
-      } catch (err) {
-        console.error('Failed to load students for marks entry', err);
+      } catch (err: any) {
+        setErrorMsg(err?.message || 'Failed to load enrolled students and marks.');
       } finally {
         setIsLoading(false);
       }
@@ -112,7 +109,18 @@ export default function TeacherResultsPage() {
   }, [selectedExamSubId]);
 
   const handleMarkChange = (studentId: string, val: string) => {
-    const num = Math.min(100, Math.max(0, parseFloat(val) || 0));
+    if (val.trim() === '') {
+      setMarksMap((prev) => {
+        const next = { ...prev };
+        delete next[studentId];
+        return next;
+      });
+      return;
+    }
+    const parsed = Number(val);
+    if (!Number.isFinite(parsed)) return;
+    const maxAllowed = Number(currentExamSub?.maxMarks || 100);
+    const num = Math.min(maxAllowed, Math.max(0, parsed));
     setMarksMap((prev) => ({
       ...prev,
       [studentId]: num,
@@ -137,29 +145,35 @@ export default function TeacherResultsPage() {
     return 'E';
   };
 
-  const handleSaveMarks = async () => {
+  const handleSaveMarks = async (submitForReview = false) => {
     if (!currentExamSub) return;
     setIsSaving(true);
     setSuccessMsg(null);
     setErrorMsg(null);
 
     try {
-      const records = students.map((s) => {
-        const marks = marksMap[s.id] !== undefined ? marksMap[s.id] : 0;
+      const entries = students.map((s) => {
+        const rowKey = s.enrollmentId || s.studentId || s.id;
+        const hasScore = marksMap[rowKey] !== undefined && Number.isFinite(marksMap[rowKey]);
         return {
-          studentId: s.id,
-          marksObtained: marks,
-          grade: calculateGrade(marks),
-          remarks: remarksMap[s.id] || undefined,
+          enrollmentId: s.enrollmentId || s.id,
+          assessmentStatus: hasScore ? ('present' as const) : ('not_entered' as const),
+          marksObtained: hasScore ? marksMap[rowKey]! : null,
+          remarks: remarksMap[rowKey] || undefined,
         };
       });
 
       await api.results.submitMarks({
         examSubjectId: currentExamSub.id,
-        records,
+        submitForReview,
+        entries,
       });
 
-      setSuccessMsg(`Marks for ${currentExamSub.subject?.name} (${currentExamSub.class?.name}) recorded successfully!`);
+      setSuccessMsg(
+        submitForReview
+          ? `Marks submitted for review (${currentExamSub.subject?.name} - ${currentExamSub.class?.name}).`
+          : `Draft marks saved cleanly (${currentExamSub.subject?.name} - ${currentExamSub.class?.name}).`
+      );
       setTimeout(() => setSuccessMsg(null), 4000);
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to submit marks');
@@ -250,13 +264,25 @@ export default function TeacherResultsPage() {
               </p>
             </div>
 
-            <Button
-              onClick={handleSaveMarks}
-              isLoading={isSaving}
-              className="gap-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs"
-            >
-              <Save className="w-4 h-4" /> Save Marks
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => handleSaveMarks(false)}
+                isLoading={isSaving}
+                className="gap-1.5 text-xs"
+              >
+                <Save className="w-3.5 h-3.5" /> Save Draft
+              </Button>
+              <Button
+                type="button"
+                onClick={() => handleSaveMarks(true)}
+                isLoading={isSaving}
+                className="gap-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs"
+              >
+                <Save className="w-4 h-4" /> Submit for Review
+              </Button>
+            </div>
           </div>
 
           <div className="overflow-x-auto">
@@ -287,15 +313,18 @@ export default function TeacherResultsPage() {
                   </tr>
                 ) : (
                   students.map((student) => {
-                    const score = marksMap[student.id] !== undefined ? marksMap[student.id] : 0;
-                    const grade = calculateGrade(score);
+                    const rowKey = student.enrollmentId || student.studentId || student.id;
+                    const score = marksMap[rowKey];
+                    const hasScore = score !== undefined && Number.isFinite(score);
+                    const grade = hasScore ? calculateGrade(score) : 'NE';
                     return (
-                      <tr key={student.id} className="hover:bg-slate-50/80 transition-colors">
+                      <tr key={rowKey} className="hover:bg-slate-50/80 transition-colors">
                         <td className="py-3.5 px-4 font-mono font-bold text-slate-900">
                           {student.rollNumber || '--'}
                         </td>
                         <td className="py-3.5 px-4 font-bold text-slate-900">
                           {student.firstName} {student.lastName}
+                          {student.sectionName ? <span className="ml-1.5 text-[10px] text-slate-400">(Sec {student.sectionName})</span> : null}
                         </td>
                         <td className="py-3.5 px-4 font-mono text-slate-500">
                           {student.admissionNumber}
@@ -306,15 +335,15 @@ export default function TeacherResultsPage() {
                             min={0}
                             max={currentExamSub.maxMarks || 100}
                             step="0.5"
-                            value={marksMap[student.id] !== undefined ? marksMap[student.id] : ''}
-                            onChange={(e) => handleMarkChange(student.id, e.target.value)}
-                            placeholder="0.0"
+                            value={hasScore ? score : ''}
+                            onChange={(e) => handleMarkChange(rowKey, e.target.value)}
+                            placeholder="Not entered"
                             className="w-24 text-xs font-mono font-bold border border-slate-200 rounded-lg px-2.5 py-1.5 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600"
                           />
                         </td>
                         <td className="py-3.5 px-4 text-center">
                           <Badge
-                            variant={score >= 33 ? (score >= 75 ? 'success' : 'info') : 'danger'}
+                            variant={!hasScore ? 'default' : score >= 33 ? (score >= 75 ? 'success' : 'info') : 'danger'}
                             className="font-mono text-xs"
                           >
                             {grade}
@@ -324,8 +353,8 @@ export default function TeacherResultsPage() {
                           <input
                             type="text"
                             placeholder="Optional performance note..."
-                            value={remarksMap[student.id] || ''}
-                            onChange={(e) => handleRemarkChange(student.id, e.target.value)}
+                            value={remarksMap[rowKey] || ''}
+                            onChange={(e) => handleRemarkChange(rowKey, e.target.value)}
                             className="w-full text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600"
                           />
                         </td>
