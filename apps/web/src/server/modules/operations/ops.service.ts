@@ -10,6 +10,7 @@ import {
 } from '../../auth/guards';
 import { dbQuery, withRlsTransaction, withTransaction, writeAuditLog } from '../../db/pool';
 import { DomainError } from '../../observability/http';
+import { extractSessionStartYear, resolveSessionYearCode } from '../academics/session-year';
 import { provisionAuthProfileIfNeeded } from '../admissions/admissions.service';
 
 // -----------------------------------------------------------------------------
@@ -70,9 +71,12 @@ export async function createTeacherOnboarding(params: {
 }) {
   requirePermission(params.actor, 'teachers.manage');
 
+  const empYear = await resolveSessionYearCode(params.actor.schoolId, {
+    preferStartDate: params.joiningDate,
+  });
   const empRes = await dbQuery<{ code: string }>(
-    `SELECT public.app_next_sequence_number($1, 'teacher_emp_code', 'EMP-2026-') AS code`,
-    [params.actor.schoolId]
+    `SELECT public.app_next_sequence_number($1, 'teacher_emp_code', $2) AS code`,
+    [params.actor.schoolId, `EMP-${empYear}-`]
   );
   const employeeCode = empRes.rows[0]!.code;
 
@@ -558,9 +562,10 @@ export async function issueCertificate(params: {
       throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Enrollment not found for student.', httpStatus: 404 });
     }
 
+    const certYear = extractSessionStartYear(info.session_name);
     const numRes = await client.query<{ cert_no: string }>(
       `SELECT public.app_next_sequence_number($1, 'certificate', $2) AS cert_no`,
-      [params.actor.schoolId, `CERT-${params.certificateType.slice(0, 3).toUpperCase()}-`]
+      [params.actor.schoolId, `CERT-${params.certificateType.slice(0, 3).toUpperCase()}-${certYear}-`]
     );
 
     const snapshot = {

@@ -24,26 +24,43 @@ export async function GET(req: NextRequest) {
     const actor = await requireActor(req, { verifyCsrf: false });
     requirePermission(actor, 'finance.read');
     const academicSessionId = req.nextUrl.searchParams.get('academicSessionId') || undefined;
+    const classOfferingId = req.nextUrl.searchParams.get('classOfferingId') || undefined;
+    const conditions = ['fs.school_id = $1', 'fs.is_active = true'];
+    const values: unknown[] = [actor.schoolId];
+    let idx = 2;
+    if (academicSessionId) {
+      conditions.push(`fs.academic_session_id = $${idx++}`);
+      values.push(academicSessionId);
+    } else {
+      conditions.push('sess.is_default = true');
+    }
+    if (classOfferingId) {
+      conditions.push(`fs.class_offering_id = $${idx++}`);
+      values.push(classOfferingId);
+    }
     const res = await dbQuery(
       `SELECT fs.id, fs.academic_session_id, sess.name AS session_name, fs.class_offering_id,
-              c.name AS class_name, fs.fee_category_id, fc.name AS category_name,
+              c.name AS class_name, str.name AS stream_name,
+              fs.fee_category_id, fc.name AS category_name,
               fs.amount_paise::text, fs.frequency, fs.due_date::text, fs.is_active, fs.version
        FROM public.fee_structures fs
        JOIN public.academic_sessions sess ON sess.id = fs.academic_session_id
        JOIN public.class_offerings co ON co.id = fs.class_offering_id
        JOIN public.classes c ON c.id = co.class_id
+       LEFT JOIN public.streams str ON str.id = co.stream_id
        JOIN public.fee_categories fc ON fc.id = fs.fee_category_id
-       WHERE fs.school_id = $1 AND fs.is_active = true
-         ${academicSessionId ? 'AND fs.academic_session_id = $2' : ''}
-       ORDER BY c.display_order ASC, fc.name ASC`,
-      academicSessionId ? [actor.schoolId, academicSessionId] : [actor.schoolId]
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY c.display_order ASC, str.name ASC, fc.name ASC`,
+      values
     );
     return jsonOk(
       camelizeRows(res.rows).map((r) => ({
         ...r,
         amountPaise: Number(r.amountPaise),
         amount: paiseToRupees(Number(r.amountPaise)),
-        class: { name: r.className },
+        class: {
+          name: r.streamName && r.streamName !== 'General' ? `${r.className} (${r.streamName})` : r.className,
+        },
         category: { name: r.categoryName },
         academicSession: { name: r.sessionName },
       })),

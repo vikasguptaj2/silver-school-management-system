@@ -273,9 +273,12 @@ export async function assertTeacherSectionScope(
 
 export async function assertTeacherSubjectScope(
   actor: AuthenticatedActor,
-  examSubjectId: string
-): Promise<void> {
-  if (hasPermission(actor, 'exams.manage')) return;
+  examSubjectId: string,
+  requestedSectionIds?: string[]
+): Promise<{ unrestricted: boolean; authorizedSectionIds: Set<string> | null }> {
+  if (hasPermission(actor, 'exams.manage')) {
+    return { unrestricted: true, authorizedSectionIds: null };
+  }
   if (actor.activeRole !== 'teacher' || !actor.teacherId) {
     throw new DomainError({
       code: ERROR_CODES.ACCESS_DENIED,
@@ -284,8 +287,8 @@ export async function assertTeacherSubjectScope(
     });
   }
 
-  const res = await dbQuery<{ id: string }>(
-    `SELECT ta.id
+  const res = await dbQuery<{ section_id: string }>(
+    `SELECT DISTINCT ta.section_id
      FROM public.exam_subjects es
      JOIN public.exams ex ON ex.id = es.exam_id AND ex.school_id = es.school_id
      JOIN public.teacher_allocations ta
@@ -293,8 +296,7 @@ export async function assertTeacherSubjectScope(
       AND ta.academic_session_id = ex.academic_session_id
       AND ta.class_offering_id = es.class_offering_id
       AND (ta.subject_id = es.subject_id OR ta.assignment_type = 'class_teacher')
-     WHERE es.school_id = $1 AND es.id = $2 AND ta.teacher_id = $3 AND ta.status = 'active'
-     LIMIT 1`,
+     WHERE es.school_id = $1 AND es.id = $2 AND ta.teacher_id = $3 AND ta.status = 'active'`,
     [actor.schoolId, examSubjectId, actor.teacherId]
   );
 
@@ -305,6 +307,21 @@ export async function assertTeacherSubjectScope(
       httpStatus: 403,
     });
   }
+
+  const authorizedSectionIds = new Set(res.rows.map((r) => r.section_id));
+  if (requestedSectionIds && requestedSectionIds.length > 0) {
+    for (const secId of requestedSectionIds) {
+      if (!authorizedSectionIds.has(secId)) {
+        throw new DomainError({
+          code: ERROR_CODES.ACCESS_DENIED,
+          message: 'You are not assigned to enter or view marks for this class section.',
+          httpStatus: 403,
+        });
+      }
+    }
+  }
+
+  return { unrestricted: false, authorizedSectionIds };
 }
 
 export const assertTeacherExamSubjectScope = assertTeacherSubjectScope;

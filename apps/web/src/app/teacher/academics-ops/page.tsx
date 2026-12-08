@@ -9,6 +9,8 @@ import { Input } from '../../../components/ui/Input';
 import { Select } from '../../../components/ui/Select';
 import { Modal } from '../../../components/ui/Modal';
 import { api } from '../../../lib/api';
+import { useAcademicSession } from '../../../hooks/useAcademicSession';
+import { AcademicContextHeader } from '../../../components/academic/AcademicContextHeader';
 import { Calendar, BookOpen, Plus, CheckCircle, AlertCircle, Megaphone, ClipboardCheck } from 'lucide-react';
 
 interface TeacherAllocationItem {
@@ -42,7 +44,8 @@ const DAY_NAMES: Record<number, string> = {
 };
 
 export default function TeacherAcademicsOpsPage() {
-  const [allocations, setAllocations] = useState<TeacherAllocationItem[]>([]);
+  const { selectedSessionId, selectedSession, isReadOnlySession, ensureSessionsLoaded } = useAcademicSession();
+  const [allAllocations, setAllAllocations] = useState<TeacherAllocationItem[]>([]);
   const [slots, setSlots] = useState<SlotItem[]>([]);
   const [homework, setHomework] = useState<Record<string, unknown>[]>([]);
   const [hwForm, setHwForm] = useState(() => ({
@@ -105,11 +108,16 @@ export default function TeacherAcademicsOpsPage() {
     }
   };
 
+  const allocations = selectedSessionId
+    ? allAllocations.filter((a) => a.academicSessionId === selectedSessionId)
+    : allAllocations;
+  const isReadOnly = isReadOnlySession || (selectedSession ? selectedSession.status !== 'active' : false);
+
   const handlePublishSectionNotice = async (e: React.FormEvent) => {
     e.preventDefault();
-    const alloc = allocations[noticeForm.allocIndex];
-    if (!alloc) {
-      setError('Select an assigned class section to publish a notice.');
+    const alloc = allocations[noticeForm.allocIndex] || allocations[0];
+    if (!alloc || isReadOnly) {
+      setError('Select an assigned class section in an active academic session to publish a notice.');
       return;
     }
     setIsSaving(true);
@@ -135,15 +143,19 @@ export default function TeacherAcademicsOpsPage() {
     }
   };
 
+  useEffect(() => {
+    void ensureSessionsLoaded();
+  }, [ensureSessionsLoaded]);
+
   const loadData = async () => {
     setIsLoading(true);
     try {
       const [meRes, ttRes, hwRes] = await Promise.all([
         api.auth.me(),
-        api.timetable.get(),
-        api.homework.list(),
+        api.timetable.get({ academicSessionId: selectedSessionId || undefined }),
+        api.homework.list({ academicSessionId: selectedSessionId || undefined }),
       ]);
-      setAllocations((meRes.data?.profile?.allocations || []) as TeacherAllocationItem[]);
+      setAllAllocations((meRes.data?.profile?.allocations || []) as TeacherAllocationItem[]);
       setSlots((ttRes.data?.slots || []) as SlotItem[]);
       setHomework((hwRes.data || []) as Record<string, unknown>[]);
     } catch (err) {
@@ -160,11 +172,11 @@ export default function TeacherAcademicsOpsPage() {
       try {
         const [meRes, ttRes, hwRes] = await Promise.all([
           api.auth.me(),
-          api.timetable.get(),
-          api.homework.list(),
+          api.timetable.get({ academicSessionId: selectedSessionId || undefined }),
+          api.homework.list({ academicSessionId: selectedSessionId || undefined }),
         ]);
         if (cancelled) return;
-        setAllocations((meRes.data?.profile?.allocations || []) as TeacherAllocationItem[]);
+        setAllAllocations((meRes.data?.profile?.allocations || []) as TeacherAllocationItem[]);
         setSlots((ttRes.data?.slots || []) as SlotItem[]);
         setHomework((hwRes.data || []) as Record<string, unknown>[]);
       } catch (err) {
@@ -179,13 +191,13 @@ export default function TeacherAcademicsOpsPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [selectedSessionId]);
 
   const handleAssignHomework = async (e: React.FormEvent) => {
     e.preventDefault();
-    const alloc = allocations[hwForm.allocIndex];
-    if (!alloc || !alloc.subjectId) {
-      setError('Select an allocation that has an assigned subject.');
+    const alloc = allocations[hwForm.allocIndex] || allocations[0];
+    if (!alloc || !alloc.subjectId || isReadOnly) {
+      setError('Select an allocation with an assigned subject in an active session.');
       return;
     }
     setIsSaving(true);
@@ -215,8 +227,9 @@ export default function TeacherAcademicsOpsPage() {
     <PortalLayout
       role="teacher"
       title="My Timetable & Homework Desk"
-      subtitle="View Scheduled Periods & Publish Scoped Section Assignments"
+      subtitle={`Scheduled Periods & Scoped Section Assignments — ${selectedSession?.name || 'Academic Session'}`}
     >
+      <AcademicContextHeader />
       {message && (
         <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center gap-2">
           <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
@@ -293,8 +306,8 @@ export default function TeacherAcademicsOpsPage() {
               onChange={(e) => setHwForm({ ...hwForm, dueDate: e.target.value })}
             />
             <div className="flex justify-end">
-              <Button type="submit" size="sm" isLoading={isSaving} className="gap-1.5">
-                <Plus className="w-3.5 h-3.5" /> Publish Homework
+              <Button type="submit" size="sm" disabled={isReadOnly || allocations.length === 0} isLoading={isSaving} className="gap-1.5">
+                <Plus className="w-3.5 h-3.5" /> {isReadOnly ? 'Read-Only Session' : 'Publish Homework'}
               </Button>
             </div>
           </form>
@@ -363,8 +376,8 @@ export default function TeacherAcademicsOpsPage() {
               />
               Mark as Important Notice
             </label>
-            <Button type="submit" size="sm" isLoading={isSaving} className="gap-1.5 cursor-pointer">
-              <Plus className="w-3.5 h-3.5" /> Publish Section Circular
+            <Button type="submit" size="sm" disabled={isReadOnly || allocations.length === 0} isLoading={isSaving} className="gap-1.5 cursor-pointer">
+              <Plus className="w-3.5 h-3.5" /> {isReadOnly ? 'Read-Only Session' : 'Publish Section Circular'}
             </Button>
           </div>
         </form>

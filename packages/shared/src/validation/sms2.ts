@@ -85,9 +85,21 @@ export const guardianInviteSchema = z.object({
   isPrimary: z.boolean().default(false),
 });
 
+export const promotionDecisionEnum = z.enum([
+  'promote',
+  'retain',
+  'change_section',
+  'change_stream',
+  'graduate',
+  'transfer',
+  'withdraw',
+  'review_later',
+  'readmission',
+]);
+
 export const promotionItemInputSchema = z.object({
   sourceEnrollmentId: uuidSchema,
-  decision: z.enum(['promote', 'retain', 'graduate', 'transfer', 'review_later']),
+  decision: promotionDecisionEnum,
   targetOfferingId: uuidSchema.optional().nullable(),
   targetSectionId: uuidSchema.optional().nullable(),
   reason: z.string().trim().max(500).optional(),
@@ -96,7 +108,7 @@ export const promotionItemInputSchema = z.object({
 export const promotionPreviewSchema = z.object({
   sourceSessionId: uuidSchema,
   targetSessionId: uuidSchema,
-  items: z.array(promotionItemInputSchema).min(1).max(500),
+  items: z.array(promotionItemInputSchema).min(1).max(2000),
 });
 
 export const promotionExecuteSchema = z.object({
@@ -104,7 +116,18 @@ export const promotionExecuteSchema = z.object({
   sourceSessionId: uuidSchema,
   targetSessionId: uuidSchema,
   expectedPreviewHash: z.string().min(16).max(128).optional(),
-  items: z.array(promotionItemInputSchema).min(1).max(500),
+  items: z.array(promotionItemInputSchema).min(1).max(2000),
+});
+
+export const enrollmentLifecycleActionSchema = z.object({
+  action: z.enum(['section_transfer', 'stream_change', 'withdraw', 'readmission']),
+  studentId: uuidSchema,
+  enrollmentId: uuidSchema.optional(),
+  academicSessionId: uuidSchema.optional(),
+  targetOfferingId: uuidSchema.optional(),
+  targetSectionId: uuidSchema.optional(),
+  rollNumber: z.string().trim().max(32).optional().nullable(),
+  reason: z.string().trim().min(3).max(500),
 });
 
 export const feeAllocationInputSchema = z.object({

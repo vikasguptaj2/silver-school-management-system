@@ -1,6 +1,15 @@
 import crypto from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { ERROR_CODES } from '@sdicusasa/shared';
+import {
+  ERROR_CODES,
+  cleanMonthName,
+  getAcademicMonthsForSession,
+  getCalendarYearForAcademicMonth,
+  getDefaultAcademicMonth,
+  getMonthNumber,
+  paiseToRupees,
+  parseAcademicSession,
+} from '@sdicusasa/shared';
 import { type AuthenticatedActor } from '../../auth/auth.service';
 import { assertStudentFinanceAccess, requirePermission } from '../../authorization';
 import { isRazorpayConfigured } from '../../config/env';
@@ -22,6 +31,7 @@ import {
   verifyRazorpayWebhookSignature,
 } from '../../integrations/razorpay';
 import { DomainError } from '../../observability/http';
+import { resolveSessionYearCode } from '../academics/session-year';
 
 export interface AllocationInput {
   studentFeeId: string;
@@ -283,9 +293,13 @@ async function lockAndPostAllocationsTx(
     );
   }
 
+  const receiptYear = await resolveSessionYearCode(params.schoolId, {
+    client,
+    preferStartDate: params.collectionDate,
+  });
   const seqRes = await client.query<{ rcpt: string }>(
-    `SELECT public.app_next_sequence_number($1, 'receipt', 'RCPT-2026-') AS rcpt`,
-    [params.schoolId]
+    `SELECT public.app_next_sequence_number($1, 'receipt', $2) AS rcpt`,
+    [params.schoolId, `RCPT-${receiptYear}-`]
   );
   const receiptNumber = seqRes.rows[0]!.rcpt;
 
@@ -349,6 +363,20 @@ export async function collectCashPayment(params: {
 
   return withTransaction(
     async (client) => {
+      const closedCheck = await client.query<{ id: string }>(
+        `SELECT id FROM public.cash_closings
+         WHERE school_id = $1 AND closing_date = COALESCE($2::date, CURRENT_DATE)
+         LIMIT 1`,
+        [params.actor.schoolId, params.collectionDate ?? null]
+      );
+      if ((closedCheck.rowCount ?? 0) > 0) {
+        throw new DomainError({
+          code: ERROR_CODES.SESSION_LOCKED,
+          message: 'Cash drawer has already been closed for this collection date.',
+          httpStatus: 409,
+        });
+      }
+
       const claim = await claimIdempotencyKey(client, {
         schoolId: params.actor.schoolId,
         actorId: params.actor.userId,
@@ -965,8 +993,27 @@ export async function upsertFeeStructure(params: {
   requirePermission(params.actor, 'finance.manage');
 
   return withTransaction(async (client) => {
-    // PAY-21: Updating a fee structure increments version & updates future template ONLY; never rewrites issued student_fees
     if (params.structureId) {
+      const checkRes = await client.query<{ session_status: string }>(
+        `SELECT sess.status AS session_status
+         FROM public.fee_structures fs
+         JOIN public.academic_sessions sess ON sess.id = fs.academic_session_id
+         WHERE fs.id = $1 AND fs.school_id = $2
+         LIMIT 1`,
+        [params.structureId, params.actor.schoolId]
+      );
+      if (!checkRes.rows[0]) {
+        throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Fee structure not found.', httpStatus: 404 });
+      }
+      if (checkRes.rows[0].session_status === 'archived') {
+        throw new DomainError({
+          code: ERROR_CODES.SESSION_LOCKED,
+          message: 'Fee tariffs for archived academic sessions are read-only.',
+          httpStatus: 409,
+        });
+      }
+
+      // PAY-21: Updating a fee structure increments version & updates future template ONLY; never rewrites issued student_fees
       const updated = await client.query(
         `UPDATE public.fee_structures
          SET amount_paise = $3,
@@ -978,9 +1025,6 @@ export async function upsertFeeStructure(params: {
          RETURNING *`,
         [params.structureId, params.actor.schoolId, params.amountPaise, params.dueDate, params.isActive ?? null]
       );
-      if (updated.rowCount === 0) {
-        throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Fee structure not found.', httpStatus: 404 });
-      }
       await writeAuditLog(client, {
         schoolId: params.actor.schoolId,
         actorId: params.actor.userId,
@@ -999,6 +1043,21 @@ export async function upsertFeeStructure(params: {
         code: ERROR_CODES.VALIDATION_FAILED,
         message: 'academicSessionId, classOfferingId, and feeCategoryId are required when creating a fee structure.',
         httpStatus: 400,
+      });
+    }
+
+    const sessRes = await client.query<{ status: string }>(
+      `SELECT status FROM public.academic_sessions WHERE id = $1 AND school_id = $2 LIMIT 1`,
+      [params.academicSessionId, params.actor.schoolId]
+    );
+    if (!sessRes.rows[0]) {
+      throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Academic session not found.', httpStatus: 404 });
+    }
+    if (sessRes.rows[0].status === 'archived') {
+      throw new DomainError({
+        code: ERROR_CODES.SESSION_LOCKED,
+        message: 'Fee tariffs cannot be created in an archived academic session.',
+        httpStatus: 409,
       });
     }
 
@@ -1034,6 +1093,127 @@ export async function upsertFeeStructure(params: {
   });
 }
 
+export function isStructureCompatibleWithPeriod(frequency: string, periodKey: string): boolean {
+  const norm = periodKey.trim().toUpperCase();
+  const isOneTimePeriod = norm === 'ADMISSION' || norm === 'ONE-TIME' || norm === 'ONE_TIME' || norm === 'INITIAL-DUE';
+  const isAnnualPeriod = norm === 'ANNUAL' || norm === 'YEARLY';
+  const isTermPeriod = /^(TERM|QUARTER|Q)[-_]?\d*$/.test(norm) || norm.includes('EXAM');
+  const isMonthlyPeriod = /^\d{4}-\d{2}$/.test(norm) || Boolean(cleanMonthName(periodKey));
+
+  if (frequency === 'one_time') return isOneTimePeriod;
+  if (frequency === 'annual') return isAnnualPeriod;
+  if (frequency === 'quarterly' || frequency === 'term') return isTermPeriod;
+  if (frequency === 'monthly') return isMonthlyPeriod || (!isOneTimePeriod && !isAnnualPeriod && !isTermPeriod);
+  return true;
+}
+
+export function normalizePeriodKeyForSession(sessionName: string, rawPeriodOrMonth: string): {
+  periodKey: string;
+  monthLabel: string;
+} {
+  const trimmed = rawPeriodOrMonth.trim();
+  const isoMonthMatch = trimmed.match(/^(\d{4})-(\d{2})$/);
+  if (isoMonthMatch) {
+    const monthNum = Number(isoMonthMatch[2]);
+    const months = getAcademicMonthsForSession(sessionName);
+    const matched = months.find((m) => m.monthIndex === monthNum);
+    return {
+      periodKey: trimmed,
+      monthLabel: matched?.label || trimmed,
+    };
+  }
+  const cleanMonth = cleanMonthName(trimmed);
+  if (cleanMonth) {
+    const year = getCalendarYearForAcademicMonth(sessionName, cleanMonth);
+    const monthNum = getMonthNumber(cleanMonth);
+    return {
+      periodKey: `${year}-${String(monthNum).padStart(2, '0')}`,
+      monthLabel: `${cleanMonth} ${year}`,
+    };
+  }
+  return {
+    periodKey: trimmed.toUpperCase(),
+    monthLabel: trimmed,
+  };
+}
+
+/**
+ * Generates idempotent initial ('one_time' / 'annual') fee charges for newly
+ * admitted or direct-enrolled students across online approvals, direct admissions,
+ * and bulk imports without prematurely billing monthly tuition as INITIAL-DUE.
+ */
+export async function generateInitialEnrollmentFeesTx(
+  client: PoolClient,
+  params: {
+    schoolId: string;
+    academicSessionId: string;
+    classOfferingId: string;
+    enrollmentId: string;
+    studentId: string;
+  }
+): Promise<number> {
+  const structures = await client.query<{
+    id: string;
+    fee_category_id: string;
+    amount_paise: string;
+    due_date: string;
+    frequency: string;
+    cat_name: string;
+  }>(
+    `SELECT fs.id, fs.fee_category_id, fs.amount_paise::text, fs.due_date::text, fs.frequency, fc.name AS cat_name
+     FROM public.fee_structures fs
+     JOIN public.fee_categories fc ON fc.id = fs.fee_category_id
+     WHERE fs.school_id = $1
+       AND fs.academic_session_id = $2
+       AND fs.class_offering_id = $3
+       AND fs.is_active = true
+       AND fs.frequency IN ('one_time', 'annual')`,
+    [params.schoolId, params.academicSessionId, params.classOfferingId]
+  );
+
+  let created = 0;
+  for (const fs of structures.rows) {
+    const amount = Number(fs.amount_paise);
+    if (amount <= 0) continue;
+
+    if (fs.frequency === 'one_time') {
+      const priorOneTime = await client.query<{ id: string }>(
+        `SELECT id FROM public.student_fees
+         WHERE school_id = $1 AND student_id = $2 AND fee_category_id = $3 AND status <> 'cancelled'
+         LIMIT 1`,
+        [params.schoolId, params.studentId, fs.fee_category_id]
+      );
+      if ((priorOneTime.rowCount ?? 0) > 0) continue;
+    }
+
+    const periodKey = fs.frequency === 'one_time' ? 'ADMISSION' : 'ANNUAL';
+    const monthLabel = fs.frequency === 'one_time' ? 'Admission Charge' : 'Annual Charge';
+    const ins = await client.query(
+      `INSERT INTO public.student_fees (
+         school_id, student_id, enrollment_id, academic_session_id, fee_structure_id, fee_category_id,
+         period_key, month_label, description_snapshot, amount_paise, status, due_date
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'due', $11::date)
+       ON CONFLICT (school_id, enrollment_id, fee_category_id, period_key) DO NOTHING
+       RETURNING id`,
+      [
+        params.schoolId,
+        params.studentId,
+        params.enrollmentId,
+        params.academicSessionId,
+        fs.id,
+        fs.fee_category_id,
+        periodKey,
+        monthLabel,
+        `${fs.cat_name} — ${monthLabel}`,
+        amount,
+        fs.due_date,
+      ]
+    );
+    if ((ins.rowCount ?? 0) > 0) created++;
+  }
+  return created;
+}
+
 export async function generateStudentFeesFromStructure(params: {
   actor: AuthenticatedActor;
   academicSessionId: string;
@@ -1048,6 +1228,26 @@ export async function generateStudentFeesFromStructure(params: {
   requirePermission(params.actor, 'finance.manage');
 
   return withTransaction(async (client) => {
+    const sessRes = await client.query<{ name: string; status: string }>(
+      `SELECT name, status FROM public.academic_sessions WHERE id = $1 AND school_id = $2 LIMIT 1`,
+      [params.academicSessionId, params.actor.schoolId]
+    );
+    const sess = sessRes.rows[0];
+    if (!sess) {
+      throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Academic session not found.', httpStatus: 404 });
+    }
+    if (sess.status === 'archived') {
+      throw new DomainError({
+        code: ERROR_CODES.SESSION_LOCKED,
+        message: 'Cannot generate fee charges in an archived academic session.',
+        httpStatus: 409,
+      });
+    }
+
+    const normalized = normalizePeriodKeyForSession(sess.name, params.periodKey);
+    const finalPeriodKey = normalized.periodKey;
+    const finalLabel = params.monthLabel?.trim() || normalized.monthLabel;
+
     const claim = await claimIdempotencyKey(client, {
       schoolId: params.actor.schoolId,
       actorId: params.actor.userId,
@@ -1057,7 +1257,7 @@ export async function generateStudentFeesFromStructure(params: {
         academicSessionId: params.academicSessionId,
         classOfferingId: params.classOfferingId ?? null,
         feeStructureId: params.feeStructureId ?? null,
-        periodKey: params.periodKey,
+        periodKey: finalPeriodKey,
       },
     });
     if (!claim.claimed && claim.replayResponse) {
@@ -1070,9 +1270,11 @@ export async function generateStudentFeesFromStructure(params: {
       fee_category_id: string;
       category_name: string;
       amount_paise: string;
+      frequency: string;
       due_date: string;
     }>(
-      `SELECT fs.id, fs.class_offering_id, fs.fee_category_id, fc.name AS category_name, fs.amount_paise::text, fs.due_date::text
+      `SELECT fs.id, fs.class_offering_id, fs.fee_category_id, fc.name AS category_name,
+              fs.amount_paise::text, fs.frequency, fs.due_date::text
        FROM public.fee_structures fs
        JOIN public.fee_categories fc ON fc.id = fs.fee_category_id
        WHERE fs.school_id = $1
@@ -1100,6 +1302,10 @@ export async function generateStudentFeesFromStructure(params: {
     let skippedCount = 0;
 
     for (const fs of structsRes.rows) {
+      if (!params.feeStructureId && !isStructureCompatibleWithPeriod(fs.frequency, finalPeriodKey)) {
+        continue;
+      }
+
       const enrollments = await client.query<{ id: string; student_id: string }>(
         `SELECT id, student_id FROM public.student_enrollments
          WHERE school_id = $1 AND academic_session_id = $2 AND class_offering_id = $3 AND status IN ('active', 'prepared')`,
@@ -1107,8 +1313,31 @@ export async function generateStudentFeesFromStructure(params: {
       );
 
       for (const enr of enrollments.rows) {
-        const label = params.monthLabel?.trim() || params.periodKey.trim();
-        const desc = `${fs.category_name} — ${label}`;
+        if (fs.frequency === 'one_time') {
+          const priorOneTime = await client.query<{ id: string }>(
+            `SELECT id FROM public.student_fees
+             WHERE school_id = $1 AND student_id = $2 AND fee_category_id = $3 AND status <> 'cancelled'
+             LIMIT 1`,
+            [params.actor.schoolId, enr.student_id, fs.fee_category_id]
+          );
+          if ((priorOneTime.rowCount ?? 0) > 0) {
+            skippedCount++;
+            continue;
+          }
+        } else if (fs.frequency === 'annual') {
+          const priorAnnual = await client.query<{ id: string }>(
+            `SELECT id FROM public.student_fees
+             WHERE school_id = $1 AND enrollment_id = $2 AND fee_category_id = $3 AND status <> 'cancelled'
+             LIMIT 1`,
+            [params.actor.schoolId, enr.id, fs.fee_category_id]
+          );
+          if ((priorAnnual.rowCount ?? 0) > 0) {
+            skippedCount++;
+            continue;
+          }
+        }
+
+        const desc = `${fs.category_name} — ${finalLabel}`;
         const ins = await client.query(
           `INSERT INTO public.student_fees (
              school_id, student_id, enrollment_id, academic_session_id, fee_structure_id, fee_category_id,
@@ -1123,8 +1352,8 @@ export async function generateStudentFeesFromStructure(params: {
             params.academicSessionId,
             fs.id,
             fs.fee_category_id,
-            params.periodKey.trim(),
-            label,
+            finalPeriodKey,
+            finalLabel,
             desc,
             Number(fs.amount_paise),
             params.dueDate || fs.due_date,
@@ -1135,7 +1364,7 @@ export async function generateStudentFeesFromStructure(params: {
       }
     }
 
-    const result = { generatedCount, skippedCount, periodKey: params.periodKey };
+    const result = { generatedCount, skippedCount, periodKey: finalPeriodKey, monthLabel: finalLabel };
     await writeAuditLog(client, {
       schoolId: params.actor.schoolId,
       actorId: params.actor.userId,
@@ -1258,7 +1487,7 @@ export async function listCashClosings(actor: AuthenticatedActor, closingDate?: 
     ),
     dbQuery<{ cash_collected_paise: string; cash_refunded_paise: string }>(
       `SELECT
-         COALESCE((SELECT SUM(amount_paise) FROM public.fee_payments WHERE school_id = $1 AND method = 'cash' AND collection_date = $2::date), 0)::text AS cash_collected_paise,
+         COALESCE((SELECT SUM(amount_paise) FROM public.fee_payments WHERE school_id = $1 AND method = 'cash' AND status IN ('posted', 'partially_refunded', 'refunded') AND collection_date = $2::date), 0)::text AS cash_collected_paise,
          COALESCE((SELECT SUM(amount_paise) FROM public.refunds WHERE school_id = $1 AND method = 'cash' AND status = 'confirmed' AND confirmed_at::date = $2::date), 0)::text AS cash_refunded_paise`,
       [actor.schoolId, targetDate]
     ),
@@ -1300,7 +1529,7 @@ export async function recordCashClosing(params: {
 
     const agg = await client.query<{ cash_collected_paise: string; cash_refunded_paise: string }>(
       `SELECT
-         COALESCE((SELECT SUM(amount_paise) FROM public.fee_payments WHERE school_id = $1 AND method = 'cash' AND collection_date = $2::date), 0)::text AS cash_collected_paise,
+         COALESCE((SELECT SUM(amount_paise) FROM public.fee_payments WHERE school_id = $1 AND method = 'cash' AND status IN ('posted', 'partially_refunded', 'refunded') AND collection_date = $2::date), 0)::text AS cash_collected_paise,
          COALESCE((SELECT SUM(amount_paise) FROM public.refunds WHERE school_id = $1 AND method = 'cash' AND status = 'confirmed' AND confirmed_at::date = $2::date), 0)::text AS cash_refunded_paise`,
       [params.actor.schoolId, params.closingDate]
     );
@@ -1429,23 +1658,44 @@ export async function reconcileStaleUpiPaymentsJob(schoolIdFilter?: string) {
 
   let postedRecovered = 0;
   let expiredReleased = 0;
+  let uncertainSkipped = 0;
 
   for (const intent of staleIntents.rows) {
     let recoveredPayment: { id: string; order_id: string | null } | null = null;
+    let hasAuthorizedPendingCapture = false;
+    let providerLookupConfirmedEmpty = false;
+    let providerLookupFailed = false;
 
-    if (intent.provider_order_id && isRazorpayConfigured()) {
-      const payments = await fetchRazorpayOrderPayments(intent.provider_order_id).catch(() => []);
-      const validCap = payments.find(
-        (p) =>
-          p.captured &&
-          p.status === 'captured' &&
-          p.currency === 'INR' &&
-          p.method === 'upi' &&
-          p.amount === Number(intent.amount_paise)
-      );
-      if (validCap) {
-        recoveredPayment = { id: validCap.id, order_id: validCap.order_id };
+    if (intent.provider_order_id) {
+      if (!isRazorpayConfigured()) {
+        // Cannot verify gateway status without Razorpay credentials; keep reservation protected as uncertain
+        providerLookupFailed = true;
+      } else {
+        try {
+          const payments = await fetchRazorpayOrderPayments(intent.provider_order_id);
+          const validCap = payments.find(
+            (p) =>
+              p.captured &&
+              p.status === 'captured' &&
+              p.currency === 'INR' &&
+              p.method === 'upi' &&
+              p.amount === Number(intent.amount_paise)
+          );
+          if (validCap) {
+            recoveredPayment = { id: validCap.id, order_id: validCap.order_id };
+          } else if (payments.some((p) => p.status === 'authorized' && !p.captured)) {
+            hasAuthorizedPendingCapture = true;
+          } else {
+            providerLookupConfirmedEmpty = true;
+          }
+        } catch {
+          providerLookupFailed = true;
+        }
       }
+    } else if (intent.environment === 'test') {
+      providerLookupConfirmedEmpty = true;
+    } else {
+      providerLookupFailed = true;
     }
 
     if (recoveredPayment) {
@@ -1477,7 +1727,15 @@ export async function reconcileStaleUpiPaymentsJob(schoolIdFilter?: string) {
         { retrySerialization: true }
       );
       postedRecovered++;
-    } else if (new Date(intent.reservation_expires_at).getTime() <= Date.now()) {
+    } else if (providerLookupFailed || hasAuthorizedPendingCapture) {
+      // Never expire/release reserved balance when provider lookup errored or payment is authorized pending capture
+      await dbQuery(
+        `UPDATE public.payment_intents SET status = 'uncertain', updated_at = now()
+         WHERE id = $1 AND status IN ('order_pending', 'checkout_pending')`,
+        [intent.id]
+      );
+      uncertainSkipped++;
+    } else if (providerLookupConfirmedEmpty && new Date(intent.reservation_expires_at).getTime() <= Date.now()) {
       await withTransaction(async (client) => {
         const locked = await client.query<{ status: string }>(
           `SELECT status FROM public.payment_intents WHERE id = $1 FOR UPDATE`,
@@ -1502,8 +1760,385 @@ export async function reconcileStaleUpiPaymentsJob(schoolIdFilter?: string) {
   await dbQuery(
     `INSERT INTO public.job_runs (job_name, status, details_json, finished_at)
      VALUES ('finance.reconcile_payments', 'succeeded', $1::jsonb, now())`,
-    [JSON.stringify({ checked: staleIntents.rowCount ?? 0, postedRecovered, expiredReleased })]
+    [JSON.stringify({ checked: staleIntents.rowCount ?? 0, postedRecovered, expiredReleased, uncertainSkipped })]
   );
 
-  return { checked: staleIntents.rowCount ?? 0, postedRecovered, expiredReleased };
+  return { checked: staleIntents.rowCount ?? 0, postedRecovered, expiredReleased, uncertainSkipped };
+}
+
+export async function getFeeStatsSummary(params: {
+  actor: AuthenticatedActor;
+  academicSessionId?: string;
+  month?: string;
+  classId?: string;
+  classOfferingId?: string;
+  sectionId?: string;
+}) {
+  requirePermission(params.actor, 'finance.read');
+
+  const sessRes = await dbQuery<{ id: string; name: string; status: string }>(
+    params.academicSessionId
+      ? `SELECT id, name, status FROM public.academic_sessions WHERE school_id = $1 AND id = $2 LIMIT 1`
+      : `SELECT id, name, status FROM public.academic_sessions WHERE school_id = $1 AND is_default = true LIMIT 1`,
+    params.academicSessionId ? [params.actor.schoolId, params.academicSessionId] : [params.actor.schoolId]
+  );
+  const sess = sessRes.rows[0];
+  const fallbackSession = parseAcademicSession(sess?.name);
+  const defaultMonthInfo = getDefaultAcademicMonth(fallbackSession);
+
+  if (!sess) {
+    return {
+      academicSessionId: null,
+      academicSessionName: fallbackSession.sessionName,
+      academicSessionStatus: null,
+      currentMonth: defaultMonthInfo.month,
+      currentMonthLabel: defaultMonthInfo.label,
+      currentYear: defaultMonthInfo.year,
+      expectedCollection: 0,
+      totalPaid: 0,
+      totalDue: 0,
+      collectionRate: 0,
+      paidCount: 0,
+      dueCount: 0,
+      expectedPaise: 0,
+      paidPaise: 0,
+      duePaise: 0,
+    };
+  }
+
+  const conditions = ['sf.school_id = $1', 'sf.academic_session_id = $2', "sf.status NOT IN ('cancelled', 'waived')"];
+  const values: unknown[] = [params.actor.schoolId, sess.id];
+  let idx = 3;
+
+  let displayMonth = defaultMonthInfo;
+  if (params.month && params.month.toLowerCase() !== 'all') {
+    const clean = cleanMonthName(params.month);
+    const norm = normalizePeriodKeyForSession(sess.name, params.month);
+    if (clean) {
+      displayMonth = {
+        month: clean,
+        year: getCalendarYearForAcademicMonth(sess.name, clean),
+        label: norm.monthLabel,
+        monthIndex: getMonthNumber(clean),
+      };
+    }
+    conditions.push(`(upper(sf.period_key) = upper($${idx}) OR sf.month_label ILIKE $${idx + 1})`);
+    values.push(norm.periodKey, `%${clean || params.month}%`);
+    idx += 2;
+  }
+
+  if (params.classOfferingId) {
+    conditions.push(`se.class_offering_id = $${idx++}`);
+    values.push(params.classOfferingId);
+  } else if (params.classId) {
+    conditions.push(`co.class_id = $${idx++}`);
+    values.push(params.classId);
+  }
+  if (params.sectionId) {
+    conditions.push(`se.section_id = $${idx++}`);
+    values.push(params.sectionId);
+  }
+
+  const aggRes = await dbQuery<{
+    expected_paise: string;
+    paid_paise: string;
+    paid_count: string;
+    due_count: string;
+  }>(
+    `SELECT
+       COALESCE(SUM(sf.amount_paise - sf.discount_paise), 0)::text AS expected_paise,
+       COALESCE(SUM(sf.paid_paise), 0)::text AS paid_paise,
+       COUNT(*) FILTER (WHERE sf.status = 'paid')::text AS paid_count,
+       COUNT(DISTINCT sf.student_id) FILTER (WHERE (sf.amount_paise - sf.discount_paise - sf.paid_paise) > 0 AND sf.status IN ('due', 'partial'))::text AS due_count
+     FROM public.student_fees sf
+     JOIN public.student_enrollments se ON se.id = sf.enrollment_id
+     JOIN public.class_offerings co ON co.id = se.class_offering_id
+     WHERE ${conditions.join(' AND ')}`,
+    values
+  );
+
+  const row = aggRes.rows[0]!;
+  const expectedPaise = Number(row.expected_paise);
+  const paidPaise = Number(row.paid_paise);
+  const duePaise = Math.max(0, expectedPaise - paidPaise);
+  const collectionRate = expectedPaise > 0 ? Math.round((paidPaise / expectedPaise) * 100) : 0;
+
+  return {
+    academicSessionId: sess.id,
+    academicSessionName: sess.name,
+    academicSessionStatus: sess.status,
+    currentMonth: displayMonth.month,
+    currentMonthLabel: displayMonth.label,
+    currentYear: displayMonth.year,
+    expectedCollection: paiseToRupees(expectedPaise),
+    totalPaid: paiseToRupees(paidPaise),
+    totalDue: paiseToRupees(duePaise),
+    collectionRate,
+    paidCount: Number(row.paid_count),
+    dueCount: Number(row.due_count),
+    expectedPaise,
+    paidPaise,
+    duePaise,
+  };
+}
+
+export async function getMonthlyFeesMatrix(params: {
+  actor: AuthenticatedActor;
+  academicSessionId?: string;
+  classId?: string;
+  classOfferingId?: string;
+  search?: string;
+  page?: number;
+  limit?: number;
+}) {
+  requirePermission(params.actor, 'finance.read');
+
+  const sessRes = await dbQuery<{ id: string; name: string }>(
+    params.academicSessionId
+      ? `SELECT id, name FROM public.academic_sessions WHERE school_id = $1 AND id = $2 LIMIT 1`
+      : `SELECT id, name FROM public.academic_sessions WHERE school_id = $1 AND is_default = true LIMIT 1`,
+    params.academicSessionId ? [params.actor.schoolId, params.academicSessionId] : [params.actor.schoolId]
+  );
+  const sess = sessRes.rows[0];
+  if (!sess) {
+    return { items: [], meta: { page: 1, limit: 50, total: 0, totalPages: 1 } };
+  }
+
+  const page = Math.max(1, params.page ?? 1);
+  const limit = Math.min(100, Math.max(1, params.limit ?? 50));
+  const offset = (page - 1) * limit;
+
+  const conditions = [
+    'se.school_id = $1',
+    'se.academic_session_id = $2',
+    "se.status IN ('active', 'prepared', 'completed', 'retained', 'graduated')",
+  ];
+  const values: unknown[] = [params.actor.schoolId, sess.id];
+  let idx = 3;
+
+  if (params.classOfferingId) {
+    conditions.push(`se.class_offering_id = $${idx++}`);
+    values.push(params.classOfferingId);
+  } else if (params.classId) {
+    conditions.push(`co.class_id = $${idx++}`);
+    values.push(params.classId);
+  }
+  if (params.search && params.search.trim()) {
+    conditions.push(
+      `(st.admission_number ILIKE $${idx} OR st.first_name ILIKE $${idx} OR st.last_name ILIKE $${idx})`
+    );
+    values.push(`%${params.search.trim()}%`);
+    idx++;
+  }
+
+  const whereSql = conditions.join(' AND ');
+  const [countRes, enrRes] = await Promise.all([
+    dbQuery<{ total: string }>(
+      `SELECT count(*)::text AS total
+       FROM public.student_enrollments se
+       JOIN public.students st ON st.id = se.student_id
+       JOIN public.class_offerings co ON co.id = se.class_offering_id
+       WHERE ${whereSql}`,
+      values
+    ),
+    dbQuery<{
+      enrollment_id: string;
+      student_id: string;
+      admission_number: string;
+      first_name: string;
+      last_name: string;
+      class_name: string;
+      section_name: string;
+    }>(
+      `SELECT se.id AS enrollment_id, se.student_id, st.admission_number, st.first_name, st.last_name,
+              c.name AS class_name, sec.name AS section_name
+       FROM public.student_enrollments se
+       JOIN public.students st ON st.id = se.student_id
+       JOIN public.class_offerings co ON co.id = se.class_offering_id
+       JOIN public.classes c ON c.id = co.class_id
+       JOIN public.sections sec ON sec.id = se.section_id
+       WHERE ${whereSql}
+       ORDER BY c.display_order ASC, sec.name ASC, st.first_name ASC
+       LIMIT $${idx++} OFFSET $${idx++}`,
+      [...values, limit, offset]
+    ),
+  ]);
+
+  const enrollmentIds = enrRes.rows.map((r) => r.enrollment_id);
+  const feeRowsRes =
+    enrollmentIds.length > 0
+      ? await dbQuery<{
+          enrollment_id: string;
+          period_key: string;
+          month_label: string | null;
+          amount_paise: string;
+          discount_paise: string;
+          paid_paise: string;
+          status: string;
+          receipt_number: string | null;
+        }>(
+          `SELECT sf.enrollment_id, sf.period_key, sf.month_label,
+                  sf.amount_paise::text, sf.discount_paise::text, sf.paid_paise::text, sf.status,
+                  (SELECT r.receipt_number
+                   FROM public.payment_allocations pa
+                   JOIN public.fee_payments fp ON fp.id = pa.payment_id
+                   LEFT JOIN public.receipts r ON r.payment_id = fp.id
+                   WHERE pa.student_fee_id = sf.id AND pa.is_reversal = false
+                   ORDER BY pa.posted_at DESC LIMIT 1) AS receipt_number
+           FROM public.student_fees sf
+           WHERE sf.school_id = $1 AND sf.academic_session_id = $2
+             AND sf.enrollment_id = ANY($3::uuid[])
+             AND sf.status <> 'cancelled'`,
+          [params.actor.schoolId, sess.id, enrollmentIds]
+        )
+      : { rows: [] };
+
+  const feesByEnrollment = new Map<string, typeof feeRowsRes.rows>();
+  for (const f of feeRowsRes.rows) {
+    const list = feesByEnrollment.get(f.enrollment_id) ?? [];
+    list.push(f);
+    feesByEnrollment.set(f.enrollment_id, list);
+  }
+
+  const sessionMonths = getAcademicMonthsForSession(sess.name);
+  const items = enrRes.rows.map((enr) => {
+    const studentFees = feesByEnrollment.get(enr.enrollment_id) ?? [];
+    let totalDuePaise = 0;
+    let totalPaidPaise = 0;
+    for (const f of studentFees) {
+      if (f.status === 'waived') continue;
+      totalDuePaise += Math.max(0, Number(f.amount_paise) - Number(f.discount_paise));
+      totalPaidPaise += Number(f.paid_paise);
+    }
+
+    const months = sessionMonths.map((m) => {
+      const periodKey = `${m.year}-${String(m.monthIndex).padStart(2, '0')}`;
+      const matches = studentFees.filter(
+        (f) =>
+          f.period_key === periodKey ||
+          (f.month_label &&
+            (f.month_label.toLowerCase() === m.label.toLowerCase() ||
+              f.month_label.toLowerCase() === m.month.toLowerCase()))
+      );
+      if (matches.length === 0) {
+        return { month: m.label, status: 'due', requiredFee: 0, receiptNumber: null };
+      }
+      let mNetPaise = 0;
+      let mPaidPaise = 0;
+      let receiptNumber: string | null = null;
+      let allWaived = true;
+      for (const f of matches) {
+        if (f.status !== 'waived') allWaived = false;
+        mNetPaise += Math.max(0, Number(f.amount_paise) - Number(f.discount_paise));
+        mPaidPaise += Number(f.paid_paise);
+        if (f.receipt_number) receiptNumber = f.receipt_number;
+      }
+      const status = allWaived
+        ? 'waived'
+        : mNetPaise > 0 && mPaidPaise >= mNetPaise
+        ? 'paid'
+        : mPaidPaise > 0
+        ? 'partial'
+        : 'due';
+      return {
+        month: m.label,
+        status,
+        requiredFee: paiseToRupees(mNetPaise),
+        receiptNumber,
+      };
+    });
+
+    const totalDue = paiseToRupees(totalDuePaise);
+    const totalPaid = paiseToRupees(totalPaidPaise);
+    return {
+      student: {
+        id: enr.student_id,
+        firstName: enr.first_name,
+        lastName: enr.last_name,
+        admissionNumber: enr.admission_number,
+        className: `${enr.class_name} - ${enr.section_name}`,
+      },
+      months,
+      totalDue,
+      totalPaid,
+      outstanding: paiseToRupees(Math.max(0, totalDuePaise - totalPaidPaise)),
+    };
+  });
+
+  const total = Number(countRes.rows[0]?.total ?? 0);
+  return {
+    items,
+    meta: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+  };
+}
+
+export async function getClassCollectionSummary(params: {
+  actor: AuthenticatedActor;
+  academicSessionId?: string;
+  month?: string;
+}) {
+  requirePermission(params.actor, 'finance.read');
+
+  const sessRes = await dbQuery<{ id: string; name: string }>(
+    params.academicSessionId
+      ? `SELECT id, name FROM public.academic_sessions WHERE school_id = $1 AND id = $2 LIMIT 1`
+      : `SELECT id, name FROM public.academic_sessions WHERE school_id = $1 AND is_default = true LIMIT 1`,
+    params.academicSessionId ? [params.actor.schoolId, params.academicSessionId] : [params.actor.schoolId]
+  );
+  const sess = sessRes.rows[0];
+  if (!sess) return [];
+
+  const conditions = ['co.school_id = $1', 'co.academic_session_id = $2'];
+  const values: unknown[] = [params.actor.schoolId, sess.id];
+  let monthJoinClause = '';
+
+  if (params.month && params.month.toLowerCase() !== 'all') {
+    const clean = cleanMonthName(params.month);
+    const norm = normalizePeriodKeyForSession(sess.name, params.month);
+    monthJoinClause = `AND (upper(sf.period_key) = upper($3) OR sf.month_label ILIKE $4)`;
+    values.push(norm.periodKey, `%${clean || params.month}%`);
+  }
+
+  const res = await dbQuery<{
+    class_id: string;
+    class_offering_id: string;
+    class_name: string;
+    stream_name: string | null;
+    expected_paise: string;
+    paid_paise: string;
+    paid_count: string;
+    due_count: string;
+  }>(
+    `SELECT c.id AS class_id, co.id AS class_offering_id, c.name AS class_name, str.name AS stream_name,
+            COALESCE(SUM(CASE WHEN sf.id IS NOT NULL AND sf.status NOT IN ('cancelled', 'waived') THEN (sf.amount_paise - sf.discount_paise) ELSE 0 END), 0)::text AS expected_paise,
+            COALESCE(SUM(CASE WHEN sf.id IS NOT NULL AND sf.status NOT IN ('cancelled', 'waived') THEN sf.paid_paise ELSE 0 END), 0)::text AS paid_paise,
+            COUNT(sf.id) FILTER (WHERE sf.status = 'paid')::text AS paid_count,
+            COUNT(sf.id) FILTER (WHERE sf.status IN ('due', 'partial') AND (sf.amount_paise - sf.discount_paise - sf.paid_paise) > 0)::text AS due_count
+     FROM public.class_offerings co
+     JOIN public.classes c ON c.id = co.class_id
+     LEFT JOIN public.streams str ON str.id = co.stream_id
+     LEFT JOIN public.student_enrollments se ON se.class_offering_id = co.id AND se.school_id = co.school_id
+     LEFT JOIN public.student_fees sf ON sf.enrollment_id = se.id AND sf.school_id = co.school_id ${monthJoinClause}
+     WHERE ${conditions.join(' AND ')}
+     GROUP BY c.id, co.id, c.name, c.display_order, str.name
+     ORDER BY c.display_order ASC, str.name ASC`,
+    values
+  );
+
+  return res.rows.map((r) => {
+    const expectedPaise = Number(r.expected_paise);
+    const paidPaise = Number(r.paid_paise);
+    const duePaise = Math.max(0, expectedPaise - paidPaise);
+    return {
+      classId: r.class_id,
+      classOfferingId: r.class_offering_id,
+      className: r.stream_name && r.stream_name !== 'General' ? `${r.class_name} (${r.stream_name})` : r.class_name,
+      expected: paiseToRupees(expectedPaise),
+      paid: paiseToRupees(paidPaise),
+      due: paiseToRupees(duePaise),
+      paidCount: Number(r.paid_count),
+      dueCount: Number(r.due_count),
+      collectionRate: expectedPaise > 0 ? Math.round((paidPaise / expectedPaise) * 100) : 0,
+    };
+  });
 }

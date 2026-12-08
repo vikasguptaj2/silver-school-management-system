@@ -3,7 +3,10 @@ import { z } from 'zod';
 import { ERROR_CODES } from '@sdicusasa/shared';
 import { requireActor, requirePermission } from '@/server/auth/guards';
 import { camelizeRows, dbQuery, withTransaction, writeAuditLog } from '@/server/db/pool';
-import { provisionAuthProfileIfNeeded } from '@/server/modules/admissions/admissions.service';
+import { resolveSessionYearCode } from '@/server/modules/academics/session-year';
+import { provisionEnrolledStudentAccount } from '@/server/modules/admissions/admissions.service';
+import { generateInitialEnrollmentFeesTx } from '@/server/modules/finance/finance.service';
+import { assertSectionCapacityAvailable } from '@/server/modules/promotion/promotion.service';
 import { listScopedStudents } from '@/server/modules/students/students.service';
 import { DomainError, getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
@@ -73,17 +76,34 @@ export async function POST(req: NextRequest) {
     }
 
     const created = await withTransaction(async (client) => {
+      const validatedSection = await assertSectionCapacityAvailable(client, {
+        schoolId: actor.schoolId,
+        sectionId: body.sectionId,
+        rollNumber: body.rollNumber ?? null,
+      });
+      if (validatedSection.academic_session_id !== body.academicSessionId) {
+        throw new DomainError({
+          code: ERROR_CODES.VALIDATION_FAILED,
+          message: 'Section does not belong to the chosen academic session.',
+          httpStatus: 400,
+        });
+      }
+
+      const yearCode = await resolveSessionYearCode(actor.schoolId, {
+        academicSessionId: body.academicSessionId,
+        client,
+      });
       const seq = await client.query<{ val: string }>(
-        `SELECT public.app_next_sequence_number($1, 'student_adm_no', 'ADM-2026-') AS val`,
-        [actor.schoolId]
+        `SELECT public.app_next_sequence_number($1, 'student_adm_no', $2) AS val`,
+        [actor.schoolId, `ADM-${yearCode}-`]
       );
       const admNo = seq.rows[0]!.val;
 
       const stuRes = await client.query<{ id: string }>(
         `INSERT INTO public.students (
            school_id, admission_number, first_name, middle_name, last_name, date_of_birth, gender,
-           initial_admitted_at, contact_phone, address_line1, city, state, pincode
-         ) VALUES ($1, $2, $3, $4, $5, $6::date, $7, CURRENT_DATE, $8, $9, $10, $11, $12)
+           initial_admitted_at, contact_phone, address_line1, city, state, pincode, provisioning_status
+         ) VALUES ($1, $2, $3, $4, $5, $6::date, $7, CURRENT_DATE, $8, $9, $10, $11, $12, 'pending')
          RETURNING id`,
         [
           actor.schoolId,
@@ -115,6 +135,14 @@ export async function POST(req: NextRequest) {
         [actor.schoolId, enrRes.rows[0]!.id, offeringId, body.sectionId, actor.userId]
       );
 
+      await generateInitialEnrollmentFeesTx(client, {
+        schoolId: actor.schoolId,
+        academicSessionId: body.academicSessionId,
+        classOfferingId: offeringId,
+        enrollmentId: enrRes.rows[0]!.id,
+        studentId: stuRes.rows[0]!.id,
+      });
+
       await writeAuditLog(client, {
         schoolId: actor.schoolId,
         actorId: actor.userId,
@@ -129,22 +157,25 @@ export async function POST(req: NextRequest) {
       return { id: stuRes.rows[0]!.id, enrollmentId: enrRes.rows[0]!.id, admissionNumber: admNo };
     });
 
-    // Safe Auth provisioning after DB transaction
-    try {
-      const auth = await provisionAuthProfileIfNeeded({
-        schoolId: actor.schoolId,
-        email: `${created.admissionNumber.toLowerCase()}@student.${actor.schoolCode.toLowerCase()}.local`,
-        fullName: `${body.firstName} ${body.lastName}`,
-        phone: body.contactPhone,
-        role: 'student',
-        loginIdentifiers: [{ value: created.admissionNumber, type: 'admission_number' }],
-      });
-      await dbQuery(`UPDATE public.students SET profile_id = $2 WHERE id = $1`, [created.id, auth.userId]);
-    } catch {
-      // Provisioning can retry without rolling back persisted academic identity
-    }
+    // Recoverable Auth provisioning after DB transaction
+    const prov = await provisionEnrolledStudentAccount({
+      schoolId: actor.schoolId,
+      schoolCode: actor.schoolCode,
+      studentId: created.id,
+    });
 
-    return jsonOk(created, requestId, { status: 201 });
+    return jsonOk(
+      {
+        ...created,
+        provisioningStatus: prov.provisioningStatus,
+        provisioningError: prov.error ?? null,
+        provisioningMode: prov.provisioningMode ?? null,
+        activationLink: prov.activationLink ?? null,
+        temporaryPassword: prov.temporaryPassword ?? null,
+      },
+      requestId,
+      { status: 201 }
+    );
   } catch (err) {
     return toErrorResponse(err, requestId, { operation: 'students.create' });
   }

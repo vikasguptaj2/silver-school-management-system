@@ -5,6 +5,9 @@ import { useRouter } from 'next/navigation';
 import { PortalSidebar } from './PortalSidebar';
 import { PortalHeader } from './PortalHeader';
 import { useAuth } from '../../hooks/useAuth';
+import { useAcademicSession } from '../../hooks/useAcademicSession';
+import { AcademicContextHeader } from '../academic/AcademicContextHeader';
+import { AcademicSessionSelector } from '../academic/AcademicSessionSelector';
 import { ShieldAlert } from 'lucide-react';
 import { Button } from '../ui/Button';
 
@@ -13,6 +16,7 @@ export interface PortalLayoutProps {
   role: 'admin' | 'teacher' | 'student' | 'parent';
   title: string;
   subtitle?: string;
+  showSessionSelector?: boolean;
 }
 
 export function PortalLayout({
@@ -20,16 +24,25 @@ export function PortalLayout({
   role,
   title,
   subtitle,
+  showSessionSelector,
 }: PortalLayoutProps) {
   const { user, isAuthenticated, isLoading } = useAuth();
+  const { ensureSessionsLoaded } = useAcademicSession();
   const router = useRouter();
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
+  const shouldShowSessionSelector = showSessionSelector ?? (role === 'admin' || role === 'teacher');
 
   useEffect(() => {
     if (!isLoading && !isAuthenticated) {
       router.push('/login');
     }
   }, [isAuthenticated, isLoading, router]);
+
+  useEffect(() => {
+    if (!isLoading && isAuthenticated && shouldShowSessionSelector) {
+      void ensureSessionsLoaded();
+    }
+  }, [isAuthenticated, isLoading, shouldShowSessionSelector, ensureSessionsLoaded]);
 
   if (isLoading) {
     return (
@@ -121,10 +134,19 @@ export function PortalLayout({
             title={title}
             subtitle={subtitle}
             role={role}
+            showSessionSelector={shouldShowSessionSelector}
             onToggleSidebar={() => setIsMobileSidebarOpen((prev) => !prev)}
           />
         </div>
         <main className="flex-1 p-3.5 sm:p-6 md:p-8 max-w-7xl w-full mx-auto space-y-6 pb-24 print:p-0 print:m-0 print:max-w-full">
+          {shouldShowSessionSelector && (
+            <>
+              <div className="md:hidden no-print print:hidden">
+                <AcademicSessionSelector />
+              </div>
+              <AcademicContextHeader />
+            </>
+          )}
           {children}
         </main>
       </div>

@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import './globals.css';
 import { siteConfig } from '../config/site';
 import { WebsiteIntro } from '../components/public/WebsiteIntro';
+import { AcademicProvider } from '../contexts/AcademicContext';
 
 export const metadata: Metadata = {
   title: {
@@ -33,8 +34,10 @@ export default function RootLayout({
   return (
     <html lang="en" className="scroll-smooth" data-scroll-behavior="smooth">
       <body className="min-h-screen flex flex-col font-sans bg-slate-50 text-slate-900">
-        <WebsiteIntro />
-        {children}
+        <AcademicProvider>
+          <WebsiteIntro />
+          {children}
+        </AcademicProvider>
       </body>
     </html>
   );

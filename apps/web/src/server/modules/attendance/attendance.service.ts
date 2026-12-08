@@ -51,8 +51,11 @@ export async function bulkMarkSectionAttendance(params: {
   }
 
   return withTransaction(async (client) => {
-    const sessRes = await client.query<{ status: string }>(
-      `SELECT status FROM public.academic_sessions WHERE id = $1 AND school_id = $2 LIMIT 1`,
+    const sessRes = await client.query<{ status: string; start_date: string; end_date: string }>(
+      `SELECT status, start_date::text, end_date::text
+       FROM public.academic_sessions
+       WHERE id = $1 AND school_id = $2
+       LIMIT 1`,
       [params.academicSessionId, params.actor.schoolId]
     );
     const sess = sessRes.rows[0];
@@ -66,12 +69,48 @@ export async function bulkMarkSectionAttendance(params: {
         httpStatus: 409,
       });
     }
+    if (sess.status === 'draft') {
+      throw new DomainError({
+        code: ERROR_CODES.SESSION_LOCKED,
+        message: 'Cannot mark attendance for an unactivated draft academic session.',
+        httpStatus: 409,
+      });
+    }
+    if (params.date < sess.start_date || params.date > sess.end_date) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: `Attendance date ${params.date} is outside session dates (${sess.start_date} to ${sess.end_date}).`,
+        httpStatus: 422,
+      });
+    }
 
-    // Verify all enrollmentIds actually belong to the scoped section + session
+    const holidayRes = await client.query<{ name: string }>(
+      `SELECT name
+       FROM public.holidays
+       WHERE school_id = $1
+         AND academic_session_id = $2
+         AND is_restricted = false
+         AND $3::date BETWEEN start_date AND COALESCE(end_date, start_date)
+       LIMIT 1`,
+      [params.actor.schoolId, params.academicSessionId, params.date]
+    );
+    if (holidayRes.rows[0]) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: `Cannot mark attendance on declared school holiday (${holidayRes.rows[0].name}).`,
+        httpStatus: 422,
+      });
+    }
+
+    // Verify all enrollmentIds actually belong to the scoped active section + session
     const enrollmentIds = params.records.map((r) => r.enrollmentId);
     const validRes = await client.query<{ id: string }>(
       `SELECT id FROM public.student_enrollments
-       WHERE school_id = $1 AND academic_session_id = $2 AND section_id = $3 AND id = ANY($4::uuid[])`,
+       WHERE school_id = $1
+         AND academic_session_id = $2
+         AND section_id = $3
+         AND status IN ('active', 'completed', 'retained')
+         AND id = ANY($4::uuid[])`,
       [params.actor.schoolId, params.academicSessionId, params.sectionId, enrollmentIds]
     );
     const validSet = new Set(validRes.rows.map((r) => r.id));
@@ -338,10 +377,12 @@ export async function toggleAttendanceDateLock(params: {
       `UPDATE public.attendance att
        SET is_locked = $3, version = att.version + 1, updated_at = now()
        FROM public.student_enrollments se
+       JOIN public.academic_sessions sess ON sess.id = se.academic_session_id
        JOIN public.class_offerings co ON co.id = se.class_offering_id
        WHERE att.enrollment_id = se.id
          AND att.school_id = $1
          AND att.attendance_date = $2::date
+         AND sess.status <> 'archived'
          ${whereExtra}
        RETURNING att.id`,
       values
@@ -396,11 +437,13 @@ export async function applyAdminAttendanceCorrection(params: {
       remarks: string | null;
       is_locked: boolean;
       attendance_date: string;
+      session_status: string;
     }>(
-      `SELECT id, status, remarks, is_locked, attendance_date::text
-       FROM public.attendance
-       WHERE id = $1 AND school_id = $2
-       FOR UPDATE`,
+      `SELECT att.id, att.status, att.remarks, att.is_locked, att.attendance_date::text, sess.status AS session_status
+       FROM public.attendance att
+       JOIN public.academic_sessions sess ON sess.id = att.academic_session_id
+       WHERE att.id = $1 AND att.school_id = $2
+       FOR UPDATE OF att`,
       [params.attendanceId, params.actor.schoolId]
     );
 
@@ -410,6 +453,13 @@ export async function applyAdminAttendanceCorrection(params: {
         code: ERROR_CODES.RESOURCE_NOT_FOUND,
         message: 'Attendance record not found.',
         httpStatus: 404,
+      });
+    }
+    if (existing.session_status === 'archived') {
+      throw new DomainError({
+        code: ERROR_CODES.SESSION_LOCKED,
+        message: 'Archived academic session attendance cannot be corrected.',
+        httpStatus: 409,
       });
     }
 

@@ -14,7 +14,10 @@ import {
 } from '../../db/pool';
 import { createSupabaseAdminClient } from '../../integrations/supabase';
 import { DomainError } from '../../observability/http';
+import { extractSessionStartYear, resolveSessionYearCode } from '../academics/session-year';
 import { verifyAdmissionUploadToken } from '../media/media.service';
+import { generateInitialEnrollmentFeesTx } from '../finance/finance.service';
+import { assertSectionCapacityAvailable } from '../promotion/promotion.service';
 
 export interface SubmitAdmissionParams {
   schoolCode?: string;
@@ -79,17 +82,25 @@ export async function submitPublicAdmission(params: SubmitAdmissionParams) {
       `SELECT co.id
        FROM public.class_offerings co
        JOIN public.classes c ON c.id = co.class_id
+       LEFT JOIN public.streams st ON st.id = co.stream_id
        WHERE co.school_id = $1
          AND co.academic_session_id = $2
          AND co.status = 'active'
          AND (lower(c.name) = lower($3) OR lower(c.code) = lower($3))
+       ORDER BY
+         CASE
+           WHEN $4::text IS NOT NULL AND lower(COALESCE(st.name, 'General')) = lower($4::text) THEN 0
+           ELSE 1
+         END ASC,
+         co.created_at ASC
        LIMIT 1`,
-      [school.id, session.id, params.applyingForClass]
+      [school.id, session.id, params.applyingForClass, params.stream ?? null]
     );
 
+    const appYear = extractSessionStartYear(session.name);
     const appNoRes = await client.query<{ app_no: string }>(
       `SELECT public.app_next_sequence_number($1, 'admission', $2) AS app_no`,
-      [school.id, `APP-${session.name.slice(0, 4)}-`]
+      [school.id, `APP-${appYear}-`]
     );
     const applicationNumber = appNoRes.rows[0]!.app_no;
 
@@ -410,7 +421,13 @@ export async function provisionAuthProfileIfNeeded(params: {
   phone: string;
   role: 'student' | 'teacher' | 'guardian';
   loginIdentifiers: { value: string; type: 'email' | 'employee_code' | 'admission_number' | 'phone' | 'staff_code' }[];
-}) {
+}): Promise<{
+  userId: string;
+  createdNewAccount: boolean;
+  provisioningMode: 'recovery_link' | 'existing_linked' | 'local_temp_credential';
+  activationLink: string | null;
+  temporaryPassword: string | null;
+}> {
   const normalizedEmail = params.email.trim().toLowerCase();
   const tempPassword = crypto.randomBytes(12).toString('base64url');
 
@@ -421,8 +438,13 @@ export async function provisionAuthProfileIfNeeded(params: {
   );
 
   let userId = existingProfile.rows[0]?.id;
+  let createdNewAccount = false;
+  let provisioningMode: 'recovery_link' | 'existing_linked' | 'local_temp_credential' = 'existing_linked';
+  let activationLink: string | null = null;
+  let returnedTempPassword: string | null = null;
 
   if (!userId) {
+    createdNewAccount = true;
     const authMode = assertAuthRuntimeConfigured();
     if (authMode === 'supabase' && isSupabaseAuthConfigured()) {
       const admin = createSupabaseAdminClient();
@@ -439,6 +461,17 @@ export async function provisionAuthProfileIfNeeded(params: {
         throw new Error(error?.message || 'Auth user creation failed');
       }
       userId = data.user.id;
+      provisioningMode = 'recovery_link';
+
+      try {
+        const { data: linkData } = await admin.auth.admin.generateLink({
+          type: 'recovery',
+          email: normalizedEmail,
+        });
+        activationLink = linkData?.properties?.action_link ?? null;
+      } catch {
+        activationLink = null;
+      }
     } else {
       const authInsert = await dbQuery<{ id: string }>(
         `INSERT INTO auth.users (email, encrypted_password, raw_app_meta_data, raw_user_meta_data)
@@ -453,6 +486,8 @@ export async function provisionAuthProfileIfNeeded(params: {
         ]
       );
       userId = authInsert.rows[0]!.id;
+      provisioningMode = 'local_temp_credential';
+      returnedTempPassword = tempPassword;
     }
   }
 
@@ -481,7 +516,13 @@ export async function provisionAuthProfileIfNeeded(params: {
     }
   });
 
-  return { userId, temporaryPasswordIssued: true };
+  return {
+    userId,
+    createdNewAccount,
+    provisioningMode,
+    activationLink,
+    temporaryPassword: returnedTempPassword,
+  };
 }
 
 export async function approveAndEnrollAdmission(params: {
@@ -614,9 +655,26 @@ export async function approveAndEnrollAdmission(params: {
       });
     }
 
+    const validatedSection = await assertSectionCapacityAvailable(client, {
+      schoolId: params.actor.schoolId,
+      sectionId: targetSectionId,
+      rollNumber: params.rollNumber ?? null,
+    });
+    if (validatedSection.class_offering_id !== offeringId || validatedSection.academic_session_id !== adm.academic_session_id) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: 'Selected section does not belong to target class offering and academic session.',
+        httpStatus: 400,
+      });
+    }
+
+    const admYear = await resolveSessionYearCode(params.actor.schoolId, {
+      academicSessionId: adm.academic_session_id,
+      client,
+    });
     const admNoRes = await client.query<{ adm_no: string }>(
-      `SELECT public.app_next_sequence_number($1, 'student_adm_no', 'ADM-2026-') AS adm_no`,
-      [params.actor.schoolId]
+      `SELECT public.app_next_sequence_number($1, 'student_adm_no', $2) AS adm_no`,
+      [params.actor.schoolId, `ADM-${admYear}-`]
     );
     const admissionNumber = admNoRes.rows[0]!.adm_no;
 
@@ -625,8 +683,9 @@ export async function approveAndEnrollAdmission(params: {
       `INSERT INTO public.students (
          school_id, admission_number, first_name, middle_name, last_name,
          date_of_birth, gender, blood_group, initial_admitted_at, contact_phone,
-         address_line1, address_line2, city, state, pincode, emergency_contact, identity_status
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_DATE, $9, $10, $11, $12, $13, $14, $15, 'active')
+         address_line1, address_line2, city, state, pincode, emergency_contact, identity_status,
+         provisioning_status
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_DATE, $9, $10, $11, $12, $13, $14, $15, 'active', 'pending')
        RETURNING id`,
       [
         params.actor.schoolId,
@@ -704,47 +763,14 @@ export async function approveAndEnrollAdmission(params: {
       [params.actor.schoolId, studentId, guardInsert.rows[0]!.id, normalizedRel, params.actor.userId]
     );
 
-    // 4. Generate Idempotent Applicable Fee Charges (One-time / initial structures)
-    const structures = await client.query<{
-      id: string;
-      fee_category_id: string;
-      amount_paise: string;
-      due_date: string;
-      frequency: string;
-      cat_name: string;
-    }>(
-      `SELECT fs.id, fs.fee_category_id, fs.amount_paise::text, fs.due_date::text, fs.frequency, fc.name AS cat_name
-       FROM public.fee_structures fs
-       JOIN public.fee_categories fc ON fc.id = fs.fee_category_id
-       WHERE fs.school_id = $1 AND fs.academic_session_id = $2 AND fs.class_offering_id = $3 AND fs.is_active = true`,
-      [params.actor.schoolId, adm.academic_session_id, offeringId]
-    );
-
-    for (const fs of structures.rows) {
-      const amount = Number(fs.amount_paise);
-      if (amount <= 0) continue;
-      const periodKey = fs.frequency === 'one_time' ? 'ADMISSION' : 'INITIAL-DUE';
-      await client.query(
-        `INSERT INTO public.student_fees (
-           school_id, student_id, enrollment_id, academic_session_id, fee_structure_id, fee_category_id,
-           period_key, month_label, description_snapshot, amount_paise, status, due_date
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'due', $11)
-         ON CONFLICT (school_id, enrollment_id, fee_category_id, period_key) DO NOTHING`,
-        [
-          params.actor.schoolId,
-          studentId,
-          enrollmentId,
-          adm.academic_session_id,
-          fs.id,
-          fs.fee_category_id,
-          periodKey,
-          periodKey,
-          fs.cat_name,
-          amount,
-          fs.due_date,
-        ]
-      );
-    }
+    // 4. Generate Idempotent Initial Admission / Annual Charges (Frequency-Safe)
+    await generateInitialEnrollmentFeesTx(client, {
+      schoolId: params.actor.schoolId,
+      academicSessionId: adm.academic_session_id,
+      classOfferingId: offeringId,
+      enrollmentId,
+      studentId,
+    });
 
     // 5. Bind uploaded admission documents to the newly enrolled student owner
     await client.query(
@@ -815,30 +841,44 @@ export async function approveAndEnrollAdmission(params: {
     return payload;
   });
 
-  await provisionEnrolledStudentAccount({
+  const provResult = await provisionEnrolledStudentAccount({
     schoolId: params.actor.schoolId,
     schoolCode: params.actor.schoolCode,
     admissionId: enrollmentResult.admissionId,
     studentId: enrollmentResult.studentId,
   });
 
-  return enrollmentResult;
+  return {
+    ...enrollmentResult,
+    provisioningStatus: provResult.provisioningStatus,
+    provisioningError: provResult.error ?? null,
+    provisioningMode: provResult.provisioningMode ?? null,
+    activationLink: provResult.activationLink ?? null,
+    temporaryPassword: provResult.temporaryPassword ?? null,
+  };
 }
 
 export async function provisionEnrolledStudentAccount(params: {
   schoolId: string;
   schoolCode: string;
-  admissionId: string;
+  admissionId?: string | null;
   studentId: string;
-}): Promise<{ provisioningStatus: 'ready' | 'failed'; error?: string }> {
+}): Promise<{
+  provisioningStatus: 'ready' | 'failed';
+  provisioningMode?: 'recovery_link' | 'existing_linked' | 'local_temp_credential';
+  activationLink?: string | null;
+  temporaryPassword?: string | null;
+  error?: string;
+}> {
   try {
     const stuDetails = await dbQuery<{
       first_name: string;
       last_name: string;
       admission_number: string;
       contact_phone: string;
+      profile_id: string | null;
     }>(
-      `SELECT s.first_name, s.last_name, s.admission_number, COALESCE(s.contact_phone, '') AS contact_phone
+      `SELECT s.first_name, s.last_name, s.admission_number, COALESCE(s.contact_phone, '') AS contact_phone, s.profile_id
        FROM public.students s
        WHERE s.id = $1 AND s.school_id = $2 LIMIT 1`,
       [params.studentId, params.schoolId]
@@ -847,6 +887,7 @@ export async function provisionEnrolledStudentAccount(params: {
     if (!info) {
       return { provisioningStatus: 'failed', error: 'Student record missing.' };
     }
+
     const studentAuth = await provisionAuthProfileIfNeeded({
       schoolId: params.schoolId,
       email: `${info.admission_number.toLowerCase()}@student.${params.schoolCode.toLowerCase()}.local`,
@@ -855,21 +896,66 @@ export async function provisionEnrolledStudentAccount(params: {
       role: 'student',
       loginIdentifiers: [{ value: info.admission_number, type: 'admission_number' }],
     });
-    await dbQuery(`UPDATE public.students SET profile_id = $2 WHERE id = $1 AND profile_id IS NULL`, [
-      params.studentId,
-      studentAuth.userId,
-    ]);
-    await dbQuery(`UPDATE public.admissions SET provisioning_status = 'ready', provisioning_error = NULL WHERE id = $1`, [
-      params.admissionId,
-    ]);
-    return { provisioningStatus: 'ready' };
+
+    await dbQuery(
+      `UPDATE public.students
+       SET profile_id = COALESCE(profile_id, $2),
+           provisioning_status = 'ready',
+           provisioning_error = NULL,
+           updated_at = now()
+       WHERE id = $1 AND school_id = $3`,
+      [params.studentId, studentAuth.userId, params.schoolId]
+    );
+
+    if (params.admissionId) {
+      await dbQuery(
+        `UPDATE public.admissions SET provisioning_status = 'ready', provisioning_error = NULL WHERE id = $1`,
+        [params.admissionId]
+      );
+    }
+
+    return {
+      provisioningStatus: 'ready',
+      provisioningMode: studentAuth.provisioningMode,
+      activationLink: studentAuth.activationLink,
+      temporaryPassword: studentAuth.temporaryPassword,
+    };
   } catch (provErr) {
-    const msg = provErr instanceof Error ? provErr.message : 'Provisioning retry required';
-    await dbQuery(`UPDATE public.admissions SET provisioning_status = 'failed', provisioning_error = $2 WHERE id = $1`, [
-      params.admissionId,
-      msg.slice(0, 400),
-    ]);
-    return { provisioningStatus: 'failed', error: msg.slice(0, 400) };
+    const msg = (provErr instanceof Error ? provErr.message : 'Provisioning retry required').slice(0, 400);
+    await dbQuery(
+      `UPDATE public.students
+       SET provisioning_status = 'failed', provisioning_error = $2, updated_at = now()
+       WHERE id = $1 AND school_id = $3`,
+      [params.studentId, msg, params.schoolId]
+    ).catch(() => undefined);
+
+    if (params.admissionId) {
+      await dbQuery(
+        `UPDATE public.admissions SET provisioning_status = 'failed', provisioning_error = $2 WHERE id = $1`,
+        [params.admissionId, msg]
+      ).catch(() => undefined);
+    }
+
+    await dbQuery(
+      `INSERT INTO public.outbox_events (school_id, event_type, event_key, payload_json)
+       VALUES ($1, 'student.provision_retry', $2, $3::jsonb)
+       ON CONFLICT (event_key) DO UPDATE SET
+         status = 'pending',
+         attempt_count = 0,
+         next_attempt_at = now(),
+         last_error = EXCLUDED.last_error`,
+      [
+        params.schoolId,
+        `student.provision_retry:${params.studentId}`,
+        JSON.stringify({
+          studentId: params.studentId,
+          admissionId: params.admissionId ?? null,
+          schoolCode: params.schoolCode,
+        }),
+      ]
+    ).catch(() => undefined);
+
+    return { provisioningStatus: 'failed', error: msg };
   }
 }
 
@@ -911,7 +997,14 @@ export async function retryAdmissionProvisioning(params: {
   await dbQuery(
     `INSERT INTO public.audit_logs (school_id, actor_id, actor_role, operation, resource_type, resource_id, request_id, changes_json)
      VALUES ($1, $2, $3, 'admission.retry_provisioning', 'admission', $4, $5, $6::jsonb)`,
-    [params.actor.schoolId, params.actor.userId, params.actor.activeRole, adm.id, params.requestId, JSON.stringify(res)]
+    [
+      params.actor.schoolId,
+      params.actor.userId,
+      params.actor.activeRole,
+      adm.id,
+      params.requestId,
+      JSON.stringify({ provisioningStatus: res.provisioningStatus, error: res.error ?? null }),
+    ]
   );
 
   return res;

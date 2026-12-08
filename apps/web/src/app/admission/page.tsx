@@ -9,10 +9,12 @@ import { Input } from '../../components/ui/Input';
 import { Select } from '../../components/ui/Select';
 import { Button } from '../../components/ui/Button';
 import { api } from '../../lib/api';
+import { useSiteConfig } from '../../hooks/useSiteConfig';
 import {
   SCHOOL_CLASSES,
   ACADEMIC_STREAMS,
   INDIAN_STATES,
+  parseAcademicSession,
   type SchoolClass,
   type AcademicStream,
   type AdmissionDocument,
@@ -74,7 +76,7 @@ const INITIAL_FORM_DATA = {
   nationality: 'Indian',
   bloodGroup: 'B+',
   aadhaarNumber: '',
-  academicSession: '2026-27',
+  academicSession: parseAcademicSession().sessionName,
 
   // Step 2: Parent / Guardian
   parentName: '',
@@ -107,6 +109,7 @@ const INITIAL_FORM_DATA = {
 };
 
 export default function AdmissionPage() {
+  const siteConfig = useSiteConfig();
   const [currentStep, setCurrentStep] = useState(1);
   const [formData, setFormData] = useState(INITIAL_FORM_DATA);
   const [stepErrors, setStepErrors] = useState<Record<string, string>>({});
@@ -140,6 +143,20 @@ export default function AdmissionPage() {
     }, 0);
     return () => clearTimeout(timer);
   }, []);
+
+  useEffect(() => {
+    const validNames = (siteConfig.availableAdmissionSessions || []).map((s) => s.name);
+    const preferred =
+      validNames.includes(formData.academicSession)
+        ? formData.academicSession
+        : siteConfig.academicSession;
+    if (preferred && preferred !== formData.academicSession && validNames.length > 0) {
+      const timer = setTimeout(() => {
+        setFormData((prev) => ({ ...prev, academicSession: preferred }));
+      }, 0);
+      return () => clearTimeout(timer);
+    }
+  }, [siteConfig.academicSession, siteConfig.availableAdmissionSessions, formData.academicSession]);
 
   // Save draft on change
   useEffect(() => {
@@ -707,6 +724,17 @@ export default function AdmissionPage() {
                             value={formData.stream}
                             onChange={(e) => setFormData({ ...formData, stream: e.target.value as AcademicStream })}
                             options={ACADEMIC_STREAMS.filter((s) => s !== 'General').map((s) => ({ value: s, label: s }))}
+                          />
+                        ) : siteConfig.availableAdmissionSessions && siteConfig.availableAdmissionSessions.length > 1 ? (
+                          <Select
+                            label="Academic Session"
+                            required
+                            value={formData.academicSession}
+                            onChange={(e) => setFormData({ ...formData, academicSession: e.target.value })}
+                            options={siteConfig.availableAdmissionSessions.map((s) => ({
+                              value: s.name,
+                              label: `${s.name}${s.isDefault ? ' (Current)' : s.status === 'draft' ? ' (Upcoming)' : ''}`,
+                            }))}
                           />
                         ) : (
                           <Input

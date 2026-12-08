@@ -7,6 +7,8 @@ import { Button } from '../../../components/ui/Button';
 import { Badge } from '../../../components/ui/Badge';
 import { Modal } from '../../../components/ui/Modal';
 import { api } from '../../../lib/api';
+import { useAcademicSession } from '../../../hooks/useAcademicSession';
+import { AcademicContextHeader } from '../../../components/academic/AcademicContextHeader';
 import { formatDate } from '../../../lib/utils';
 import {
   Users,
@@ -41,12 +43,17 @@ interface TeacherStudentItem {
 }
 
 export default function TeacherStudentsPage() {
+  const { selectedSessionId, selectedSession, ensureSessionsLoaded } = useAcademicSession();
   const [allocations, setAllocations] = useState<TeacherAllocation[]>([]);
   const [students, setStudents] = useState<TeacherStudentItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [classFilter, setClassFilter] = useState('all');
   const [selectedStudent, setSelectedStudent] = useState<TeacherStudentItem | null>(null);
+
+  useEffect(() => {
+    void ensureSessionsLoaded();
+  }, [ensureSessionsLoaded]);
 
   // Load teacher profile allocations
   useEffect(() => {
@@ -63,12 +70,29 @@ export default function TeacherStudentsPage() {
     loadTeacherProfile();
   }, []);
 
+  const sessionAllocations = selectedSessionId
+    ? allocations.filter((a) => a.academicSessionId === selectedSessionId)
+    : allocations;
+
+  // Unique assigned classes for filtering within the selected session
+  const uniqueAssignedClasses = Array.from(
+    new Map(
+      sessionAllocations
+        .filter((a): a is TeacherAllocation & { class: NonNullable<TeacherAllocation['class']> } => Boolean(a.class))
+        .map((a) => [a.classId, { id: a.classId, name: `${a.class.name || 'Class'} (${a.class.stream || 'General'})` }])
+    ).values()
+  );
+
+  const effectiveClassFilter =
+    classFilter === 'all' || uniqueAssignedClasses.some((c) => c.id === classFilter) ? classFilter : 'all';
+
   const loadStudents = useCallback(async () => {
     setIsLoading(true);
     try {
       const res = await api.students.list({
+        academicSessionId: selectedSessionId || undefined,
         search: search.trim() || undefined,
-        classId: classFilter === 'all' ? undefined : classFilter,
+        classId: effectiveClassFilter === 'all' ? undefined : effectiveClassFilter,
         limit: 100,
       });
       if (res.data) setStudents(res.data);
@@ -77,7 +101,7 @@ export default function TeacherStudentsPage() {
     } finally {
       setIsLoading(false);
     }
-  }, [search, classFilter]);
+  }, [search, effectiveClassFilter, selectedSessionId]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -86,21 +110,13 @@ export default function TeacherStudentsPage() {
     return () => clearTimeout(timer);
   }, [loadStudents]);
 
-  // Unique assigned classes for filtering
-  const uniqueAssignedClasses = Array.from(
-    new Map(
-      allocations
-        .filter((a): a is TeacherAllocation & { class: NonNullable<TeacherAllocation['class']> } => Boolean(a.class))
-        .map((a) => [a.classId, { id: a.classId, name: `${a.class.name || 'Class'} (${a.class.stream || 'General'})` }])
-    ).values()
-  );
-
   return (
     <PortalLayout
       role="teacher"
       title="My Enrolled Students"
-      subtitle="View and Monitor Students Belonging to Your Assigned Classes"
+      subtitle={`Enrolled Students in Assigned Classes — ${selectedSession?.name || 'Academic Session'}`}
     >
+      <AcademicContextHeader />
       {/* Search & Filters */}
       <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
@@ -118,7 +134,7 @@ export default function TeacherStudentsPage() {
 
           {/* Assigned Class Filter */}
           <select
-            value={classFilter}
+            value={effectiveClassFilter}
             onChange={(e) => setClassFilter(e.target.value)}
             className="text-xs border border-slate-200 rounded-xl px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 text-slate-700 font-semibold"
           >
@@ -173,8 +189,8 @@ export default function TeacherStudentsPage() {
                     <Users className="w-10 h-10 text-slate-300 mx-auto mb-2" />
                     <h4 className="font-bold text-sm text-slate-800">No Students Found</h4>
                     <p className="text-xs text-slate-400 mt-1">
-                      {allocations.length === 0
-                        ? 'You do not have any assigned classes. Contact the administrator to assign classes.'
+                      {sessionAllocations.length === 0
+                        ? 'You do not have any assigned classes for this academic session.'
                         : 'No enrolled students matching your search criteria.'}
                     </p>
                   </td>

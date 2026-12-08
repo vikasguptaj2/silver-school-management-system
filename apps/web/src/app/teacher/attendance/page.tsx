@@ -6,6 +6,8 @@ import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
 import { Input } from '../../../components/ui/Input';
 import { api } from '../../../lib/api';
+import { useAcademicSession } from '../../../hooks/useAcademicSession';
+import { AcademicContextHeader } from '../../../components/academic/AcademicContextHeader';
 import { CheckCircle2, Save, CalendarCheck, AlertCircle, Layers } from 'lucide-react';
 
 type AttendanceStatus = 'present' | 'absent' | 'late' | 'half_day';
@@ -37,7 +39,8 @@ interface AttendanceRosterStudent {
 }
 
 export default function TeacherAttendancePage() {
-  const [allocations, setAllocations] = useState<TeacherAllocation[]>([]);
+  const { selectedSessionId, selectedSession, isReadOnlySession, ensureSessionsLoaded } = useAcademicSession();
+  const [allAllocations, setAllAllocations] = useState<TeacherAllocation[]>([]);
   const [selectedAllocIndex, setSelectedAllocIndex] = useState<number>(0);
   const [selectedDate, setSelectedDate] = useState(new Date().toISOString().split('T')[0]);
   const [students, setStudents] = useState<AttendanceRosterStudent[]>([]);
@@ -48,6 +51,10 @@ export default function TeacherAttendancePage() {
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const rosterGenRef = useRef(0);
+
+  useEffect(() => {
+    void ensureSessionsLoaded();
+  }, [ensureSessionsLoaded]);
 
   // 1. Load teacher's assigned classes from auth/me profile
   useEffect(() => {
@@ -64,7 +71,7 @@ export default function TeacherAttendancePage() {
 
         if (meRes.data?.profile?.allocations) {
           const allocs = meRes.data.profile.allocations;
-          setAllocations(allocs);
+          setAllAllocations(allocs);
         }
 
         if (sessRes.data) {
@@ -83,7 +90,12 @@ export default function TeacherAttendancePage() {
     return () => controller.abort();
   }, []);
 
-  const currentAlloc = allocations[selectedAllocIndex] || null;
+  const allocations = selectedSessionId
+    ? allAllocations.filter((a) => a.academicSessionId === selectedSessionId)
+    : allAllocations;
+  const safeAllocIndex = selectedAllocIndex < allocations.length ? selectedAllocIndex : 0;
+  const currentAlloc = allocations[safeAllocIndex] || null;
+  const isReadOnly = isReadOnlySession || (selectedSession ? selectedSession.status !== 'active' : false);
 
   // 2. Load students and existing attendance when assigned class or date changes
   useEffect(() => {
@@ -97,7 +109,7 @@ export default function TeacherAttendancePage() {
       setErrorMsg(null);
 
       try {
-        const targetSessionId = currentAlloc.academicSessionId || session?.id;
+        const targetSessionId = currentAlloc.academicSessionId || selectedSessionId || session?.id;
         if (!targetSessionId || !currentAlloc.sectionId) {
           setStudents([]);
           return;
@@ -136,9 +148,10 @@ export default function TeacherAttendancePage() {
 
     void loadClassAttendance();
     return () => controller.abort();
-  }, [currentAlloc?.academicSessionId, currentAlloc?.sectionId, selectedDate, session?.id, currentAlloc]);
+  }, [currentAlloc?.academicSessionId, currentAlloc?.sectionId, selectedDate, selectedSessionId, session?.id, currentAlloc]);
 
   const handleStatusChange = (studentId: string, status: 'present' | 'absent' | 'late' | 'half_day') => {
+    if (isReadOnly) return;
     setAttendanceMap((prev) => ({
       ...prev,
       [studentId]: status,
@@ -146,6 +159,7 @@ export default function TeacherAttendancePage() {
   };
 
   const handleMarkAll = (status: 'present' | 'absent') => {
+    if (isReadOnly) return;
     const updated: Record<string, 'present' | 'absent' | 'late' | 'half_day'> = {};
     students.forEach((s) => {
       updated[s.enrollmentId || s.studentId || s.id] = status;
@@ -154,7 +168,8 @@ export default function TeacherAttendancePage() {
   };
 
   const handleSaveAttendance = async () => {
-    if (!currentAlloc || !session) return;
+    const activeSessId = currentAlloc?.academicSessionId || selectedSessionId || session?.id;
+    if (!currentAlloc || !activeSessId || isReadOnly) return;
     setIsSaving(true);
     setSuccessMsg(null);
     setErrorMsg(null);
@@ -170,7 +185,7 @@ export default function TeacherAttendancePage() {
       });
 
       await api.attendance.bulkMark({
-        academicSessionId: currentAlloc.academicSessionId || session.id,
+        academicSessionId: activeSessId,
         sectionId: currentAlloc.sectionId,
         date: selectedDate,
         records,
@@ -197,8 +212,9 @@ export default function TeacherAttendancePage() {
     <PortalLayout
       role="teacher"
       title="Daily Attendance Register"
-      subtitle="Record and Manage Attendance for Your Assigned Classes"
+      subtitle={`Record & Review Class Attendance — ${selectedSession?.name || 'Academic Session'}`}
     >
+      <AcademicContextHeader />
       {/* Notifications */}
       {successMsg && (
         <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center gap-2 shadow-xs">
@@ -234,7 +250,7 @@ export default function TeacherAttendancePage() {
                   Your Assigned Class
                 </label>
                 <select
-                  value={selectedAllocIndex}
+                  value={safeAllocIndex}
                   onChange={(e) => setSelectedAllocIndex(Number(e.target.value))}
                   className="w-full text-xs font-semibold border border-slate-200 rounded-xl px-3 py-2.5 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 text-slate-900"
                 >
@@ -288,13 +304,15 @@ export default function TeacherAttendancePage() {
               <span className="text-xs font-bold text-slate-700">Quick Mark:</span>
               <button
                 onClick={() => handleMarkAll('present')}
-                className="px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-800 text-xs font-bold hover:bg-emerald-200 transition-colors cursor-pointer"
+                disabled={isReadOnly}
+                className="px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-800 text-xs font-bold hover:bg-emerald-200 transition-colors cursor-pointer disabled:opacity-50"
               >
                 All Present
               </button>
               <button
                 onClick={() => handleMarkAll('absent')}
-                className="px-2.5 py-1 rounded-lg bg-rose-100 text-rose-800 text-xs font-bold hover:bg-rose-200 transition-colors cursor-pointer"
+                disabled={isReadOnly}
+                className="px-2.5 py-1 rounded-lg bg-rose-100 text-rose-800 text-xs font-bold hover:bg-rose-200 transition-colors cursor-pointer disabled:opacity-50"
               >
                 All Absent
               </button>
@@ -302,10 +320,11 @@ export default function TeacherAttendancePage() {
 
             <Button
               onClick={handleSaveAttendance}
+              disabled={isReadOnly}
               isLoading={isSaving}
-              className="gap-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs"
+              className="gap-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs disabled:opacity-50"
             >
-              <Save className="w-4 h-4" /> Save Attendance
+              <Save className="w-4 h-4" /> {isReadOnly ? 'Read-Only Session' : 'Save Attendance'}
             </Button>
           </div>
 

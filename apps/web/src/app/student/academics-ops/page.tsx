@@ -7,7 +7,7 @@ import { Badge } from '../../../components/ui/Badge';
 import { Button } from '../../../components/ui/Button';
 import { useAuth } from '../../../hooks/useAuth';
 import { api } from '../../../lib/api';
-import { Calendar, BookOpen, Award, Send, CheckCircle2 } from 'lucide-react';
+import { Calendar, BookOpen, Award, Send, CheckCircle2, Layers } from 'lucide-react';
 
 const DAY_NAMES: Record<number, string> = {
   1: 'Monday',
@@ -18,11 +18,35 @@ const DAY_NAMES: Record<number, string> = {
   6: 'Saturday',
 };
 
+interface ChildEnrollmentRef {
+  id: string;
+  academicSessionId: string;
+  sectionId: string;
+}
+
+interface LinkedChildOption {
+  studentId: string;
+  firstName: string;
+  lastName: string;
+  currentSectionId?: string;
+  enrollments?: ChildEnrollmentRef[];
+}
+
+interface HistoryEnrollmentOption {
+  academic_session_id: string;
+  session_name: string;
+  class_name: string;
+  section_name: string;
+  status: string;
+}
+
 export default function StudentAcademicsOpsPage() {
   const { user } = useAuth();
   const isParent = user?.role === 'parent' || user?.activeRole === 'guardian';
-  const [children, setChildren] = useState<{ studentId: string; firstName: string; lastName: string; currentSectionId?: string }[]>([]);
+  const [children, setChildren] = useState<LinkedChildOption[]>([]);
   const [selectedStudentId, setSelectedStudentId] = useState('');
+  const [enrollments, setEnrollments] = useState<HistoryEnrollmentOption[]>([]);
+  const [selectedSessionId, setSelectedSessionId] = useState('');
   const [slots, setSlots] = useState<Record<string, unknown>[]>([]);
   const [homework, setHomework] = useState<Record<string, unknown>[]>([]);
   const [certificates, setCertificates] = useState<Record<string, unknown>[]>([]);
@@ -34,12 +58,23 @@ export default function StudentAcademicsOpsPage() {
   useEffect(() => {
     async function init() {
       if (!user) return;
+      const sp = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+      const queryStudentId = sp?.get('studentId') || '';
+      const querySessionId = sp?.get('academicSessionId') || '';
+      if (querySessionId) {
+        setSelectedSessionId(querySessionId);
+      }
+
       if (isParent) {
         try {
           const res = await api.guardians.myChildren();
-          const list = (res.data || []) as { studentId: string; firstName: string; lastName: string; currentSectionId?: string }[];
+          const list = (res.data || []) as LinkedChildOption[];
           setChildren(list);
-          if (list[0]) setSelectedStudentId(list[0].studentId);
+          const chosen =
+            (queryStudentId && list.find((c) => c.studentId === queryStudentId)?.studentId) ||
+            list[0]?.studentId ||
+            '';
+          if (chosen) setSelectedStudentId(chosen);
         } catch {}
       } else {
         setSelectedStudentId(user.studentId || '');
@@ -48,22 +83,55 @@ export default function StudentAcademicsOpsPage() {
     void init();
   }, [user, isParent]);
 
-  const fetchAcademicOps = useCallback(async () => {
-    if (!user || (isParent && !selectedStudentId)) return null;
-    const child = children.find((c) => c.studentId === selectedStudentId);
-    const [ttRes, hwRes, certRes] = await Promise.all([
-      api.timetable.get(child?.currentSectionId ? { sectionId: child.currentSectionId } : undefined),
-      api.homework.list(selectedStudentId ? { studentId: selectedStudentId } : undefined),
-      api.certificates.list(),
-    ]);
-    return {
-      slots: (ttRes.data?.slots || []) as Record<string, unknown>[],
-      hwList: (hwRes.data || []) as Record<string, unknown>[],
-      certificates: (certRes.data || []) as Record<string, unknown>[],
-    };
-  }, [user, isParent, selectedStudentId, children]);
+  const fetchAcademicOps = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!user || !selectedStudentId) return null;
+      const histRes = await api.students.getHistory(selectedStudentId, signal);
+      const enrList = ((histRes.data as { enrollments?: HistoryEnrollmentOption[] })?.enrollments || []);
+      const effectiveSessionId =
+        (selectedSessionId && enrList.some((e) => e.academic_session_id === selectedSessionId)
+          ? selectedSessionId
+          : enrList.find((e) => e.status === 'active')?.academic_session_id ||
+            enrList[0]?.academic_session_id) || '';
+
+      const child = children.find((c) => c.studentId === selectedStudentId);
+      const sessionSectionId =
+        child?.enrollments?.find((e) => e.academicSessionId === effectiveSessionId)?.sectionId ||
+        (!effectiveSessionId ? child?.currentSectionId : undefined);
+
+      const [ttRes, hwRes, certRes] = await Promise.all([
+        api.timetable.get(
+          {
+            academicSessionId: effectiveSessionId || undefined,
+            sectionId: sessionSectionId || undefined,
+          },
+          signal
+        ),
+        api.homework.list(
+          {
+            studentId: selectedStudentId,
+            academicSessionId: effectiveSessionId || undefined,
+          },
+          signal
+        ),
+        api.certificates.list(signal),
+      ]);
+      return {
+        enrList,
+        effectiveSessionId,
+        slots: (ttRes.data?.slots || []) as Record<string, unknown>[],
+        hwList: (hwRes.data || []) as Record<string, unknown>[],
+        certificates: (certRes.data || []) as Record<string, unknown>[],
+      };
+    },
+    [user, selectedStudentId, selectedSessionId, children]
+  );
 
   const applyAcademicOpsData = useCallback((result: NonNullable<Awaited<ReturnType<typeof fetchAcademicOps>>>) => {
+    setEnrollments(result.enrList);
+    if (result.effectiveSessionId) {
+      setSelectedSessionId(result.effectiveSessionId);
+    }
     setSlots(result.slots);
     setHomework(result.hwList);
     setSubmissionDrafts((prev) => {
@@ -80,24 +148,27 @@ export default function StudentAcademicsOpsPage() {
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
+    if (!user || !selectedStudentId) return;
+    const controller = new AbortController();
     async function runLoad() {
-      if (!user || (isParent && !selectedStudentId)) return;
       setIsLoading(true);
       try {
-        const data = await fetchAcademicOps();
-        if (!cancelled && data) {
+        const data = await fetchAcademicOps(controller.signal);
+        if (!controller.signal.aborted && data) {
           applyAcademicOpsData(data);
         }
       } finally {
-        if (!cancelled) setIsLoading(false);
+        if (!controller.signal.aborted) setIsLoading(false);
       }
     }
     void runLoad();
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [user, isParent, selectedStudentId, fetchAcademicOps, applyAcademicOpsData]);
+  }, [user, selectedStudentId, fetchAcademicOps, applyAcademicOpsData]);
+
+  const activeEnrollment = enrollments.find((e) => e.academic_session_id === selectedSessionId) || null;
+  const canSubmitHomework = !isParent && (!activeEnrollment || activeEnrollment.status === 'active');
 
   const handleSubmitHomework = async (hwId: string) => {
     const text = (submissionDrafts[hwId] || '').trim();
@@ -120,22 +191,47 @@ export default function StudentAcademicsOpsPage() {
       title="Timetable, Homework & Certificates"
       subtitle="Class Schedule, Daily Assignments & Official School Certificates"
     >
-      {isParent && children.length > 0 && (
-        <div className="flex items-center gap-2 flex-wrap">
-          {children.map((c) => (
-            <button
-              key={c.studentId}
-              type="button"
-              onClick={() => setSelectedStudentId(c.studentId)}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer ${
-                selectedStudentId === c.studentId
-                  ? 'bg-indigo-600 text-white border-indigo-600'
-                  : 'bg-white text-slate-700 border-slate-200'
-              }`}
-            >
-              {c.firstName} {c.lastName}
-            </button>
-          ))}
+      {((isParent && children.length > 0) || enrollments.length > 0) && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          {isParent && children.length > 0 && (
+            <div className="flex items-center gap-2 flex-wrap">
+              {children.map((c) => (
+                <button
+                  key={c.studentId}
+                  type="button"
+                  onClick={() => {
+                    setSelectedSessionId('');
+                    setSelectedStudentId(c.studentId);
+                  }}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer ${
+                    selectedStudentId === c.studentId
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-white text-slate-700 border-slate-200'
+                  }`}
+                >
+                  {c.firstName} {c.lastName}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {enrollments.length > 0 && (
+            <div className="flex items-center gap-2 text-xs ml-auto">
+              <Layers className="w-4 h-4 text-indigo-600" />
+              <span className="font-bold text-slate-700">Session:</span>
+              <select
+                value={selectedSessionId}
+                onChange={(e) => setSelectedSessionId(e.target.value)}
+                className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-white text-slate-900"
+              >
+                {enrollments.map((enr) => (
+                  <option key={enr.academic_session_id} value={enr.academic_session_id}>
+                    {enr.session_name} — {enr.class_name} {enr.section_name} ({enr.status})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
         </div>
       )}
 
@@ -201,7 +297,7 @@ export default function StudentAcademicsOpsPage() {
                         </div>
                       ) : null}
 
-                      {!isParent && (
+                      {canSubmitHomework && (
                         <div className="pt-1 flex flex-col sm:flex-row gap-2">
                           <input
                             type="text"

@@ -9,6 +9,8 @@ import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { api } from '../../lib/api';
 import { formatCurrency } from '../../lib/utils';
+import { useAcademicSession } from '../../hooks/useAcademicSession';
+import { AcademicContextHeader } from '../../components/academic/AcademicContextHeader';
 import {
   Users,
   UserCheck,
@@ -39,6 +41,7 @@ interface RecentStudentRow {
 }
 
 export default function AdminDashboardPage() {
+  const { selectedSessionId, selectedSession, ensureSessionsLoaded } = useAcademicSession();
   const [stats, setStats] = useState({
     totalStudents: 0,
     totalTeachers: 0,
@@ -56,16 +59,30 @@ export default function AdminDashboardPage() {
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
+    void ensureSessionsLoaded();
+  }, [ensureSessionsLoaded]);
+
+  useEffect(() => {
     const controller = new AbortController();
     async function loadDashboardData() {
       setIsLoading(true);
       setLoadError(null);
       try {
         const [dashRes, feeStatsRes, admissionsRes, studentsRes] = await Promise.allSettled([
-          api.admin.getDashboard(undefined, controller.signal),
-          api.fees.getStats(undefined, undefined, controller.signal),
+          api.admin.getDashboard(selectedSessionId || undefined, controller.signal),
+          api.fees.getStats(
+            selectedSessionId ? { academicSessionId: selectedSessionId } : undefined,
+            undefined,
+            controller.signal
+          ),
           api.admissions.list({ limit: 5 }, controller.signal),
-          api.students.list({ limit: 5 }, controller.signal),
+          api.students.list(
+            {
+              academicSessionId: selectedSessionId || undefined,
+              limit: 5,
+            },
+            controller.signal
+          ),
         ]);
 
         if (controller.signal.aborted) return;
@@ -112,14 +129,18 @@ export default function AdminDashboardPage() {
 
     void loadDashboardData();
     return () => controller.abort();
-  }, []);
+  }, [selectedSessionId]);
+
+  const isHistoricalView =
+    selectedSession?.status === 'archived' || selectedSession?.status === 'closing';
 
   return (
     <PortalLayout
       role="admin"
       title="Administrative ERP Overview"
-      subtitle="Samudri Devi Inter College — Academic Session 2026–27 Operational Metrics"
+      subtitle={`Samudri Devi Inter College — Academic Session ${selectedSession?.name || 'Active'} Operational Metrics`}
     >
+      <AcademicContextHeader />
       {loadError && (
         <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
@@ -131,14 +152,14 @@ export default function AdminDashboardPage() {
         <StatCard
           title="Total Enrolled Students"
           value={isLoading ? '...' : stats.totalStudents}
-          description="Distributed across Classes 1–12"
+          description={isHistoricalView ? 'Historical cohort across Classes 1–12' : 'Distributed across Classes 1–12'}
           icon={<Users className="w-5 h-5" />}
           color="indigo"
         />
         <StatCard
           title="Teaching Staff"
           value={isLoading ? '...' : stats.totalTeachers}
-          description="Active Subject Teachers"
+          description={isHistoricalView ? 'Allocated teachers in session' : 'Active Subject Teachers'}
           icon={<UserCheck className="w-5 h-5" />}
           color="sky"
         />

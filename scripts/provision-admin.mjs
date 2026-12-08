@@ -213,10 +213,22 @@ async function main() {
         [schoolId]
       );
       if (sessCheck.rowCount === 0) {
+        const now = new Date();
+        const calYear = now.getFullYear();
+        const calMonth = now.getMonth() + 1;
+        const defaultStartYear = calMonth >= 4 ? calYear : calYear - 1;
+        const requestedSession = (cli.session || process.env.INITIAL_ACADEMIC_SESSION || '').trim();
+        const yearMatch = requestedSession.match(/^(\d{4})/);
+        const startYear = yearMatch ? Number(yearMatch[1]) : defaultStartYear;
+        const endYear = startYear + 1;
+        const sessionName = requestedSession || `${startYear}-${String(endYear).slice(-2)}`;
+        const startDate = `${startYear}-04-01`;
+        const endDate = `${endYear}-03-31`;
+
         await client.query(
           `INSERT INTO public.academic_sessions (school_id, name, start_date, end_date, status, is_default)
-           VALUES ($1, '2026-27', '2026-04-01', '2027-03-31', 'active', true)`,
-          [schoolId]
+           VALUES ($1, $2, $3::date, $4::date, 'active', true)`,
+          [schoolId, sessionName, startDate, endDate]
         );
       }
 

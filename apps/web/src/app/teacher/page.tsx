@@ -86,7 +86,7 @@ export default function TeacherDashboardPage() {
     <PortalLayout
       role="teacher"
       title={`Welcome, ${profile?.firstName || 'Faculty Member'}`}
-      subtitle={`Employee Code: ${profile?.employeeCode || 'EMP-2026'} • ${profile?.specialization || 'Academic Faculty'}`}
+      subtitle={`Employee Code: ${profile?.employeeCode || 'Assigned Faculty'} • ${profile?.specialization || 'Academic Faculty'}`}
     >
       {/* Metrics Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">

@@ -40,6 +40,7 @@ interface ClassListMatch {
   id: string;
   name?: string;
   code?: string;
+  stream?: string;
   sections?: ClassSectionOption[];
 }
 
@@ -137,11 +138,18 @@ export default function AdminAdmissionsPage() {
         setSelectedAdmission(detailRes.value.data);
       }
       if (structRes.status === 'fulfilled' && structRes.value?.data) {
-        const clsMatch = structRes.value.data.find(
+        const list = structRes.value.data as ClassListMatch[];
+        const targetClass = String(adm.applyingForClass).toLowerCase();
+        const targetStream = String(adm.stream || '').toLowerCase();
+        const classMatches = list.filter(
           (c: ClassListMatch) =>
-            String(c.name).toLowerCase() === String(adm.applyingForClass).toLowerCase() ||
-            String(c.code).toLowerCase() === String(adm.applyingForClass).toLowerCase()
+            String(c.name || '').toLowerCase() === targetClass ||
+            String(c.code || '').toLowerCase() === targetClass
         );
+        const clsMatch =
+          (targetStream
+            ? classMatches.find((c) => String(c.stream || '').toLowerCase() === targetStream)
+            : undefined) || classMatches[0];
         const secs = clsMatch?.sections || [];
         setSectionsForClass(secs);
         if (secs.length > 0) setSelectedSectionId(secs[0].id);
@@ -201,7 +209,12 @@ export default function AdminAdmissionsPage() {
       });
 
       if (res.success) {
-        showToast(`Application ${selectedAdmission.applicationNumber} updated to ${reviewStatus.toUpperCase()}`);
+        const provStatus = (res.data as { provisioningStatus?: string })?.provisioningStatus;
+        const suffix =
+          reviewStatus === 'approved' && provStatus
+            ? ` (Account: ${provStatus})`
+            : '';
+        showToast(`Application ${selectedAdmission.applicationNumber} updated to ${reviewStatus.toUpperCase()}${suffix}`);
         setSelectedAdmission(null);
         loadAdmissions();
       }

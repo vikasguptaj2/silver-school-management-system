@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
@@ -10,14 +10,9 @@ import { Select } from '../../../components/ui/Select';
 import { Modal } from '../../../components/ui/Modal';
 import { api } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
+import { useAcademicSession } from '../../../hooks/useAcademicSession';
 import { Award, Plus, Calendar, BookOpen, Trash2, Pencil, CheckCircle2 } from 'lucide-react';
-import { EXAM_TYPES, type ExamType } from '@sdicusasa/shared';
-
-interface ExamSessionItem {
-  id: string;
-  name: string;
-  isCurrent?: boolean;
-}
+import { EXAM_TYPES, parseAcademicSession, type ExamType } from '@sdicusasa/shared';
 
 interface AdminExamItem {
   id: string;
@@ -44,51 +39,58 @@ interface EditingExamForm {
 }
 
 export default function AdminResultsPage() {
+  const { sessions, selectedSessionId, selectedSession, isReadOnlySession } = useAcademicSession();
   const [exams, setExams] = useState<AdminExamItem[]>([]);
-  const [sessions, setSessions] = useState<ExamSessionItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
 
-  const [newExam, setNewExam] = useState({
+  const defaultSessionYear = parseAcademicSession(selectedSession).startYear;
+  const [newExam, setNewExam] = useState(() => ({
     academicSessionId: '',
-    name: 'Mid-Term Examinations 2026',
+    name: `Mid-Term Examinations ${defaultSessionYear}`,
     examType: 'Mid Term / Half Yearly' as ExamType,
-    startDate: '2026-09-20',
-    endDate: '2026-09-30',
+    startDate: `${defaultSessionYear}-09-20`,
+    endDate: `${defaultSessionYear}-09-30`,
     isPublished: true,
-  });
+  }));
 
   const [editingExam, setEditingExam] = useState<EditingExamForm | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const loadExams = async () => {
+  const loadExams = useCallback(async () => {
     setIsLoading(true);
     try {
-      const [examRes, sessRes] = await Promise.all([
-        api.results.getExams(),
-        api.classes.getSessions(),
-      ]);
-
+      const examRes = await api.results.getExams(selectedSessionId || undefined);
       if (examRes.data) setExams(examRes.data);
-      if (sessRes.data) {
-        setSessions(sessRes.data);
-        const current = sessRes.data.find((s: ExamSessionItem) => Boolean(s.isCurrent)) || sessRes.data[0];
-        if (current) setNewExam((prev) => ({ ...prev, academicSessionId: current.id }));
-      }
     } catch (err) {
       console.error('Failed to load exams', err);
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [selectedSessionId]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
       void loadExams();
     }, 0);
     return () => clearTimeout(timer);
-  }, []);
+  }, [loadExams]);
+
+  useEffect(() => {
+    if (!selectedSessionId) return;
+    const yr = parseAcademicSession(selectedSession).startYear;
+    const timer = setTimeout(() => {
+      setNewExam((prev) => ({
+        ...prev,
+        academicSessionId: selectedSessionId,
+        name: /^Mid-Term Examinations \d{4}$/.test(prev.name) ? `Mid-Term Examinations ${yr}` : prev.name,
+        startDate: /^\d{4}-09-20$/.test(prev.startDate) ? `${yr}-09-20` : prev.startDate,
+        endDate: /^\d{4}-09-30$/.test(prev.endDate) ? `${yr}-09-30` : prev.endDate,
+      }));
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [selectedSessionId, selectedSession]);
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const showToast = (msg: string) => {
@@ -219,9 +221,11 @@ export default function AdminResultsPage() {
         <div className="text-xs text-slate-500 font-medium">
           U.P. Board Assessment & Grading System (Classes 1 to 12)
         </div>
-        <Button onClick={() => setIsModalOpen(true)} className="gap-2 shrink-0">
-          <Plus className="w-4 h-4" /> Schedule New Examination
-        </Button>
+        {!isReadOnlySession && (
+          <Button onClick={() => setIsModalOpen(true)} className="gap-2 shrink-0">
+            <Plus className="w-4 h-4" /> Schedule New Examination
+          </Button>
+        )}
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">

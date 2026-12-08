@@ -25,6 +25,14 @@ export async function createAcademicSession(params: {
 }) {
   requirePermission(params.actor, 'academics.manage');
 
+  if (params.endDate <= params.startDate) {
+    throw new DomainError({
+      code: ERROR_CODES.VALIDATION_FAILED,
+      message: 'Academic session end date must be after start date.',
+      httpStatus: 422,
+    });
+  }
+
   return withTransaction(async (client) => {
     const inserted = await client.query<{ id: string }>(
       `INSERT INTO public.academic_sessions (school_id, name, start_date, end_date, status, is_default)
@@ -64,22 +72,56 @@ export async function activateAcademicSession(params: {
   requirePermission(params.actor, 'academics.manage');
 
   return withTransaction(async (client) => {
-    const res = await client.query(
-      `SELECT * FROM public.app_activate_academic_session($1, $2, $3)`,
-      [params.actor.schoolId, params.sessionId, params.actor.userId]
-    );
-    return res.rows[0];
+    try {
+      const res = await client.query(
+        `SELECT * FROM public.app_activate_academic_session($1, $2, $3)`,
+        [params.actor.schoolId, params.sessionId, params.actor.userId]
+      );
+      return res.rows[0];
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('SESSION_NOT_FOUND')) {
+        throw new DomainError({
+          code: ERROR_CODES.RESOURCE_NOT_FOUND,
+          message: 'Academic session not found.',
+          httpStatus: 404,
+        });
+      }
+      if (msg.includes('ARCHIVED_SESSION_CANNOT_BE_ACTIVATED')) {
+        throw new DomainError({
+          code: ERROR_CODES.SESSION_LOCKED,
+          message: 'Archived academic sessions are read-only and cannot be reactivated.',
+          httpStatus: 409,
+        });
+      }
+      throw err;
+    }
   });
 }
 
 export async function listClassStructure(actor: AuthenticatedActor, academicSessionId?: string) {
   let targetSessionId = academicSessionId;
-  if (!targetSessionId) {
-    const cur = await dbQuery<{ id: string }>(
-      `SELECT id FROM public.academic_sessions WHERE school_id = $1 AND is_default = true LIMIT 1`,
+  let targetSessionName: string | null = null;
+  let targetSessionStatus: string | null = null;
+
+  if (targetSessionId) {
+    const sess = await dbQuery<{ id: string; name: string; status: string }>(
+      `SELECT id, name, status FROM public.academic_sessions WHERE school_id = $1 AND id = $2 LIMIT 1`,
+      [actor.schoolId, targetSessionId]
+    );
+    if (!sess.rows[0]) {
+      throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Academic session not found.', httpStatus: 404 });
+    }
+    targetSessionName = sess.rows[0].name;
+    targetSessionStatus = sess.rows[0].status;
+  } else {
+    const cur = await dbQuery<{ id: string; name: string; status: string }>(
+      `SELECT id, name, status FROM public.academic_sessions WHERE school_id = $1 AND is_default = true LIMIT 1`,
       [actor.schoolId]
     );
     targetSessionId = cur.rows[0]?.id;
+    targetSessionName = cur.rows[0]?.name ?? null;
+    targetSessionStatus = cur.rows[0]?.status ?? null;
   }
 
   const classesRes = await dbQuery(
@@ -92,28 +134,53 @@ export async function listClassStructure(actor: AuthenticatedActor, academicSess
 
   const offeringsRes = targetSessionId
     ? await dbQuery(
-        `SELECT co.id, co.class_id, c.name AS class_name, co.stream_id, st.name AS stream_name, co.capacity, co.status,
+        `SELECT co.id, co.class_id, c.name AS class_name, c.numeric_grade, c.display_order,
+                co.stream_id, COALESCE(st.name, 'General') AS stream_name, st.code AS stream_code,
+                co.capacity, co.status,
+           (SELECT COUNT(*)::int FROM public.student_enrollments se
+            WHERE se.school_id = co.school_id
+              AND se.class_offering_id = co.id
+              AND (
+                CASE WHEN sess.status IN ('closing', 'archived')
+                  THEN se.status IN ('active', 'completed', 'retained', 'graduated')
+                  ELSE se.status IN ('active', 'prepared')
+                END
+              )) AS student_count,
+           (SELECT COUNT(DISTINCT ta.teacher_id)::int FROM public.teacher_allocations ta
+            WHERE ta.school_id = co.school_id
+              AND ta.class_offering_id = co.id
+              AND ta.status = 'active') AS teacher_count,
            (SELECT json_agg(json_build_object('id', sec.id, 'name', sec.name, 'capacity', sec.capacity, 'roomNumber', sec.room_number, 'status', sec.status) ORDER BY sec.name)
             FROM public.sections sec WHERE sec.class_offering_id = co.id) AS sections
          FROM public.class_offerings co
+         JOIN public.academic_sessions sess ON sess.id = co.academic_session_id
          JOIN public.classes c ON c.id = co.class_id
          LEFT JOIN public.streams st ON st.id = co.stream_id
          WHERE co.school_id = $1 AND co.academic_session_id = $2
-         ORDER BY c.display_order ASC`,
+         ORDER BY c.display_order ASC, COALESCE(st.name, 'General') ASC`,
         [actor.schoolId, targetSessionId]
       )
     : { rows: [] };
 
-  const subjectsRes = await dbQuery(
-    `SELECT id, code, name, is_optional, status FROM public.subjects WHERE school_id = $1 ORDER BY name ASC`,
-    [actor.schoolId]
-  );
+  const [subjectsRes, streamsRes] = await Promise.all([
+    dbQuery(
+      `SELECT id, code, name, is_optional, status FROM public.subjects WHERE school_id = $1 ORDER BY name ASC`,
+      [actor.schoolId]
+    ),
+    dbQuery(
+      `SELECT id, code, name, status FROM public.streams WHERE school_id = $1 ORDER BY name ASC`,
+      [actor.schoolId]
+    ),
+  ]);
 
   return {
     academicSessionId: targetSessionId ?? null,
+    academicSessionName: targetSessionName,
+    academicSessionStatus: targetSessionStatus,
     classes: classesRes.rows,
     offerings: offeringsRes.rows,
     subjects: subjectsRes.rows,
+    streams: streamsRes.rows,
   };
 }
 

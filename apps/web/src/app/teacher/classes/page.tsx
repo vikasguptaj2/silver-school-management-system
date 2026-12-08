@@ -7,6 +7,8 @@ import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
 import { Badge } from '../../../components/ui/Badge';
 import { api } from '../../../lib/api';
+import { useAcademicSession } from '../../../hooks/useAcademicSession';
+import { AcademicContextHeader } from '../../../components/academic/AcademicContextHeader';
 import {
   BookOpen,
   CalendarCheck,
@@ -28,32 +30,46 @@ interface TeacherAllocation {
 }
 
 export default function TeacherClassesPage() {
-  const [allocations, setAllocations] = useState<TeacherAllocation[]>([]);
+  const { selectedSessionId, selectedSession, ensureSessionsLoaded } = useAcademicSession();
+  const [allAllocations, setAllAllocations] = useState<TeacherAllocation[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
+    void ensureSessionsLoaded();
+  }, [ensureSessionsLoaded]);
+
+  useEffect(() => {
+    const controller = new AbortController();
     async function loadAllocations() {
       setIsLoading(true);
       try {
-        const meRes = await api.auth.me();
-        if (meRes.data?.profile?.allocations) {
-          setAllocations(meRes.data.profile.allocations);
+        const meRes = await api.auth.me(controller.signal);
+        if (!controller.signal.aborted && meRes.data?.profile?.allocations) {
+          setAllAllocations(meRes.data.profile.allocations);
         }
       } catch (err) {
-        console.error('Failed to load teacher class allocations', err);
+        if ((err as Error)?.name !== 'AbortError') {
+          console.error('Failed to load teacher class allocations', err);
+        }
       } finally {
-        setIsLoading(false);
+        if (!controller.signal.aborted) setIsLoading(false);
       }
     }
-    loadAllocations();
+    void loadAllocations();
+    return () => controller.abort();
   }, []);
+
+  const allocations = selectedSessionId
+    ? allAllocations.filter((a) => a.academicSessionId === selectedSessionId)
+    : allAllocations;
 
   return (
     <PortalLayout
       role="teacher"
       title="My Classes & Subjects"
-      subtitle="Official Teaching Schedule & Class Allocations Assigned by Administration"
+      subtitle={`Teaching Schedule & Allocations — ${selectedSession?.name || 'Academic Session'}`}
     >
+      <AcademicContextHeader />
       {isLoading ? (
         <div className="py-16 text-center text-slate-400">
           <div className="w-8 h-8 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>

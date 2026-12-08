@@ -3,7 +3,10 @@ import { type AuthenticatedActor, adminSetPasswordForUser } from '../../auth/aut
 import { assertStudentProfileAccess, requirePermission } from '../../auth/guards';
 import { dbQuery, enqueueOutboxEvent, withRlsTransaction, withTransaction, writeAuditLog } from '../../db/pool';
 import { DomainError } from '../../observability/http';
-import { provisionAuthProfileIfNeeded } from '../admissions/admissions.service';
+import { resolveSessionYearCode } from '../academics/session-year';
+import { provisionAuthProfileIfNeeded, provisionEnrolledStudentAccount } from '../admissions/admissions.service';
+import { generateInitialEnrollmentFeesTx } from '../finance/finance.service';
+import { assertSectionCapacityAvailable } from '../promotion/promotion.service';
 
 export async function listScopedStudents(
   actor: AuthenticatedActor,
@@ -90,7 +93,8 @@ export async function listScopedStudents(
 
       const itemsRes = await client.query(
         `SELECT s.id, s.admission_number, s.first_name, s.middle_name, s.last_name, s.gender, s.date_of_birth,
-                s.identity_status, se.id AS enrollment_id, se.academic_session_id, sess.name AS session_name,
+                s.identity_status, s.provisioning_status, s.provisioning_error,
+                se.id AS enrollment_id, se.academic_session_id, sess.name AS session_name,
                 se.class_offering_id, c.name AS class_name, sec.id AS section_id, sec.name AS section_name,
                 se.roll_number, se.status AS enrollment_status
          FROM public.students s
@@ -359,32 +363,37 @@ export async function bulkImportStudents(params: {
   }
 
   return withTransaction(async (client) => {
+    const admYearCode = await resolveSessionYearCode(params.actor.schoolId, {
+      academicSessionId: params.academicSessionId,
+      client,
+    });
     let createdCount = 0;
     for (const r of validRows) {
-      const secRes = await client.query<{ class_offering_id: string }>(
-        `SELECT class_offering_id FROM public.sections WHERE id = $1 AND school_id = $2`,
-        [r.sectionId, params.actor.schoolId]
-      );
-      if (!secRes.rows[0]) {
+      const validatedSection = await assertSectionCapacityAvailable(client, {
+        schoolId: params.actor.schoolId,
+        sectionId: r.sectionId,
+        rollNumber: r.rollNumber ?? null,
+      });
+      if (validatedSection.academic_session_id !== params.academicSessionId) {
         throw new DomainError({
           code: ERROR_CODES.VALIDATION_FAILED,
-          message: `Row ${r.rowNumber}: invalid sectionId.`,
+          message: `Row ${r.rowNumber}: section does not belong to target academic session.`,
           httpStatus: 400,
         });
       }
       let admNo = r.admissionNumber?.trim();
       if (!admNo) {
         const seq = await client.query<{ val: string }>(
-          `SELECT public.app_next_sequence_number($1, 'student_adm_no', 'ADM-2026-') AS val`,
-          [params.actor.schoolId]
+          `SELECT public.app_next_sequence_number($1, 'student_adm_no', $2) AS val`,
+          [params.actor.schoolId, `ADM-${admYearCode}-`]
         );
         admNo = seq.rows[0]!.val;
       }
       const stu = await client.query<{ id: string }>(
         `INSERT INTO public.students (
            school_id, admission_number, first_name, last_name, date_of_birth, gender,
-           initial_admitted_at, contact_phone, address_line1, city, state, pincode
-         ) VALUES ($1, $2, $3, $4, $5, $6, CURRENT_DATE, $7, $8, $9, $10, $11)
+           initial_admitted_at, contact_phone, address_line1, city, state, pincode, provisioning_status
+         ) VALUES ($1, $2, $3, $4, $5, $6, CURRENT_DATE, $7, $8, $9, $10, $11, 'not_started')
          RETURNING id`,
         [params.actor.schoolId, admNo, r.firstName, r.lastName, r.dateOfBirth, r.gender, r.contactPhone, r.addressLine1, r.city, r.state, r.pincode]
       );
@@ -393,13 +402,21 @@ export async function bulkImportStudents(params: {
            school_id, student_id, academic_session_id, class_offering_id, section_id, roll_number, status, entry_type, created_by
          ) VALUES ($1, $2, $3, $4, $5, $6, 'active', 'bulk_import', $7)
          RETURNING id`,
-        [params.actor.schoolId, stu.rows[0]!.id, params.academicSessionId, secRes.rows[0].class_offering_id, r.sectionId, r.rollNumber ?? null, params.actor.userId]
+        [params.actor.schoolId, stu.rows[0]!.id, params.academicSessionId, validatedSection.class_offering_id, r.sectionId, r.rollNumber ?? null, params.actor.userId]
       );
       await client.query(
         `INSERT INTO public.enrollment_events (school_id, enrollment_id, event_type, to_offering_id, to_section_id, to_status, reason, actor_id)
          VALUES ($1, $2, 'admitted', $3, $4, 'active', 'Committed via bulk CSV import', $5)`,
-        [params.actor.schoolId, enr.rows[0]!.id, secRes.rows[0].class_offering_id, r.sectionId, params.actor.userId]
+        [params.actor.schoolId, enr.rows[0]!.id, validatedSection.class_offering_id, r.sectionId, params.actor.userId]
       );
+
+      await generateInitialEnrollmentFeesTx(client, {
+        schoolId: params.actor.schoolId,
+        academicSessionId: params.academicSessionId,
+        classOfferingId: validatedSection.class_offering_id,
+        enrollmentId: enr.rows[0]!.id,
+        studentId: stu.rows[0]!.id,
+      });
       createdCount++;
     }
 
@@ -512,14 +529,20 @@ export async function updateStudentRecord(params: {
       if (enr) {
         let nextOfferingId = enr.class_offering_id;
         if (params.sectionId && params.sectionId !== enr.section_id) {
-          const sec = await client.query<{ class_offering_id: string }>(
-            `SELECT class_offering_id FROM public.sections WHERE id = $1 AND school_id = $2`,
-            [params.sectionId, params.actor.schoolId]
-          );
-          if (!sec.rows[0]) {
-            throw new DomainError({ code: ERROR_CODES.VALIDATION_FAILED, message: 'Invalid target section.', httpStatus: 400 });
-          }
-          nextOfferingId = sec.rows[0].class_offering_id;
+          const validatedSec = await assertSectionCapacityAvailable(client, {
+            schoolId: params.actor.schoolId,
+            sectionId: params.sectionId,
+            excludeEnrollmentId: enr.id,
+            rollNumber: params.rollNumber ?? null,
+          });
+          nextOfferingId = validatedSec.class_offering_id;
+        } else if (params.rollNumber !== undefined) {
+          await assertSectionCapacityAvailable(client, {
+            schoolId: params.actor.schoolId,
+            sectionId: enr.section_id,
+            excludeEnrollmentId: enr.id,
+            rollNumber: params.rollNumber,
+          });
         }
         await client.query(
           `UPDATE public.student_enrollments
@@ -600,4 +623,32 @@ export async function resetStudentPassword(params: {
     resourceId: params.studentId,
     requestId: params.requestId,
   });
+}
+
+export async function retryStudentProvisioning(params: {
+  actor: AuthenticatedActor;
+  studentId: string;
+  requestId: string;
+}) {
+  requirePermission(params.actor, 'students.manage');
+  const res = await provisionEnrolledStudentAccount({
+    schoolId: params.actor.schoolId,
+    schoolCode: params.actor.schoolCode,
+    studentId: params.studentId,
+  });
+
+  await dbQuery(
+    `INSERT INTO public.audit_logs (school_id, actor_id, actor_role, operation, resource_type, resource_id, request_id, changes_json)
+     VALUES ($1, $2, $3, 'student.retry_provisioning', 'student', $4, $5, $6::jsonb)`,
+    [
+      params.actor.schoolId,
+      params.actor.userId,
+      params.actor.activeRole,
+      params.studentId,
+      params.requestId,
+      JSON.stringify({ provisioningStatus: res.provisioningStatus, error: res.error ?? null }),
+    ]
+  );
+
+  return res;
 }

@@ -187,8 +187,28 @@ class ApiClient {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    getStudents: (id: string) => this.request<ApiResponse<any[]>>(`/classes/${id}/students`),
-    getTeachers: (id: string) => this.request<ApiResponse<any[]>>(`/classes/${id}/teachers`),
+    getStudents: (
+      id: string,
+      params?: { academicSessionId?: string; offeringId?: string },
+      signal?: AbortSignal
+    ) => {
+      const qs = new URLSearchParams();
+      if (params?.academicSessionId) qs.set('academicSessionId', params.academicSessionId);
+      if (params?.offeringId) qs.set('offeringId', params.offeringId);
+      const qStr = qs.toString();
+      return this.request<ApiResponse<any[]>>(`/classes/${id}/students${qStr ? `?${qStr}` : ''}`, { signal });
+    },
+    getTeachers: (
+      id: string,
+      params?: { academicSessionId?: string; offeringId?: string },
+      signal?: AbortSignal
+    ) => {
+      const qs = new URLSearchParams();
+      if (params?.academicSessionId) qs.set('academicSessionId', params.academicSessionId);
+      if (params?.offeringId) qs.set('offeringId', params.offeringId);
+      const qStr = qs.toString();
+      return this.request<ApiResponse<any[]>>(`/classes/${id}/teachers${qStr ? `?${qStr}` : ''}`, { signal });
+    },
     getSubjects: (classOfferingId?: string) =>
       this.request<ApiResponse<any[]>>(
         `/classes/subjects${classOfferingId ? `?classOfferingId=${encodeURIComponent(classOfferingId)}` : ''}`
@@ -308,6 +328,27 @@ class ApiClient {
         method: 'POST',
         body: JSON.stringify({ newPassword }),
       }),
+    retryProvisioning: (id: string) =>
+      this.request<ApiResponse<any>>(`/students/${id}/retry-provisioning`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }),
+    lifecycleAction: (
+      id: string,
+      body: {
+        action: 'section_transfer' | 'stream_change' | 'withdraw' | 'readmission';
+        enrollmentId?: string;
+        academicSessionId?: string;
+        targetOfferingId?: string;
+        targetSectionId?: string;
+        rollNumber?: string | null;
+        reason: string;
+      }
+    ) =>
+      this.request<ApiResponse<any>>(`/students/${id}/lifecycle`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
     bulkImport: (body: { academicSessionId: string; dryRun: boolean; rows: any[] }) =>
       this.request<ApiResponse<any>>('/students/import', {
         method: 'POST',
@@ -355,6 +396,29 @@ class ApiClient {
   };
 
   promotions = {
+    getCohort: (
+      params: {
+        sourceSessionId: string;
+        targetSessionId?: string;
+        classOfferingId?: string;
+        sectionId?: string;
+        search?: string;
+        status?: string;
+        page?: number;
+        limit?: number;
+      },
+      signal?: AbortSignal
+    ) => {
+      const qs = new URLSearchParams({ sourceSessionId: params.sourceSessionId });
+      if (params.targetSessionId) qs.set('targetSessionId', params.targetSessionId);
+      if (params.classOfferingId) qs.set('classOfferingId', params.classOfferingId);
+      if (params.sectionId) qs.set('sectionId', params.sectionId);
+      if (params.search) qs.set('search', params.search);
+      if (params.status) qs.set('status', params.status);
+      if (params.page) qs.set('page', String(params.page));
+      if (params.limit) qs.set('limit', String(params.limit));
+      return this.request<ApiResponse<any[]>>(`/promotions/cohort?${qs.toString()}`, { signal });
+    },
     preview: (body: any) =>
       this.request<ApiResponse<any>>('/promotions/preview', {
         method: 'POST',
@@ -411,26 +475,65 @@ class ApiClient {
   };
 
   fees = {
-    list: (params?: { academicSessionId?: string; status?: string; search?: string; page?: number; limit?: number }, signal?: AbortSignal) => {
+    list: (
+      params?: {
+        academicSessionId?: string;
+        month?: string;
+        classOfferingId?: string;
+        classId?: string;
+        sectionId?: string;
+        feeCategoryId?: string;
+        status?: string;
+        search?: string;
+        page?: number;
+        limit?: number;
+      },
+      signal?: AbortSignal
+    ) => {
       const qs = new URLSearchParams();
       if (params?.academicSessionId) qs.set('academicSessionId', params.academicSessionId);
-      if (params?.status) qs.set('status', params.status);
+      if (params?.month) qs.set('month', params.month);
+      if (params?.classOfferingId) qs.set('classOfferingId', params.classOfferingId);
+      if (params?.classId) qs.set('classId', params.classId);
+      if (params?.sectionId) qs.set('sectionId', params.sectionId);
+      if (params?.feeCategoryId) qs.set('feeCategoryId', params.feeCategoryId);
+      if (params?.status && params.status !== 'all') qs.set('status', params.status);
       if (params?.search) qs.set('search', params.search);
       if (params?.page) qs.set('page', String(params.page));
       if (params?.limit) qs.set('limit', String(params.limit));
       return this.request<ApiResponse<any[]>>(`/fees?${qs.toString()}`, { signal });
     },
-    getStats: (_month?: string, _classId?: string, signal?: AbortSignal) =>
-      this.request<ApiResponse<any>>('/fees/stats', { signal }),
+    getStats: (
+      paramsOrMonth?:
+        | string
+        | { academicSessionId?: string; month?: string; classId?: string; classOfferingId?: string; sectionId?: string },
+      classIdArg?: string,
+      signalArg?: AbortSignal
+    ) => {
+      const qs = new URLSearchParams();
+      if (typeof paramsOrMonth === 'object' && paramsOrMonth !== null) {
+        if (paramsOrMonth.academicSessionId) qs.set('academicSessionId', paramsOrMonth.academicSessionId);
+        if (paramsOrMonth.month) qs.set('month', paramsOrMonth.month);
+        if (paramsOrMonth.classOfferingId) qs.set('classOfferingId', paramsOrMonth.classOfferingId);
+        if (paramsOrMonth.classId) qs.set('classId', paramsOrMonth.classId);
+        if (paramsOrMonth.sectionId) qs.set('sectionId', paramsOrMonth.sectionId);
+      } else {
+        if (paramsOrMonth) qs.set('month', paramsOrMonth);
+        if (classIdArg) qs.set('classId', classIdArg);
+      }
+      const qStr = qs.toString();
+      return this.request<ApiResponse<any>>(`/fees/stats${qStr ? `?${qStr}` : ''}`, { signal: signalArg });
+    },
     getCategories: () => this.request<ApiResponse<any[]>>('/fees/categories'),
     createCategory: (body: { code: string; name: string; description?: string }) =>
       this.request<ApiResponse<any>>('/fees/categories', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    getStructures: (academicSessionId?: string) =>
+    getStructures: (academicSessionId?: string, signal?: AbortSignal) =>
       this.request<ApiResponse<any[]>>(
-        `/fees/structures${academicSessionId ? `?academicSessionId=${encodeURIComponent(academicSessionId)}` : ''}`
+        `/fees/structures${academicSessionId ? `?academicSessionId=${encodeURIComponent(academicSessionId)}` : ''}`,
+        { signal }
       ),
     createStructure: (body: any) =>
       this.request<ApiResponse<any>>('/fees/structures', {
@@ -471,13 +574,31 @@ class ApiClient {
         method: 'PATCH',
         body: JSON.stringify(body),
       }),
-    getMonthlyFees: async (params?: any) => {
+    getMonthlyFees: async (
+      params?: {
+        academicSessionId?: string;
+        month?: string;
+        status?: string;
+        classId?: string;
+        classOfferingId?: string;
+        sectionId?: string;
+        search?: string;
+        page?: number;
+        limit?: number;
+      },
+      signal?: AbortSignal
+    ) => {
       const qs = new URLSearchParams();
+      if (params?.academicSessionId) qs.set('academicSessionId', params.academicSessionId);
+      if (params?.month) qs.set('month', params.month);
       if (params?.status && params.status !== 'all') qs.set('status', params.status);
+      if (params?.classOfferingId) qs.set('classOfferingId', params.classOfferingId);
       if (params?.classId) qs.set('classId', params.classId);
+      if (params?.sectionId) qs.set('sectionId', params.sectionId);
       if (params?.search) qs.set('search', params.search);
+      if (params?.page) qs.set('page', String(params.page));
       if (params?.limit) qs.set('limit', String(params.limit));
-      const res = await this.request<any>(`/fees?${qs.toString()}`);
+      const res = await this.request<any>(`/fees?${qs.toString()}`, { signal });
       const items = Array.isArray(res.data) ? res.data : [];
       return {
         ...res,
@@ -489,14 +610,34 @@ class ApiClient {
         },
       };
     },
-    getMonthlyMatrix: (params?: { classId?: string; search?: string }, signal?: AbortSignal) => {
-      const qs = new URLSearchParams({ limit: '100' });
+    getMonthlyMatrix: (
+      params?: { academicSessionId?: string; classId?: string; classOfferingId?: string; search?: string; page?: number; limit?: number },
+      signal?: AbortSignal
+    ) => {
+      const qs = new URLSearchParams();
+      if (params?.academicSessionId) qs.set('academicSessionId', params.academicSessionId);
+      if (params?.classOfferingId) qs.set('classOfferingId', params.classOfferingId);
       if (params?.classId) qs.set('classId', params.classId);
       if (params?.search) qs.set('search', params.search);
-      return this.request<ApiResponse<any[]>>(`/fees?${qs.toString()}`, { signal });
+      if (params?.page) qs.set('page', String(params.page));
+      if (params?.limit) qs.set('limit', String(params.limit));
+      const qStr = qs.toString();
+      return this.request<ApiResponse<any[]>>(`/fees/matrix${qStr ? `?${qStr}` : ''}`, { signal });
     },
-    getClassSummary: (_month?: string, signal?: AbortSignal) =>
-      this.request<ApiResponse<any[]>>('/fees/structures', { signal }),
+    getClassSummary: (
+      paramsOrMonth?: string | { academicSessionId?: string; month?: string },
+      signal?: AbortSignal
+    ) => {
+      const qs = new URLSearchParams();
+      if (typeof paramsOrMonth === 'object' && paramsOrMonth !== null) {
+        if (paramsOrMonth.academicSessionId) qs.set('academicSessionId', paramsOrMonth.academicSessionId);
+        if (paramsOrMonth.month) qs.set('month', paramsOrMonth.month);
+      } else if (paramsOrMonth) {
+        qs.set('month', paramsOrMonth);
+      }
+      const qStr = qs.toString();
+      return this.request<ApiResponse<any[]>>(`/fees/class-summary${qStr ? `?${qStr}` : ''}`, { signal });
+    },
     getStudentStatement: (studentId: string, academicSessionId?: string, signal?: AbortSignal) =>
       this.request<ApiResponse<any>>(
         `/fees/student/${studentId}${academicSessionId ? `?academicSessionId=${encodeURIComponent(academicSessionId)}` : ''}`,

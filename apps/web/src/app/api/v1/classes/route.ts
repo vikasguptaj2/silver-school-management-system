@@ -10,20 +10,69 @@ export async function GET(req: NextRequest) {
     const actor = await requireActor(req, { verifyCsrf: false });
     const sessionId = req.nextUrl.searchParams.get('academicSessionId') || undefined;
     const structure = await listClassStructure(actor, sessionId);
-    const offeringsByClass = new Map<string, Record<string, unknown>>();
+    const offeringsByClass = new Map<string, Record<string, unknown>[]>();
     for (const off of camelizeRows(structure.offerings as Record<string, unknown>[])) {
-      offeringsByClass.set(String(off.classId), off);
+      const cid = String(off.classId);
+      const list = offeringsByClass.get(cid) || [];
+      list.push(off);
+      offeringsByClass.set(cid, list);
     }
-    const classesWithSections = camelizeRows(structure.classes as Record<string, unknown>[]).map((c) => {
-      const off = offeringsByClass.get(String(c.id));
-      return {
-        ...c,
-        academicSessionId: structure.academicSessionId,
-        offeringId: off?.id ?? null,
-        sections: (off?.sections as unknown[]) ?? [],
-      };
+
+    const classesWithSections: Record<string, unknown>[] = [];
+    for (const c of camelizeRows(structure.classes as Record<string, unknown>[])) {
+      const classOfferings = offeringsByClass.get(String(c.id)) || [];
+      if (classOfferings.length === 0) {
+        classesWithSections.push({
+          ...c,
+          classId: c.id,
+          academicSessionId: structure.academicSessionId,
+          academicSessionName: structure.academicSessionName,
+          academicSessionStatus: structure.academicSessionStatus,
+          offeringId: null,
+          stream: 'General',
+          streamId: null,
+          displayName: c.name,
+          studentCount: 0,
+          teacherCount: 0,
+          sections: [],
+          offerings: [],
+        });
+        continue;
+      }
+
+      for (const off of classOfferings) {
+        const streamName = String(off.streamName || 'General');
+        const hasMultipleStreams = classOfferings.length > 1 || (streamName && streamName !== 'General');
+        classesWithSections.push({
+          ...c,
+          id: c.id,
+          classId: c.id,
+          academicSessionId: structure.academicSessionId,
+          academicSessionName: structure.academicSessionName,
+          academicSessionStatus: structure.academicSessionStatus,
+          offeringId: off.id ?? null,
+          streamId: off.streamId ?? null,
+          stream: streamName,
+          displayName: hasMultipleStreams ? `${c.name} (${streamName})` : c.name,
+          capacity: off.capacity ?? null,
+          studentCount: Number(off.studentCount ?? 0),
+          teacherCount: Number(off.teacherCount ?? 0),
+          sections: (off.sections as unknown[]) ?? [],
+          offerings: classOfferings,
+        });
+      }
+    }
+
+    return jsonOk(classesWithSections, requestId, {
+      extra: {
+        meta: {
+          academicSessionId: structure.academicSessionId,
+          academicSessionName: structure.academicSessionName,
+          academicSessionStatus: structure.academicSessionStatus,
+          streams: camelizeRows(structure.streams as Record<string, unknown>[]),
+        },
+      },
     });
-    return jsonOk(classesWithSections, requestId);
   } catch (err) {
     return toErrorResponse(err, requestId, { operation: 'classes.list' });
   }

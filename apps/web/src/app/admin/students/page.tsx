@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
@@ -10,6 +10,7 @@ import { Select } from '../../../components/ui/Select';
 import { Modal } from '../../../components/ui/Modal';
 import { api } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
+import { useAcademicSession } from '../../../hooks/useAcademicSession';
 import { Plus, UserCheck, Eye, AlertCircle, KeyRound, Power, CheckCircle } from 'lucide-react';
 
 interface ClassSectionOption {
@@ -19,17 +20,12 @@ interface ClassSectionOption {
 
 interface AdminClassOption {
   id: string;
+  offeringId?: string | null;
   name: string;
+  displayName?: string;
   stream?: string;
   status?: string;
   sections?: ClassSectionOption[];
-}
-
-interface AdminSessionOption {
-  id: string;
-  name: string;
-  isCurrent?: boolean;
-  isDefault?: boolean;
 }
 
 interface AdminStudentItem {
@@ -47,6 +43,9 @@ interface AdminStudentItem {
   contactPhone?: string | null;
   emergencyContact?: string | null;
   status: string;
+  identityStatus?: string;
+  provisioningStatus?: string;
+  provisioningError?: string | null;
   class?: { name?: string } | null;
   user?: { email?: string } | null;
 }
@@ -74,9 +73,13 @@ interface BulkImportPreview {
 }
 
 export default function AdminStudentsPage() {
+  const {
+    sessions,
+    selectedSessionId,
+    isReadOnlySession,
+  } = useAcademicSession();
   const [students, setStudents] = useState<AdminStudentItem[]>([]);
   const [classes, setClasses] = useState<AdminClassOption[]>([]);
-  const [sessions, setSessions] = useState<AdminSessionOption[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
@@ -98,12 +101,12 @@ export default function AdminStudentsPage() {
     firstName: '',
     middleName: '',
     lastName: '',
-    dateOfBirth: '2012-05-15',
+    dateOfBirth: '',
     gender: 'male' as 'male' | 'female' | 'other',
     classId: '',
     sectionId: '',
     academicSessionId: '',
-    admissionDate: '2026-04-01',
+    admissionDate: new Date().toISOString().slice(0, 10),
     contactPhone: '',
     addressLine1: 'Village Usasa, Rasra Road',
     city: 'Ballia',
@@ -134,13 +137,26 @@ export default function AdminStudentsPage() {
     setTimeout(() => setSuccessToast(null), 4000);
   };
 
+  const selectedClassOption = useMemo(
+    () => classes.find((c) => (c.offeringId || c.id) === selectedClass || c.id === selectedClass),
+    [classes, selectedClass]
+  );
+  const selectedOfferingFilter = selectedClassOption?.offeringId || undefined;
+  const selectedClassIdFilter =
+    selectedClassOption && !selectedClassOption.offeringId ? selectedClassOption.id : undefined;
+
   const loadData = useCallback(async () => {
     setIsLoading(true);
     try {
-      const [stuRes, classRes, sessRes] = await Promise.allSettled([
-        api.students.list({ search: search.trim() || undefined, classId: selectedClass || undefined, limit: 100 }),
-        api.classes.list(),
-        api.classes.getSessions(),
+      const [stuRes, classRes] = await Promise.allSettled([
+        api.students.list({
+          academicSessionId: selectedSessionId || undefined,
+          search: search.trim() || undefined,
+          classOfferingId: selectedOfferingFilter,
+          classId: selectedClassIdFilter,
+          limit: 100,
+        }),
+        api.classes.list(selectedSessionId || undefined),
       ]);
 
       if (stuRes.status === 'fulfilled' && stuRes.value?.data) {
@@ -151,21 +167,15 @@ export default function AdminStudentsPage() {
         setClasses(activeClasses);
         if (activeClasses.length > 0) {
           setNewStudent((prev) =>
-            prev.classId
+            prev.classId && activeClasses.some((c: AdminClassOption) => (c.offeringId || c.id) === prev.classId || c.id === prev.classId)
               ? prev
               : {
                   ...prev,
-                  classId: activeClasses[0].id,
+                  classId: activeClasses[0].offeringId || activeClasses[0].id,
                   sectionId: activeClasses[0].sections?.[0]?.id || '',
+                  academicSessionId: selectedSessionId || prev.academicSessionId,
                 }
           );
-        }
-      }
-      if (sessRes.status === 'fulfilled' && sessRes.value?.data) {
-        setSessions(sessRes.value.data);
-        const current = sessRes.value.data.find((s: AdminSessionOption) => Boolean(s.isCurrent)) || sessRes.value.data[0];
-        if (current) {
-          setNewStudent((prev) => (prev.academicSessionId ? prev : { ...prev, academicSessionId: current.id }));
         }
       }
     } catch (err) {
@@ -173,7 +183,7 @@ export default function AdminStudentsPage() {
     } finally {
       setIsLoading(false);
     }
-  }, [search, selectedClass]);
+  }, [search, selectedSessionId, selectedOfferingFilter, selectedClassIdFilter]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -188,10 +198,12 @@ export default function AdminStudentsPage() {
     setFormError(null);
 
     try {
-      const targetCls = classes.find((c) => c.id === newStudent.classId);
+      const targetCls = classes.find((c) => (c.offeringId || c.id) === newStudent.classId || c.id === newStudent.classId);
       const resolvedSectionId = newStudent.sectionId || targetCls?.sections?.[0]?.id || '';
       const payload = {
         ...newStudent,
+        academicSessionId: newStudent.academicSessionId || selectedSessionId,
+        classId: targetCls?.id || newStudent.classId,
         sectionId: resolvedSectionId,
         admissionNumber: newStudent.admissionNumber.trim().toUpperCase(),
       };
@@ -204,12 +216,12 @@ export default function AdminStudentsPage() {
           firstName: '',
           middleName: '',
           lastName: '',
-          dateOfBirth: '2012-05-15',
+          dateOfBirth: '',
           gender: 'male',
-          classId: classes.length > 0 ? classes[0].id : '',
+          classId: classes.length > 0 ? (classes[0].offeringId || classes[0].id) : '',
           sectionId: classes[0]?.sections?.[0]?.id || '',
-          academicSessionId: sessions.length > 0 ? (sessions.find((s) => s.isCurrent || s.isDefault)?.id || sessions[0].id) : '',
-          admissionDate: '2026-04-01',
+          academicSessionId: selectedSessionId || sessions.find((s) => s.isCurrent || s.isDefault)?.id || sessions[0]?.id || '',
+          admissionDate: new Date().toISOString().slice(0, 10),
           contactPhone: '',
           addressLine1: 'Village Usasa, Rasra Road',
           city: 'Ballia',
@@ -221,7 +233,13 @@ export default function AdminStudentsPage() {
           email: '',
           password: '',
         });
-        showToast(`Student ${payload.firstName} ${payload.lastName} (${payload.admissionNumber}) registered successfully!`);
+        const provNote =
+          res.data?.provisioningStatus === 'failed'
+            ? ' Login provisioning failed (use Retry in student directory).'
+            : '';
+        showToast(
+          `Student ${payload.firstName} ${payload.lastName} (${res.data?.admissionNumber || 'Enrolled'}) registered successfully!${provNote}`
+        );
         loadData();
       }
     } catch (err: unknown) {
@@ -289,9 +307,44 @@ export default function AdminStudentsPage() {
     }
   };
 
+  const handleRetryProvisioning = async (student: AdminStudentItem) => {
+    try {
+      const res = await api.students.retryProvisioning(student.id);
+      const status = (res.data as { provisioningStatus?: string; error?: string })?.provisioningStatus;
+      showToast(
+        status === 'ready'
+          ? `Student login provisioned cleanly for ${student.admissionNumber}!`
+          : `Provisioning retry failed: ${(res.data as { error?: string })?.error || 'Check auth settings'}`
+      );
+      void loadData();
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Provisioning retry failed');
+    }
+  };
+
+  const handleLifecycleTransfer = async (action: 'section_transfer' | 'withdraw') => {
+    if (!selectedStudent) return;
+    if (action === 'withdraw') {
+      const reason = prompt('Reason for withdrawing student enrollment (min 3 chars):');
+      if (!reason || reason.trim().length < 3) return;
+      try {
+        await api.students.lifecycleAction(selectedStudent.id, {
+          action: 'withdraw',
+          reason: reason.trim(),
+        });
+        showToast('Student withdrawn from active cohort.');
+        setSelectedStudent(null);
+        void loadData();
+      } catch (err: unknown) {
+        alert(err instanceof Error ? err.message : 'Failed to withdraw student');
+      }
+    }
+  };
+
   const handleIssueCertificate = async (certType: 'bonafide' | 'transfer' | 'character' | 'fee_clearance') => {
     if (!selectedStudent) return;
-    const activeEnr = studentDetail?.enrollments?.[0];
+    const activeEnr =
+      studentDetail?.enrollments?.find((e) => e.status === 'active') || studentDetail?.enrollments?.[0];
     if (!activeEnr?.id) {
       alert('No enrollment record available for certificate issue.');
       return;
@@ -454,20 +507,24 @@ export default function AdminStudentsPage() {
           >
             <option value="">All Classes</option>
             {classes.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name} {c.stream !== 'General' ? `(${c.stream})` : ''}
+              <option key={c.offeringId || c.id} value={c.offeringId || c.id}>
+                {c.displayName || `${c.name}${c.stream && c.stream !== 'General' ? ` (${c.stream})` : ''}`}
               </option>
             ))}
           </select>
         </div>
 
         <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto">
-          <Button variant="outline" onClick={() => setIsImportModalOpen(true)} className="text-xs shrink-0">
-            Bulk Import CSV
-          </Button>
-          <Button onClick={() => setIsModalOpen(true)} className="gap-2 shrink-0 flex-1 sm:flex-initial justify-center bg-indigo-600 hover:bg-indigo-700 text-white font-bold">
-            <Plus className="w-4 h-4" /> Register New Student
-          </Button>
+          {!isReadOnlySession && (
+            <>
+              <Button variant="outline" onClick={() => setIsImportModalOpen(true)} className="text-xs shrink-0">
+                Bulk Import CSV
+              </Button>
+              <Button onClick={() => setIsModalOpen(true)} className="gap-2 shrink-0 flex-1 sm:flex-initial justify-center bg-indigo-600 hover:bg-indigo-700 text-white font-bold">
+                <Plus className="w-4 h-4" /> Register New Student
+              </Button>
+            </>
+          )}
         </div>
       </div>
 
@@ -674,7 +731,7 @@ export default function AdminStudentsPage() {
               required
               value={newStudent.classId}
               onChange={(e) => {
-                const nextCls = classes.find((c) => c.id === e.target.value);
+                const nextCls = classes.find((c) => (c.offeringId || c.id) === e.target.value || c.id === e.target.value);
                 setNewStudent({
                   ...newStudent,
                   classId: e.target.value,
@@ -683,7 +740,10 @@ export default function AdminStudentsPage() {
               }}
               options={
                 classes.length > 0
-                  ? classes.map((c) => ({ value: c.id, label: `${c.name}${c.sections?.length ? ` (${c.sections.length} sec)` : ''}` }))
+                  ? classes.map((c) => ({
+                      value: c.offeringId || c.id,
+                      label: `${c.displayName || c.name}${c.sections?.length ? ` (${c.sections.length} sec)` : ''}`,
+                    }))
                   : [{ value: '', label: 'Loading classes...' }]
               }
             />
@@ -693,7 +753,7 @@ export default function AdminStudentsPage() {
               value={newStudent.sectionId}
               onChange={(e) => setNewStudent({ ...newStudent, sectionId: e.target.value })}
               options={
-                (classes.find((c) => c.id === newStudent.classId)?.sections || []).map((sec) => ({
+                (classes.find((c) => (c.offeringId || c.id) === newStudent.classId || c.id === newStudent.classId)?.sections || []).map((sec) => ({
                   value: sec.id,
                   label: `Section ${sec.name}`,
                 }))
@@ -861,6 +921,17 @@ export default function AdminStudentsPage() {
                 </div>
 
                 <div className="flex flex-wrap gap-1.5 pt-1">
+                  {(selectedStudent.provisioningStatus === 'failed' || selectedStudent.provisioningStatus === 'pending' || selectedStudent.provisioningStatus === 'not_started') && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void handleRetryProvisioning(selectedStudent)}
+                      className="text-[11px] border-amber-300 text-amber-800 hover:bg-amber-50"
+                    >
+                      Retry Login Provisioning ({selectedStudent.provisioningStatus})
+                    </Button>
+                  )}
                   <Button type="button" size="sm" variant="outline" onClick={() => handleIssueCertificate('bonafide')} className="text-[11px]">
                     Issue Bonafide
                   </Button>
@@ -870,6 +941,17 @@ export default function AdminStudentsPage() {
                   <Button type="button" size="sm" variant="outline" onClick={() => handleIssueCertificate('transfer')} className="text-[11px]">
                     Issue TC
                   </Button>
+                  {selectedStudent.status === 'active' && !isReadOnlySession && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void handleLifecycleTransfer('withdraw')}
+                      className="text-[11px] text-rose-700 border-rose-200 hover:bg-rose-50"
+                    >
+                      Withdraw Enrollment
+                    </Button>
+                  )}
                 </div>
               </div>
             )}

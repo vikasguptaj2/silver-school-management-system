@@ -114,22 +114,26 @@ export async function submitSubjectMarks(params: {
   }[];
   requestId: string;
 }) {
-  await assertTeacherExamSubjectScope(params.actor, params.examSubjectId);
+  const teacherScope = await assertTeacherExamSubjectScope(params.actor, params.examSubjectId);
 
   return withTransaction(async (client) => {
     const subRes = await client.query<{
       id: string;
       exam_id: string;
       class_offering_id: string;
+      subject_id: string;
       max_marks: number;
       is_published: boolean;
       exam_status: string;
+      session_status: string;
     }>(
-      `SELECT es.id, es.exam_id, es.class_offering_id, es.max_marks, e.is_published, e.status AS exam_status
+      `SELECT es.id, es.exam_id, es.class_offering_id, es.subject_id, es.max_marks,
+              e.is_published, e.status AS exam_status, sess.status AS session_status
        FROM public.exam_subjects es
        JOIN public.exams e ON e.id = es.exam_id
+       JOIN public.academic_sessions sess ON sess.id = e.academic_session_id
        WHERE es.id = $1 AND es.school_id = $2
-       FOR UPDATE`,
+       FOR UPDATE OF es, e`,
       [params.examSubjectId, params.actor.schoolId]
     );
 
@@ -138,11 +142,11 @@ export async function submitSubjectMarks(params: {
       throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Exam subject not found.', httpStatus: 404 });
     }
 
-    // Fixes BUG-006 / SEC-F06: Lock mutations once published
-    if (es.is_published || es.exam_status === 'archived') {
+    // Fixes BUG-006 / SEC-F06: Lock mutations once published or session archived
+    if (es.is_published || es.exam_status === 'archived' || es.session_status === 'archived') {
       throw new DomainError({
         code: ERROR_CODES.SESSION_LOCKED,
-        message: 'Marks cannot be altered after exam results have been published.',
+        message: 'Marks cannot be altered after exam results are published or the academic session is archived.',
         httpStatus: 409,
       });
     }
@@ -151,16 +155,26 @@ export async function submitSubjectMarks(params: {
     const saved = [];
 
     for (const entry of params.entries) {
-      const enrCheck = await client.query<{ id: string }>(
-        `SELECT id FROM public.student_enrollments
-         WHERE id = $1 AND school_id = $2 AND class_offering_id = $3 LIMIT 1`,
+      const enrCheck = await client.query<{ id: string; section_id: string; status: string }>(
+        `SELECT id, section_id, status
+         FROM public.student_enrollments
+         WHERE id = $1 AND school_id = $2 AND class_offering_id = $3
+         LIMIT 1`,
         [entry.enrollmentId, params.actor.schoolId, es.class_offering_id]
       );
-      if (enrCheck.rowCount === 0) {
+      const enr = enrCheck.rows[0];
+      if (!enr) {
         throw new DomainError({
           code: ERROR_CODES.VALIDATION_FAILED,
           message: 'Student enrollment does not match exam class offering.',
           httpStatus: 400,
+        });
+      }
+      if (!teacherScope.unrestricted && !teacherScope.authorizedSectionIds!.has(enr.section_id)) {
+        throw new DomainError({
+          code: ERROR_CODES.ACCESS_DENIED,
+          message: 'Section authorization denied: you can only enter marks for students in your assigned class section.',
+          httpStatus: 403,
         });
       }
 
@@ -237,14 +251,101 @@ export async function publishExamResults(params: {
       academic_session_id: string;
       publish_version: number;
       status: string;
+      is_published: boolean;
+      session_status: string;
     }>(
-      `SELECT id, name, academic_session_id, publish_version, status
-       FROM public.exams WHERE id = $1 AND school_id = $2 FOR UPDATE`,
+      `SELECT e.id, e.name, e.academic_session_id, e.publish_version, e.status, e.is_published,
+              sess.status AS session_status
+       FROM public.exams e
+       JOIN public.academic_sessions sess ON sess.id = e.academic_session_id
+       WHERE e.id = $1 AND e.school_id = $2
+       FOR UPDATE OF e`,
       [params.examId, params.actor.schoolId]
     );
     const ex = exRes.rows[0];
     if (!ex) {
       throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Exam not found.', httpStatus: 404 });
+    }
+    if (ex.session_status === 'archived' || ex.status === 'archived') {
+      throw new DomainError({
+        code: ERROR_CODES.SESSION_LOCKED,
+        message: 'Archived examinations or archived academic sessions cannot be republished.',
+        httpStatus: 409,
+      });
+    }
+    if (ex.is_published && ex.status === 'published') {
+      const existingCardsRes = await client.query<{ cnt: string }>(
+        `SELECT count(*)::text AS cnt
+         FROM public.report_cards
+         WHERE school_id = $1 AND exam_id = $2 AND publish_version = $3`,
+        [params.actor.schoolId, ex.id, ex.publish_version]
+      );
+      return {
+        examId: ex.id,
+        isPublished: true,
+        publishVersion: ex.publish_version,
+        reportCards: Number(existingCardsRes.rows[0]?.cnt ?? 0),
+        alreadyPublished: true,
+      };
+    }
+    if (ex.status === 'correction_requested') {
+      throw new DomainError({
+        code: ERROR_CODES.VERSION_CONFLICT,
+        message: 'Resolve open exam correction requests before publishing results.',
+        httpStatus: 409,
+      });
+    }
+
+    const subjCountRes = await client.query<{ cnt: string }>(
+      `SELECT count(*)::text AS cnt FROM public.exam_subjects WHERE exam_id = $1 AND school_id = $2`,
+      [ex.id, params.actor.schoolId]
+    );
+    if (Number(subjCountRes.rows[0]?.cnt ?? 0) === 0) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: 'Exam cannot be published without any configured exam subjects.',
+        httpStatus: 422,
+      });
+    }
+
+    const blockedMarksRes = await client.query<{
+      not_entered_count: string;
+      correction_count: string;
+      total_count: string;
+    }>(
+      `SELECT
+         COUNT(*) FILTER (
+           WHERE sm.assessment_status = 'not_entered'
+              OR (sm.assessment_status = 'present' AND sm.marks_obtained IS NULL)
+         )::text AS not_entered_count,
+         COUNT(*) FILTER (WHERE sm.submission_state = 'correction_requested')::text AS correction_count,
+         COUNT(*)::text AS total_count
+       FROM public.student_marks sm
+       JOIN public.exam_subjects es ON es.id = sm.exam_subject_id
+       WHERE es.exam_id = $1 AND sm.school_id = $2`,
+      [ex.id, params.actor.schoolId]
+    );
+    const readiness = blockedMarksRes.rows[0]!;
+    if (Number(readiness.total_count) === 0) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: 'At least one student mark record must be entered before publishing exam results.',
+        httpStatus: 422,
+      });
+    }
+    if (Number(readiness.correction_count) > 0) {
+      throw new DomainError({
+        code: ERROR_CODES.VERSION_CONFLICT,
+        message: `${readiness.correction_count} mark entries still require teacher correction before publication.`,
+        httpStatus: 409,
+      });
+    }
+    if (Number(readiness.not_entered_count) > 0) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: `${readiness.not_entered_count} student mark entries are still marked not_entered. Record marks or mark absent/exempt before publishing.`,
+        httpStatus: 422,
+      });
     }
 
     const nextVersion = ex.publish_version + 1;
@@ -286,7 +387,8 @@ export async function publishExamResults(params: {
        JOIN public.class_offerings co ON co.id = se.class_offering_id
        JOIN public.classes c ON c.id = co.class_id
        JOIN public.sections sec ON sec.id = se.section_id
-       WHERE es.exam_id = $1 AND sm.school_id = $2`,
+       WHERE es.exam_id = $1 AND sm.school_id = $2
+       ORDER BY se.id ASC, sub.name ASC`,
       [ex.id, params.actor.schoolId]
     );
 
@@ -302,13 +404,24 @@ export async function publishExamResults(params: {
       const first = subjects[0]!;
       let totalObtained = 0;
       let totalMax = 0;
+      let failedAnySubject = false;
+
       for (const s of subjects) {
+        if (s.assessment_status === 'exempt') continue;
+        totalMax += s.max_marks;
+        if (s.assessment_status === 'absent') {
+          failedAnySubject = true;
+          continue;
+        }
         if (s.assessment_status === 'present' && s.marks_obtained !== null) {
-          totalObtained += Number(s.marks_obtained);
-          totalMax += s.max_marks;
+          const val = Number(s.marks_obtained);
+          totalObtained += val;
+          if (val < s.pass_marks) failedAnySubject = true;
         }
       }
       const percentage = totalMax > 0 ? Math.round((totalObtained / totalMax) * 10000) / 100 : 0;
+      const overallGrade = computeLetterGrade(totalObtained, totalMax || 100, totalMax > 0 ? 'present' : 'exempt');
+      const resultStatus = totalMax === 0 ? 'EXEMPT' : failedAnySubject ? 'FAIL' : 'PASS';
       const snapshot = {
         examName: ex.name,
         publishVersion: nextVersion,
@@ -319,6 +432,8 @@ export async function publishExamResults(params: {
         totalObtained,
         totalMax,
         percentage,
+        overallGrade,
+        resultStatus,
         subjects: subjects.map((s) => ({
           subject: s.subject_name,
           maxMarks: s.max_marks,
@@ -331,7 +446,8 @@ export async function publishExamResults(params: {
 
       await client.query(
         `INSERT INTO public.report_cards (school_id, exam_id, enrollment_id, publish_version, snapshot_json, published_by)
-         VALUES ($1, $2, $3, $4, $5::jsonb, $6)`,
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+         ON CONFLICT (school_id, exam_id, enrollment_id, publish_version) DO NOTHING`,
         [params.actor.schoolId, ex.id, enrollmentId, nextVersion, JSON.stringify(snapshot), params.actor.userId]
       );
       generatedCards++;
@@ -524,7 +640,11 @@ export async function getExamSubjectMarksRoster(params: {
   examSubjectId: string;
   sectionId?: string;
 }) {
-  await assertTeacherExamSubjectScope(params.actor, params.examSubjectId);
+  await assertTeacherExamSubjectScope(
+    params.actor,
+    params.examSubjectId,
+    params.sectionId ? [params.sectionId] : undefined
+  );
 
   const esRes = await dbQuery<{
     id: string;
@@ -565,13 +685,20 @@ export async function getExamSubjectMarksRoster(params: {
     teacherSectionFilter += ` AND se.section_id = $${idx++}`;
     values.push(params.sectionId);
   }
-  if (params.actor.activeRole === 'teacher' && params.actor.teacherId) {
+  if (params.actor.activeRole === 'teacher' && params.actor.teacherId && !hasPermission(params.actor, 'exams.manage')) {
+    const subParam = idx++;
+    const teachParam = idx++;
     teacherSectionFilter += ` AND EXISTS (
       SELECT 1 FROM public.teacher_allocations ta
-      WHERE ta.school_id = se.school_id AND ta.academic_session_id = se.academic_session_id
-        AND ta.section_id = se.section_id AND ta.teacher_id = $${idx++} AND ta.status = 'active'
+      WHERE ta.school_id = se.school_id
+        AND ta.academic_session_id = se.academic_session_id
+        AND ta.class_offering_id = se.class_offering_id
+        AND ta.section_id = se.section_id
+        AND (ta.subject_id = $${subParam} OR ta.assignment_type = 'class_teacher')
+        AND ta.teacher_id = $${teachParam}
+        AND ta.status = 'active'
     )`;
-    values.push(params.actor.teacherId);
+    values.push(es.subject_id, params.actor.teacherId);
   }
 
   const rosterRes = await dbQuery(
@@ -586,7 +713,7 @@ export async function getExamSubjectMarksRoster(params: {
      WHERE se.school_id = $1
        AND se.academic_session_id = $2
        AND se.class_offering_id = $3
-       AND se.status IN ('active', 'prepared')
+       AND se.status IN ('active', 'prepared', 'completed', 'retained', 'graduated')
        ${teacherSectionFilter}
      ORDER BY sec.name ASC, se.roll_number ASC NULLS LAST, st.first_name ASC`,
     values

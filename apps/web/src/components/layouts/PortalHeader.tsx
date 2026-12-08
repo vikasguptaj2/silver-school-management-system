@@ -8,11 +8,13 @@ import { Input } from '../ui/Input';
 import { Modal } from '../ui/Modal';
 import { useAuth } from '../../hooks/useAuth';
 import { api } from '../../lib/api';
+import { AcademicSessionSelector } from '../academic/AcademicSessionSelector';
 
 export interface PortalHeaderProps {
   title: string;
   subtitle?: string;
   role: 'admin' | 'teacher' | 'student' | 'parent';
+  showSessionSelector?: boolean;
   onToggleSidebar?: () => void;
 }
 
@@ -28,7 +30,13 @@ const ROLE_LABELS: Record<string, string> = {
   parent: 'Parent / Guardian',
 };
 
-export function PortalHeader({ title, subtitle, role, onToggleSidebar }: PortalHeaderProps) {
+export function PortalHeader({
+  title,
+  subtitle,
+  role,
+  showSessionSelector = false,
+  onToggleSidebar,
+}: PortalHeaderProps) {
   const { user, switchRole, refreshSession } = useAuth();
   const [isPwdModalOpen, setIsPwdModalOpen] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
@@ -128,6 +136,12 @@ export function PortalHeader({ title, subtitle, role, onToggleSidebar }: PortalH
         </div>
 
         <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
+          {showSessionSelector && (
+            <div className="hidden md:flex items-center">
+              <AcademicSessionSelector compact />
+            </div>
+          )}
+
           {user?.mustChangePassword && (
             <button
               type="button"

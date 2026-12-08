@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
@@ -8,6 +8,7 @@ import { Badge } from '../../../components/ui/Badge';
 import { Modal } from '../../../components/ui/Modal';
 import { Select } from '../../../components/ui/Select';
 import { api } from '../../../lib/api';
+import { useAcademicSession } from '../../../hooks/useAcademicSession';
 import {
   CheckCircle,
   AlertCircle,
@@ -73,17 +74,14 @@ interface TeacherOptionItem {
   specialization?: string;
 }
 
-interface ClassSessionItem {
-  id: string;
-  name: string;
-  startDate?: string;
-  endDate?: string;
-  status?: string;
-  isDefault?: boolean;
-  isCurrent?: boolean;
-}
-
 export default function AdminClassesPage() {
+  const {
+    sessions: allSessions,
+    selectedSessionId,
+    selectedSession,
+    isReadOnlySession,
+    refreshSessions,
+  } = useAcademicSession();
   const [classesList, setClassesList] = useState<AdminClassItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [selectedClass, setSelectedClass] = useState<AdminClassItem | null>(null);
@@ -97,7 +95,6 @@ export default function AdminClassesPage() {
 
   // Quick Assign Teacher to this Class State
   const [allTeachers, setAllTeachers] = useState<TeacherOptionItem[]>([]);
-  const [allSessions, setAllSessions] = useState<ClassSessionItem[]>([]);
   const [assignTeacherId, setAssignTeacherId] = useState('');
   const [assignSectionId, setAssignSectionId] = useState('');
   const [assignSubjectId, setAssignSubjectId] = useState('');
@@ -115,10 +112,10 @@ export default function AdminClassesPage() {
     setTimeout(() => setToastMessage(null), 4000);
   };
 
-  const loadClasses = async () => {
+  const loadClasses = useCallback(async () => {
     setIsLoading(true);
     try {
-      const res = await api.classes.list();
+      const res = await api.classes.list(selectedSessionId || undefined);
       if (res.data) {
         setClassesList(res.data);
       }
@@ -127,21 +124,13 @@ export default function AdminClassesPage() {
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [selectedSessionId]);
 
   useEffect(() => {
     async function loadMetadata() {
       try {
-        const [teachersRes, sessRes] = await Promise.all([
-          api.teachers.list({ limit: 100 }),
-          api.classes.getSessions(),
-        ]);
+        const teachersRes = await api.teachers.list({ limit: 100 });
         if (teachersRes.data) setAllTeachers(teachersRes.data);
-        if (sessRes.data && sessRes.data.length > 0) {
-          setAllSessions(sessRes.data);
-          const current = sessRes.data.find((s: ClassSessionItem) => Boolean(s.isCurrent)) || sessRes.data[0];
-          setAssignSessionId(current.id);
-        }
       } catch (err) {
         console.error('Failed to load assignment metadata', err);
       }
@@ -151,7 +140,15 @@ export default function AdminClassesPage() {
       void loadMetadata();
     }, 0);
     return () => clearTimeout(timer);
-  }, []);
+  }, [loadClasses]);
+
+  useEffect(() => {
+    if (!selectedSessionId) return;
+    const timer = setTimeout(() => {
+      setAssignSessionId(selectedSessionId);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [selectedSessionId]);
 
   const handleOpenManage = async (cls: AdminClassItem) => {
     setSelectedClass(cls);
@@ -161,9 +158,13 @@ export default function AdminClassesPage() {
     setActiveTab('students');
 
     try {
+      const filterParams = {
+        academicSessionId: selectedSessionId || undefined,
+        offeringId: cls.offeringId || undefined,
+      };
       const [stuRes, teachRes, subRes] = await Promise.all([
-        api.classes.getStudents(cls.id),
-        api.classes.getTeachers(cls.id),
+        api.classes.getStudents(cls.id, filterParams),
+        api.classes.getTeachers(cls.id, filterParams),
         api.classes.getSubjects(cls.offeringId || undefined),
       ]);
       if (stuRes.data) setClassStudents(stuRes.data);
@@ -225,9 +226,12 @@ export default function AdminClassesPage() {
       setAssignTeacherId('');
       setAssignSubjectId('');
 
-      const freshTeachRes = await api.classes.getTeachers(selectedClass.id);
+      const freshTeachRes = await api.classes.getTeachers(selectedClass.id, {
+        academicSessionId: selectedSessionId || undefined,
+        offeringId: selectedClass.offeringId || undefined,
+      });
       if (freshTeachRes.data) setClassTeachers(freshTeachRes.data);
-      loadClasses();
+      void loadClasses();
     } catch (err: unknown) {
       setAssignError(err instanceof Error ? err.message : 'Failed to assign faculty to class');
     } finally {
@@ -259,10 +263,9 @@ export default function AdminClassesPage() {
       await api.classes.createSession(newSessionForm);
       setIsSessionModalOpen(false);
       setNewSessionForm({ name: '', startDate: '', endDate: '', setAsDefault: false });
-      const sessRes = await api.classes.getSessions();
-      if (sessRes.data) setAllSessions(sessRes.data);
+      await refreshSessions();
       showToast('Academic session created!');
-      loadClasses();
+      void loadClasses();
     } catch (err: unknown) {
       alert(err instanceof Error ? err.message : 'Failed to create session');
     }
@@ -272,10 +275,9 @@ export default function AdminClassesPage() {
     if (!confirm('Activate and set this academic session as school default?')) return;
     try {
       await api.classes.activateSession(sessionId);
-      const sessRes = await api.classes.getSessions();
-      if (sessRes.data) setAllSessions(sessRes.data);
+      await refreshSessions();
       showToast('Active academic session updated cleanly!');
-      loadClasses();
+      void loadClasses();
     } catch (err: unknown) {
       alert(err instanceof Error ? err.message : 'Failed to activate session');
     }
@@ -285,10 +287,9 @@ export default function AdminClassesPage() {
     if (!confirm(`Transition this academic session to "${status.toUpperCase()}" state?`)) return;
     try {
       await api.classes.updateSessionStatus(sessionId, status);
-      const sessRes = await api.classes.getSessions();
-      if (sessRes.data) setAllSessions(sessRes.data);
+      await refreshSessions();
       showToast(`Academic session marked ${status}.`);
-      loadClasses();
+      void loadClasses();
     } catch (err: unknown) {
       alert(err instanceof Error ? err.message : `Failed to mark session ${status}`);
     }
@@ -302,10 +303,13 @@ export default function AdminClassesPage() {
       showToast('Faculty assignment removed.');
 
       if (selectedClass) {
-        const freshTeachRes = await api.classes.getTeachers(selectedClass.id);
+        const freshTeachRes = await api.classes.getTeachers(selectedClass.id, {
+          academicSessionId: selectedSessionId || undefined,
+          offeringId: selectedClass.offeringId || undefined,
+        });
         if (freshTeachRes.data) setClassTeachers(freshTeachRes.data);
       }
-      loadClasses();
+      void loadClasses();
     } catch (err: unknown) {
       alert(err instanceof Error ? err.message : 'Failed to remove assignment');
     }
@@ -372,7 +376,7 @@ export default function AdminClassesPage() {
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {classesList.map((cls) => (
-                  <tr key={cls.id} className="hover:bg-slate-50/80 transition-colors">
+                  <tr key={cls.offeringId || cls.id} className="hover:bg-slate-50/80 transition-colors">
                     <td className="px-6 py-4 font-bold text-slate-900 text-sm">
                       {cls.name}
                     </td>
@@ -557,7 +561,8 @@ export default function AdminClassesPage() {
                               </Badge>
                             </div>
                             <p className="text-[11px] text-slate-500 mt-0.5">
-                              Specialization: {alloc.teacher?.specialization} • Session: {alloc.academicSession?.name || '2026-27'}
+                              Specialization: {alloc.teacher?.specialization || 'Academic Faculty'} • Session:{' '}
+                              {alloc.academicSession?.name || selectedSession?.name || 'Active Session'}
                             </p>
                           </div>
 
@@ -575,6 +580,7 @@ export default function AdminClassesPage() {
                 </div>
 
                 {/* Quick Assign Faculty Form */}
+                {!isReadOnlySession && (
                 <form onSubmit={handleAssignTeacherToClass} className="p-4 bg-indigo-50/60 rounded-2xl border border-indigo-100 space-y-3">
                   <h4 className="text-xs font-bold text-indigo-950 uppercase tracking-wider flex items-center gap-2">
                     <Plus className="w-4 h-4 text-indigo-600" />
@@ -637,8 +643,9 @@ export default function AdminClassesPage() {
                     </Button>
                   </div>
                 </form>
+                )}
 
-                {selectedClass.offeringId && (
+                {selectedClass.offeringId && !isReadOnlySession && (
                   <form onSubmit={handleCreateSection} className="p-3 bg-slate-50 rounded-xl border border-slate-200 flex flex-wrap items-end gap-2 text-xs">
                     <div className="flex-1 min-w-[120px]">
                       <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Add Section</label>

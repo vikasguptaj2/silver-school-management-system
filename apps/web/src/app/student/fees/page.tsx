@@ -103,10 +103,12 @@ export default function StudentFeesPage() {
     const controller = new AbortController();
     async function resolveIdentity() {
       try {
-        const queryStudentId =
-          typeof window !== 'undefined'
-            ? new URLSearchParams(window.location.search).get('studentId') || ''
-            : '';
+        const sp = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+        const queryStudentId = sp?.get('studentId') || '';
+        const querySessionId = sp?.get('academicSessionId') || '';
+        if (querySessionId) {
+          setSelectedSessionId(querySessionId);
+        }
 
         if (isParent) {
           const childRes = await api.guardians.myChildren(controller.signal);

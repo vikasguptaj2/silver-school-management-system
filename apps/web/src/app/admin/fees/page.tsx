@@ -12,6 +12,7 @@ import { Modal } from '../../../components/ui/Modal';
 import { OfficialReceiptModal, type OfficialReceiptData } from '../../../components/finance/OfficialReceiptModal';
 import { api } from '../../../lib/api';
 import { formatCurrency, formatDate } from '../../../lib/utils';
+import { useAcademicSession } from '../../../hooks/useAcademicSession';
 import {
   CreditCard,
   CheckCircle,
@@ -30,13 +31,18 @@ import {
 } from 'lucide-react';
 import {
   getAcademicMonthsForSession,
+  getDefaultAcademicMonth,
   formatAcademicMonth,
+  parseAcademicSession,
   cleanMonthName,
 } from '@sdicusasa/shared';
 
 interface ClassOption {
   id: string;
+  offeringId?: string | null;
   name: string;
+  displayName?: string;
+  stream?: string;
 }
 
 interface MonthlyFeeItem {
@@ -82,6 +88,7 @@ interface MatrixRowItem {
 
 interface ClassSummaryRow {
   classId: string;
+  classOfferingId?: string;
   className: string;
   expected: number;
   paid: number;
@@ -99,13 +106,6 @@ interface FeeStructureItem {
   class?: { name?: string };
   category?: { name?: string };
   academicSession?: { name?: string };
-}
-
-interface FeeSessionItem {
-  id: string;
-  name: string;
-  isDefault?: boolean;
-  isCurrent?: boolean;
 }
 
 interface CashClosingItem {
@@ -141,14 +141,21 @@ interface ReconciliationData {
 }
 
 export default function AdminFeesPage() {
+  const { sessions, selectedSessionId, selectedSession, isReadOnlySession } = useAcademicSession();
   const [activeTab, setActiveTab] = useState<'monthly' | 'matrix' | 'tariffs' | 'classes' | 'closing' | 'reconciliation'>('monthly');
+
+  const initialSessionInfo = useMemo(
+    () => parseAcademicSession(selectedSession),
+    [selectedSession]
+  );
+  const initialDefaultMonth = useMemo(() => getDefaultAcademicMonth(initialSessionInfo), [initialSessionInfo]);
 
   // Stats State (Live from DB)
   const [stats, setStats] = useState({
-    academicSessionName: '2026-27',
-    currentMonth: 'August',
-    currentMonthLabel: 'August 2026',
-    currentYear: 2026,
+    academicSessionName: initialSessionInfo.sessionName,
+    currentMonth: initialDefaultMonth.month,
+    currentMonthLabel: initialDefaultMonth.label,
+    currentYear: initialDefaultMonth.year,
     expectedCollection: 0,
     totalPaid: 0,
     totalDue: 0,
@@ -157,26 +164,27 @@ export default function AdminFeesPage() {
     dueCount: 0,
   });
 
-  // Dynamic 12 Academic Months for Current Academic Session
+  // Dynamic 12 Academic Months for Selected Academic Session
   const sessionMonths = useMemo(() => {
-    return getAcademicMonthsForSession(stats.academicSessionName);
-  }, [stats.academicSessionName]);
+    return getAcademicMonthsForSession(selectedSession?.name || stats.academicSessionName);
+  }, [selectedSession?.name, stats.academicSessionName]);
 
-  // Global Filter State (Initialized to resolved month with year)
-  const [selectedMonth, setSelectedMonth] = useState('August 2026');
+  // Global Filter State ('all' shows complete session obligations across months by default)
+  const [selectedMonth, setSelectedMonth] = useState('all');
   const [selectedClass, setSelectedClass] = useState('');
   const [selectedStatus, setSelectedStatus] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
 
   // Keep selectedMonth derived whenever academic session changes
   const effectiveMonth = useMemo(() => {
+    if (selectedMonth === 'all') return 'all';
     if (sessionMonths.length === 0) return selectedMonth;
     const clean = cleanMonthName(selectedMonth);
     const matching = sessionMonths.find(
       (m) => m.label === selectedMonth || (clean && m.month === clean)
     );
     if (matching) return matching.label;
-    return sessionMonths[4]?.label || sessionMonths[0]?.label || selectedMonth;
+    return 'all';
   }, [sessionMonths, selectedMonth]);
 
   // Data States
@@ -233,7 +241,6 @@ export default function AdminFeesPage() {
   const [editTariffDueDate, setEditTariffDueDate] = useState('');
 
   // Dialog State: Generate Monthly Charges & Adjustment
-  const [sessions, setSessions] = useState<FeeSessionItem[]>([]);
   const [isGenerateModalOpen, setIsGenerateModalOpen] = useState(false);
   const [genForm, setGenForm] = useState({ academicSessionId: '', periodKey: '', monthLabel: '', dueDate: '' });
   const [adjustItem, setAdjustItem] = useState<MonthlyFeeItem | null>(null);
@@ -252,27 +259,35 @@ export default function AdminFeesPage() {
     setTimeout(() => setToastMessage(null), 4000);
   };
 
-  // 1. Load Initial Classes & Structures
+  const selectedClassObj = useMemo(
+    () => classesList.find((c) => (c.offeringId || c.id) === selectedClass || c.id === selectedClass),
+    [classesList, selectedClass]
+  );
+  const selectedClassOfferingFilter = selectedClassObj?.offeringId || undefined;
+  const selectedClassIdFilter =
+    selectedClassObj && !selectedClassObj.offeringId ? selectedClassObj.id : undefined;
+
+  useEffect(() => {
+    if (!selectedSessionId) return;
+    const timer = setTimeout(() => {
+      setGenForm((prev) => (prev.academicSessionId === selectedSessionId ? prev : { ...prev, academicSessionId: selectedSessionId }));
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [selectedSessionId]);
+
+  // 1. Load Initial Classes & Structures for active/selected session
   const loadMetadata = useCallback(async () => {
     try {
-      const [clsRes, structRes, sessRes] = await Promise.all([
-        api.classes.list(),
-        api.fees.getStructures(),
-        api.classes.getSessions(),
+      const [clsRes, structRes] = await Promise.all([
+        api.classes.list(selectedSessionId || undefined),
+        api.fees.getStructures(selectedSessionId || undefined),
       ]);
       if (clsRes.data) setClassesList(clsRes.data);
       if (structRes.data) setStructures(structRes.data);
-      if (sessRes.data) {
-        setSessions(sessRes.data);
-        const cur = sessRes.data.find((s: FeeSessionItem) => Boolean(s.isDefault || s.isCurrent)) || sessRes.data[0];
-        if (cur) {
-          setGenForm((prev) => (prev.academicSessionId ? prev : { ...prev, academicSessionId: cur.id }));
-        }
-      }
     } catch (err) {
       console.error('Failed to load fee metadata', err);
     }
-  }, []);
+  }, [selectedSessionId]);
 
   const loadClosing = useCallback(async () => {
     try {
@@ -298,20 +313,27 @@ export default function AdminFeesPage() {
   // 2. Load Stats
   const loadStats = useCallback(async () => {
     try {
-      const res = await api.fees.getStats(effectiveMonth, selectedClass || undefined);
+      const res = await api.fees.getStats({
+        academicSessionId: selectedSessionId || undefined,
+        month: effectiveMonth !== 'all' ? effectiveMonth : undefined,
+        classId: selectedClassIdFilter,
+        classOfferingId: selectedClassOfferingFilter,
+      });
       if (res.data) setStats(res.data);
     } catch (err) {
       console.error('Failed to load fee stats', err);
     }
-  }, [effectiveMonth, selectedClass]);
+  }, [selectedSessionId, effectiveMonth, selectedClassIdFilter, selectedClassOfferingFilter]);
 
   // 3. Load Main Working Data (Monthly Fees)
   const loadMonthlyFees = useCallback(async () => {
     setIsLoading(true);
     try {
       const res = await api.fees.getMonthlyFees({
-        month: effectiveMonth,
-        classId: selectedClass || undefined,
+        academicSessionId: selectedSessionId || undefined,
+        month: effectiveMonth !== 'all' ? effectiveMonth : undefined,
+        classId: selectedClassIdFilter,
+        classOfferingId: selectedClassOfferingFilter,
         status: selectedStatus !== 'all' ? selectedStatus : undefined,
         search: searchQuery.trim() || undefined,
         limit: 100,
@@ -322,29 +344,35 @@ export default function AdminFeesPage() {
     } finally {
       setIsLoading(false);
     }
-  }, [effectiveMonth, selectedClass, selectedStatus, searchQuery]);
+  }, [selectedSessionId, effectiveMonth, selectedClassIdFilter, selectedClassOfferingFilter, selectedStatus, searchQuery]);
 
   // 4. Load Secondary Tabs Data on-demand
   const loadMatrixData = useCallback(async () => {
     try {
       const res = await api.fees.getMonthlyMatrix({
-        classId: selectedClass || undefined,
+        academicSessionId: selectedSessionId || undefined,
+        classId: selectedClassIdFilter,
+        classOfferingId: selectedClassOfferingFilter,
         search: searchQuery.trim() || undefined,
+        limit: 50,
       });
       if (res.data) setMatrixData(res.data);
     } catch (err) {
       console.error('Failed to load matrix', err);
     }
-  }, [selectedClass, searchQuery]);
+  }, [selectedSessionId, selectedClassIdFilter, selectedClassOfferingFilter, searchQuery]);
 
   const loadClassSummary = useCallback(async () => {
     try {
-      const res = await api.fees.getClassSummary(effectiveMonth);
+      const res = await api.fees.getClassSummary({
+        academicSessionId: selectedSessionId || undefined,
+        month: effectiveMonth !== 'all' ? effectiveMonth : undefined,
+      });
       if (res.data) setClassSummary(res.data);
     } catch (err) {
       console.error('Failed to load class summary', err);
     }
-  }, [effectiveMonth]);
+  }, [selectedSessionId, effectiveMonth]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -608,6 +636,7 @@ export default function AdminFeesPage() {
               onChange={(e) => setSelectedMonth(e.target.value)}
               className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 shadow-2xs cursor-pointer"
             >
+              <option value="all">All Session Dues</option>
               {sessionMonths.map((m) => (
                 <option key={m.label} value={m.label}>
                   Month: {m.label}
@@ -623,8 +652,8 @@ export default function AdminFeesPage() {
             >
               <option value="">All Classes (1 to 12)</option>
               {classesList.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
+                <option key={c.offeringId || c.id} value={c.offeringId || c.id}>
+                  {c.displayName || c.name}
                 </option>
               ))}
             </select>
@@ -632,7 +661,7 @@ export default function AdminFeesPage() {
 
           <div className="flex items-center gap-2 text-xs font-semibold text-slate-500 self-start sm:self-auto">
             <span className="inline-block w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-            <span>Target: <strong className="text-slate-900">{stats.currentMonthLabel || effectiveMonth} Monthly Dues</strong></span>
+            <span>Target: <strong className="text-slate-900">{effectiveMonth === 'all' ? `${stats.academicSessionName} Full Session` : `${effectiveMonth} Dues`}</strong></span>
           </div>
         </div>
 
@@ -641,7 +670,7 @@ export default function AdminFeesPage() {
           <StatCard
             title="Expected Collection"
             value={formatCurrency(stats.expectedCollection)}
-            description={`${effectiveMonth} Total Obligation`}
+            description={`${effectiveMonth === 'all' ? `${stats.academicSessionName} Session` : effectiveMonth} Total Obligation`}
             icon={<DollarSign className="w-5 h-5" />}
             color="indigo"
           />
@@ -682,7 +711,7 @@ export default function AdminFeesPage() {
             }`}
           >
             <Receipt className="w-4 h-4" />
-            <span>Monthly Dues ({effectiveMonth})</span>
+            <span>{effectiveMonth === 'all' ? 'Fee Ledger (All)' : `Monthly Dues (${effectiveMonth})`}</span>
           </button>
 
           <button
@@ -777,9 +806,11 @@ export default function AdminFeesPage() {
                 <span className="text-xs font-semibold text-slate-500">
                   Showing <span className="font-bold text-slate-900">{monthlyFeesData.items.length}</span> fee items
                 </span>
-                <Button size="sm" variant="outline" onClick={() => setIsGenerateModalOpen(true)} className="text-xs gap-1.5">
-                  <Plus className="w-3.5 h-3.5" /> Generate Dues
-                </Button>
+                {!isReadOnlySession && (
+                  <Button size="sm" variant="outline" onClick={() => setIsGenerateModalOpen(true)} className="text-xs gap-1.5">
+                    <Plus className="w-3.5 h-3.5" /> Generate Dues
+                  </Button>
+                )}
               </div>
             </div>
 
@@ -831,6 +862,10 @@ export default function AdminFeesPage() {
                           {row.status === 'paid' ? (
                             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 font-bold text-[10px]">
                               ✓ Paid
+                            </span>
+                          ) : row.status === 'partial' ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-sky-50 border border-sky-200 text-sky-800 font-bold text-[10px]">
+                              ◐ Partial
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-50 border border-amber-200 text-amber-800 font-bold text-[10px]">
@@ -976,14 +1011,16 @@ export default function AdminFeesPage() {
                       <h4 className="text-sm font-bold text-slate-900">{st.class?.name}</h4>
                       <p className="text-[11px] text-slate-500 font-semibold">{st.category?.name || 'Tuition Fee'}</p>
                     </div>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => handleOpenEditTariff(st)}
-                      className="text-xs py-1 px-2 gap-1"
-                    >
-                      <Edit2 className="w-3 h-3" /> Edit
-                    </Button>
+                    {!isReadOnlySession && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => handleOpenEditTariff(st)}
+                        className="text-xs py-1 px-2 gap-1"
+                      >
+                        <Edit2 className="w-3 h-3" /> Edit
+                      </Button>
+                    )}
                   </div>
 
                   <div className="pt-2 border-t border-slate-100 flex items-baseline justify-between">
@@ -1022,7 +1059,7 @@ export default function AdminFeesPage() {
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {classSummary.map((c) => (
-                    <tr key={c.classId} className="hover:bg-slate-50/80 transition-colors">
+                    <tr key={c.classOfferingId || c.classId} className="hover:bg-slate-50/80 transition-colors">
                       <td className="py-3.5 px-4 font-bold text-slate-900">{c.className}</td>
                       <td className="py-3.5 px-4 text-right font-mono font-bold text-slate-900">
                         {formatCurrency(c.expected)}
@@ -1374,13 +1411,13 @@ export default function AdminFeesPage() {
           <Input
             label="Billing Period Key (Idempotent)"
             required
-            placeholder="e.g. 2026-08 or TERM-2"
+            placeholder={`e.g. ${initialDefaultMonth.year}-${String(initialDefaultMonth.monthIndex).padStart(2, '0')} or TERM-2`}
             value={genForm.periodKey}
             onChange={(e) => setGenForm({ ...genForm, periodKey: e.target.value })}
           />
           <Input
             label="Display Month / Label"
-            placeholder="e.g. August 2026"
+            placeholder={`e.g. ${initialDefaultMonth.label}`}
             value={genForm.monthLabel}
             onChange={(e) => setGenForm({ ...genForm, monthLabel: e.target.value })}
           />

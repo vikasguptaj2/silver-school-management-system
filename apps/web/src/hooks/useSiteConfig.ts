@@ -4,8 +4,20 @@ import { useState, useEffect, useCallback } from 'react';
 import { defaultSiteConfig } from '../config/site';
 import { api } from '../lib/api';
 
+export interface PublicAdmissionSessionOption {
+  id: string;
+  name: string;
+  startDate?: string;
+  endDate?: string;
+  status?: string;
+  isDefault?: boolean;
+}
+
 export function useSiteConfig() {
-  const [config, setConfig] = useState(defaultSiteConfig);
+  const [config, setConfig] = useState({
+    ...defaultSiteConfig,
+    availableAdmissionSessions: [] as PublicAdmissionSessionOption[],
+  });
 
   const syncFromServer = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -17,6 +29,8 @@ export function useSiteConfig() {
         curriculum?: unknown[];
         websiteContent?: Record<string, unknown>;
         admissionOpen?: boolean;
+        activeAcademicSession?: PublicAdmissionSessionOption | null;
+        availableAdmissionSessions?: PublicAdmissionSessionOption[];
       };
 
       const settingsObj = serverData.settings || {};
@@ -27,14 +41,23 @@ export function useSiteConfig() {
         ? serverData.curriculum
         : defaultSiteConfig.curriculum;
 
+      const resolvedSessionName =
+        serverData.activeAcademicSession?.name ||
+        (typeof settingsObj.academicSession === 'string' && settingsObj.academicSession.trim()) ||
+        defaultSiteConfig.academicSession;
+
       setConfig((prev) => ({
         ...prev,
         ...settingsObj,
+        academicSession: resolvedSessionName,
         phone: phone1,
         altPhone: phone2,
         alternatePhone: phone2,
         phones: [phone1, phone2].filter(Boolean),
         curriculum: serverCurriculum as typeof defaultSiteConfig.curriculum,
+        availableAdmissionSessions: Array.isArray(serverData.availableAdmissionSessions)
+          ? serverData.availableAdmissionSessions
+          : prev.availableAdmissionSessions,
       }));
     } catch {
       // Keep default fallback configuration safely for public presentation

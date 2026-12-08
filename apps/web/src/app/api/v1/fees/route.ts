@@ -1,7 +1,8 @@
 import { NextRequest } from 'next/server';
-import { paiseToRupees } from '@sdicusasa/shared';
+import { cleanMonthName, paiseToRupees, parseAcademicSession } from '@sdicusasa/shared';
 import { requireActor, requirePermission } from '@/server/auth/guards';
 import { camelizeRows, dbQuery } from '@/server/db/pool';
+import { normalizePeriodKeyForSession } from '@/server/modules/finance/finance.service';
 import { getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
 export async function GET(req: NextRequest) {
@@ -17,7 +18,20 @@ export async function GET(req: NextRequest) {
     const status = sp.get('status') || undefined;
     const search = sp.get('search')?.trim() || undefined;
     const academicSessionId = sp.get('academicSessionId') || undefined;
+    const month = sp.get('month')?.trim() || undefined;
+    const classOfferingId = sp.get('classOfferingId') || undefined;
     const classId = sp.get('classId') || undefined;
+    const sectionId = sp.get('sectionId') || undefined;
+    const feeCategoryId = sp.get('feeCategoryId') || undefined;
+
+    const sessRes = await dbQuery<{ id: string; name: string }>(
+      academicSessionId
+        ? `SELECT id, name FROM public.academic_sessions WHERE school_id = $1 AND id = $2 LIMIT 1`
+        : `SELECT id, name FROM public.academic_sessions WHERE school_id = $1 AND is_default = true LIMIT 1`,
+      academicSessionId ? [actor.schoolId, academicSessionId] : [actor.schoolId]
+    );
+    const targetSession = sessRes.rows[0];
+    const resolvedSessionName = targetSession?.name || parseAcademicSession().sessionName;
 
     const conditions = ['sf.school_id = $1'];
     const values: unknown[] = [actor.schoolId];
@@ -30,16 +44,39 @@ export async function GET(req: NextRequest) {
       conditions.push(`sess.is_default = true`);
     }
 
-    if (status) {
-      conditions.push(`sf.status = $${idx++}`);
-      values.push(status);
+    if (month && month.toLowerCase() !== 'all') {
+      const clean = cleanMonthName(month);
+      const norm = normalizePeriodKeyForSession(resolvedSessionName, month);
+      conditions.push(`(upper(sf.period_key) = upper($${idx}) OR sf.month_label ILIKE $${idx + 1})`);
+      values.push(norm.periodKey, `%${clean || month}%`);
+      idx += 2;
     }
-    if (classId) {
+
+    if (status && status !== 'all') {
+      if (status === 'due' || status === 'outstanding') {
+        conditions.push(`sf.status IN ('due', 'partial')`);
+      } else {
+        conditions.push(`sf.status = $${idx++}`);
+        values.push(status);
+      }
+    }
+    if (classOfferingId) {
+      conditions.push(`se.class_offering_id = $${idx++}`);
+      values.push(classOfferingId);
+    } else if (classId) {
       conditions.push(`co.class_id = $${idx++}`);
       values.push(classId);
     }
+    if (sectionId) {
+      conditions.push(`se.section_id = $${idx++}`);
+      values.push(sectionId);
+    }
+    if (feeCategoryId) {
+      conditions.push(`sf.fee_category_id = $${idx++}`);
+      values.push(feeCategoryId);
+    }
     if (search) {
-      // Server-side SQL search fixes BUG-014 broken in-memory limit*2 search pagination!
+      // Server-side SQL search preserves pagination accuracy
       conditions.push(`(st.admission_number ILIKE $${idx} OR st.first_name ILIKE $${idx} OR st.last_name ILIKE $${idx})`);
       values.push(`%${search}%`);
       idx++;

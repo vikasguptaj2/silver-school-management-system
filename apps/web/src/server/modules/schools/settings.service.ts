@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { ERROR_CODES } from '@sdicusasa/shared';
+import { ERROR_CODES, parseAcademicSession } from '@sdicusasa/shared';
 import { type AuthenticatedActor, resolveDefaultSchool } from '../../auth/auth.service';
 import { requirePermission } from '../../auth/guards';
 import { dbQuery, enforceRateLimit, withTransaction, writeAuditLog } from '../../db/pool';
@@ -7,28 +7,77 @@ import { DomainError } from '../../observability/http';
 
 export async function getPublicSchoolSettings(schoolCode?: string) {
   const school = await resolveDefaultSchool(schoolCode);
-  const res = await dbQuery<{
-    school_id: string;
-    settings_json: Record<string, unknown>;
-    curriculum_json: unknown[];
-    website_content_json: Record<string, unknown>;
-    academic_policy_json: Record<string, unknown>;
-    admission_open: boolean;
-    updated_at: Date;
-  }>(
-    `SELECT school_id, settings_json, curriculum_json, website_content_json, academic_policy_json, admission_open, updated_at
-     FROM public.school_settings
-     WHERE school_id = $1
-     LIMIT 1`,
-    [school.id]
-  );
+  const [res, sessionsRes] = await Promise.all([
+    dbQuery<{
+      school_id: string;
+      settings_json: Record<string, unknown>;
+      curriculum_json: unknown[];
+      website_content_json: Record<string, unknown>;
+      academic_policy_json: Record<string, unknown>;
+      admission_open: boolean;
+      updated_at: Date;
+    }>(
+      `SELECT school_id, settings_json, curriculum_json, website_content_json, academic_policy_json, admission_open, updated_at
+       FROM public.school_settings
+       WHERE school_id = $1
+       LIMIT 1`,
+      [school.id]
+    ),
+    dbQuery<{
+      id: string;
+      name: string;
+      start_date: string;
+      end_date: string;
+      status: string;
+      is_default: boolean;
+    }>(
+      `SELECT id, name, start_date::text, end_date::text, status, is_default
+       FROM public.academic_sessions
+       WHERE school_id = $1 AND status IN ('active', 'draft', 'closing')
+       ORDER BY is_default DESC, (status = 'active') DESC, start_date DESC`,
+      [school.id]
+    ),
+  ]);
 
   const row = res.rows[0];
+  const openSessions = sessionsRes.rows.filter((s) => s.status === 'active' || s.status === 'draft');
+  const activeSession =
+    sessionsRes.rows.find((s) => s.is_default) ||
+    sessionsRes.rows.find((s) => s.status === 'active') ||
+    openSessions[0] ||
+    null;
+  const resolvedSessionName =
+    activeSession?.name ||
+    (typeof row?.settings_json?.academicSession === 'string' && row.settings_json.academicSession.trim()) ||
+    parseAcademicSession().sessionName;
+
+  const settingsPayload = {
+    ...(row?.settings_json ?? {}),
+    academicSession: resolvedSessionName,
+  };
+
   return {
     schoolId: school.id,
     schoolCode: school.code,
     schoolName: school.name,
-    settings: row?.settings_json ?? {},
+    settings: settingsPayload,
+    activeAcademicSession: activeSession
+      ? {
+          id: activeSession.id,
+          name: activeSession.name,
+          startDate: activeSession.start_date,
+          endDate: activeSession.end_date,
+          status: activeSession.status,
+        }
+      : null,
+    availableAdmissionSessions: openSessions.map((s) => ({
+      id: s.id,
+      name: s.name,
+      startDate: s.start_date,
+      endDate: s.end_date,
+      status: s.status,
+      isDefault: s.is_default,
+    })),
     curriculum: Array.isArray(row?.curriculum_json) ? row.curriculum_json : [],
     websiteContent: row?.website_content_json ?? {},
     academicPolicy: row?.academic_policy_json ?? {},

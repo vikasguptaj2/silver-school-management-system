@@ -51,10 +51,12 @@ export default function StudentResultsPage() {
     const controller = new AbortController();
     async function resolveTarget() {
       try {
-        const queryStudentId =
-          typeof window !== 'undefined'
-            ? new URLSearchParams(window.location.search).get('studentId') || ''
-            : '';
+        const sp = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+        const queryStudentId = sp?.get('studentId') || '';
+        const querySessionId = sp?.get('academicSessionId') || '';
+        if (querySessionId) {
+          setSelectedSessionId(querySessionId);
+        }
 
         if (isParent) {
           const res = await api.guardians.myChildren(controller.signal);

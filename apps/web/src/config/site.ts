@@ -17,6 +17,13 @@ export interface FacilityItem {
   image: string;
 }
 
+import { parseAcademicSession } from '@sdicusasa/shared';
+
+function getFallbackAcademicSessionLabel(): string {
+  const { startYear, endYear } = parseAcademicSession();
+  return `${startYear}–${String(endYear).slice(-2)}`;
+}
+
 export interface CurriculumColumn {
   title: string;
   items: string[];
@@ -210,7 +217,7 @@ export const defaultSiteConfig = {
   admissionsEmail: 'admissions@sdicusasa.in',
   website: 'sdicusasa.in',
   timings: 'Mon – Sat: 7:30 AM – 2:30 PM',
-  academicSession: '2026–27',
+  academicSession: getFallbackAcademicSessionLabel(),
 
   // Key Institutional Stats
   stats: [

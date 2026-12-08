@@ -46,6 +46,7 @@ export async function GET(req: NextRequest) {
       teacherFilter = `AND EXISTS (
         SELECT 1 FROM public.teacher_allocations ta
         WHERE ta.school_id = es.school_id
+          AND ta.academic_session_id = ex.academic_session_id
           AND ta.class_offering_id = es.class_offering_id
           AND (ta.subject_id = es.subject_id OR ta.assignment_type = 'class_teacher')
           AND ta.teacher_id = $3
@@ -58,6 +59,7 @@ export async function GET(req: NextRequest) {
               es.subject_id, sub.name AS subject_name, sub.code AS subject_code,
               es.max_marks, es.pass_marks, es.exam_date::text
        FROM public.exam_subjects es
+       JOIN public.exams ex ON ex.id = es.exam_id
        JOIN public.class_offerings co ON co.id = es.class_offering_id
        JOIN public.classes c ON c.id = co.class_id
        JOIN public.subjects sub ON sub.id = es.subject_id
