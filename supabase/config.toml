@@ -11,7 +11,7 @@ max_rows = 1000
 [db]
 port = 54322
 shadow_port = 54320
-major_version = 16
+major_version = 17
 
 [studio]
 enabled = true
@@ -29,6 +29,6 @@ enable_signup = false
 enable_anonymous_sign_ins = false
 
 [auth.email]
-enable_signup = false
+enabled = true
 double_confirm_changes = true
 enable_confirmations = false

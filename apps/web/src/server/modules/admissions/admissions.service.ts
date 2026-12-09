@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { ERROR_CODES } from '@sdicusasa/shared';
-import { type AuthenticatedActor, hashToken, resolveDefaultSchool } from '../../auth/auth.service';
+import { type AuthenticatedActor, generateStrongTempPassword, hashToken, resolveDefaultSchool } from '../../auth/auth.service';
 import { requirePermission } from '../../auth/guards';
 import { assertAuthRuntimeConfigured, isSupabaseAuthConfigured } from '../../config/env';
 import {
@@ -420,16 +420,25 @@ export async function provisionAuthProfileIfNeeded(params: {
   fullName: string;
   phone: string;
   role: 'student' | 'teacher' | 'guardian';
+  initialPassword?: string;
   loginIdentifiers: { value: string; type: 'email' | 'employee_code' | 'admission_number' | 'phone' | 'staff_code' }[];
 }): Promise<{
   userId: string;
   createdNewAccount: boolean;
-  provisioningMode: 'recovery_link' | 'existing_linked' | 'local_temp_credential';
+  provisioningMode: 'temp_password_issued' | 'recovery_link' | 'existing_linked' | 'local_temp_credential';
   activationLink: string | null;
   temporaryPassword: string | null;
 }> {
   const normalizedEmail = params.email.trim().toLowerCase();
-  const tempPassword = crypto.randomBytes(12).toString('base64url');
+  const explicitPassword = (params.initialPassword || '').trim();
+  if (explicitPassword && explicitPassword.length < 8) {
+    throw new DomainError({
+      code: ERROR_CODES.VALIDATION_FAILED,
+      message: 'Initial temporary password must be at least 8 characters long.',
+      httpStatus: 400,
+    });
+  }
+  const effectivePassword = explicitPassword || generateStrongTempPassword();
 
   // Check if profile already exists
   const existingProfile = await dbQuery<{ id: string }>(
@@ -439,12 +448,12 @@ export async function provisionAuthProfileIfNeeded(params: {
 
   let userId = existingProfile.rows[0]?.id;
   let createdNewAccount = false;
-  let provisioningMode: 'recovery_link' | 'existing_linked' | 'local_temp_credential' = 'existing_linked';
+  let provisioningMode: 'temp_password_issued' | 'recovery_link' | 'existing_linked' | 'local_temp_credential' =
+    'existing_linked';
   let activationLink: string | null = null;
   let returnedTempPassword: string | null = null;
 
   if (!userId) {
-    createdNewAccount = true;
     const authMode = assertAuthRuntimeConfigured();
     if (authMode === 'supabase' && isSupabaseAuthConfigured()) {
       const admin = createSupabaseAdminClient();
@@ -453,26 +462,45 @@ export async function provisionAuthProfileIfNeeded(params: {
       }
       const { data, error } = await admin.auth.admin.createUser({
         email: normalizedEmail,
-        password: tempPassword,
+        password: effectivePassword,
         email_confirm: true,
         app_metadata: { role: params.role },
+        user_metadata: { full_name: params.fullName },
       });
-      if (error || !data.user) {
-        throw new Error(error?.message || 'Auth user creation failed');
-      }
-      userId = data.user.id;
-      provisioningMode = 'recovery_link';
 
-      try {
-        const { data: linkData } = await admin.auth.admin.generateLink({
-          type: 'recovery',
-          email: normalizedEmail,
-        });
-        activationLink = linkData?.properties?.action_link ?? null;
-      } catch {
-        activationLink = null;
+      if (error || !data.user) {
+        const msg = (error?.message || '').toLowerCase();
+        if (msg.includes('already') || msg.includes('registered') || msg.includes('exists')) {
+          const { data: listed } = await admin.auth.admin.listUsers({ page: 1, perPage: 1000 });
+          const existingAuthUser = listed?.users?.find(
+            (u) => (u.email || '').toLowerCase() === normalizedEmail
+          );
+          if (existingAuthUser) {
+            userId = existingAuthUser.id;
+            provisioningMode = 'existing_linked';
+          }
+        }
+        if (!userId) {
+          throw new Error(error?.message || 'Auth user creation failed');
+        }
+      } else {
+        createdNewAccount = true;
+        userId = data.user.id;
+        provisioningMode = 'temp_password_issued';
+        returnedTempPassword = effectivePassword;
+
+        try {
+          const { data: linkData } = await admin.auth.admin.generateLink({
+            type: 'recovery',
+            email: normalizedEmail,
+          });
+          activationLink = linkData?.properties?.action_link ?? null;
+        } catch {
+          activationLink = null;
+        }
       }
     } else {
+      createdNewAccount = true;
       const authInsert = await dbQuery<{ id: string }>(
         `INSERT INTO auth.users (email, encrypted_password, raw_app_meta_data, raw_user_meta_data)
          VALUES ($1, crypt($2, gen_salt('bf', 10)), $3::jsonb, $4::jsonb)
@@ -480,14 +508,14 @@ export async function provisionAuthProfileIfNeeded(params: {
          RETURNING id`,
         [
           normalizedEmail,
-          tempPassword,
+          effectivePassword,
           JSON.stringify({ role: params.role }),
           JSON.stringify({ full_name: params.fullName }),
         ]
       );
       userId = authInsert.rows[0]!.id;
       provisioningMode = 'local_temp_credential';
-      returnedTempPassword = tempPassword;
+      returnedTempPassword = effectivePassword;
     }
   }
 
@@ -495,22 +523,32 @@ export async function provisionAuthProfileIfNeeded(params: {
     await client.query(
       `INSERT INTO public.profiles (id, email, full_name, phone, status, must_change_password)
        VALUES ($1, $2, $3, $4, 'active', true)
-       ON CONFLICT (id) DO NOTHING`,
+       ON CONFLICT (id) DO UPDATE SET
+         full_name = COALESCE(NULLIF($3, ''), public.profiles.full_name),
+         phone = COALESCE(NULLIF($4, ''), public.profiles.phone),
+         updated_at = now()`,
       [userId, normalizedEmail, params.fullName, params.phone]
     );
 
     await client.query(
       `INSERT INTO public.school_memberships (school_id, user_id, role, status)
        VALUES ($1, $2, $3, 'active')
-       ON CONFLICT (school_id, user_id, role) DO NOTHING`,
+       ON CONFLICT (school_id, user_id, role) DO UPDATE SET
+         status = 'active',
+         revoked_at = NULL,
+         updated_at = now()`,
       [params.schoolId, userId, params.role]
     );
 
     for (const ident of params.loginIdentifiers) {
+      if (!ident.value || !ident.value.trim()) continue;
       await client.query(
-        `INSERT INTO public.login_identifiers (school_id, user_id, identifier_normalized, identifier_type)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (school_id, identifier_normalized) DO NOTHING`,
+        `INSERT INTO public.login_identifiers (school_id, user_id, identifier_normalized, identifier_type, is_active)
+         VALUES ($1, $2, $3, $4, true)
+         ON CONFLICT (school_id, identifier_normalized) DO UPDATE SET
+           user_id = EXCLUDED.user_id,
+           is_active = true,
+           updated_at = now()`,
         [params.schoolId, userId, ident.value.trim().toLowerCase(), ident.type]
       );
     }
@@ -531,6 +569,7 @@ export async function approveAndEnrollAdmission(params: {
   sectionId?: string;
   rollNumber?: string;
   remarks?: string;
+  initialPassword?: string;
   idempotencyKey?: string | null;
   requestId: string;
 }) {
@@ -846,6 +885,7 @@ export async function approveAndEnrollAdmission(params: {
     schoolCode: params.actor.schoolCode,
     admissionId: enrollmentResult.admissionId,
     studentId: enrollmentResult.studentId,
+    initialPassword: params.initialPassword,
   });
 
   return {
@@ -863,10 +903,11 @@ export async function provisionEnrolledStudentAccount(params: {
   schoolCode: string;
   admissionId?: string | null;
   studentId: string;
+  initialPassword?: string;
   skipOutboxEnqueue?: boolean;
 }): Promise<{
   provisioningStatus: 'ready' | 'failed';
-  provisioningMode?: 'recovery_link' | 'existing_linked' | 'local_temp_credential';
+  provisioningMode?: 'temp_password_issued' | 'recovery_link' | 'existing_linked' | 'local_temp_credential';
   activationLink?: string | null;
   temporaryPassword?: string | null;
   error?: string;
@@ -895,6 +936,7 @@ export async function provisionEnrolledStudentAccount(params: {
       fullName: `${info.first_name} ${info.last_name}`,
       phone: info.contact_phone,
       role: 'student',
+      initialPassword: params.initialPassword,
       loginIdentifiers: [{ value: info.admission_number, type: 'admission_number' }],
     });
 

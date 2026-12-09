@@ -6,6 +6,8 @@ import { createTeacherOnboarding, listTeachers } from '@/server/modules/operatio
 import { getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
 const createSchema = z.object({
+  employeeCode: z.string().trim().max(50).optional(),
+  initialPassword: z.string().trim().min(8).max(200).optional(),
   email: z.string().trim().email().max(255),
   firstName: z.string().trim().min(1).max(100),
   middleName: z.string().trim().max(100).optional(),
@@ -27,7 +29,11 @@ export async function GET(req: NextRequest) {
   const requestId = getRequestId(req);
   try {
     const actor = await requireActor(req, { verifyCsrf: false });
-    const rows = await listTeachers(actor);
+    const sp = req.nextUrl.searchParams;
+    const rows = await listTeachers(actor, {
+      search: sp.get('search') || undefined,
+      status: sp.get('status') || undefined,
+    });
     return jsonOk(camelizeRows(rows as Record<string, unknown>[]), requestId);
   } catch (err) {
     return toErrorResponse(err, requestId, { operation: 'teachers.list' });
@@ -39,7 +45,13 @@ export async function POST(req: NextRequest) {
   try {
     const actor = await requireActor(req);
     const body = createSchema.parse(await req.json().catch(() => null));
-    const created = await createTeacherOnboarding({ actor, ...body, requestId });
+    const created = await createTeacherOnboarding({
+      actor,
+      ...body,
+      employeeCode: body.employeeCode || undefined,
+      initialPassword: body.initialPassword || undefined,
+      requestId,
+    });
     return jsonOk(camelizeRow(created as Record<string, unknown>), requestId, { status: 201 });
   } catch (err) {
     return toErrorResponse(err, requestId, { operation: 'teachers.create' });

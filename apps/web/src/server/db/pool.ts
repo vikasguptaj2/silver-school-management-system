@@ -8,6 +8,21 @@ declare global {
   var __smsPgPool: Pool | undefined;
 }
 
+function resolvePgSslOption(connectionString: string): false | { rejectUnauthorized: boolean } | undefined {
+  if (/sslmode=disable/i.test(connectionString)) return false;
+  try {
+    const parsed = new URL(connectionString);
+    const host = parsed.hostname.toLowerCase();
+    const isLocalHost = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+    if (!isLocalHost) {
+      return { rejectUnauthorized: false };
+    }
+  } catch {
+    // Fallback to pg default if connectionString isn't standard URL syntax
+  }
+  return undefined;
+}
+
 export function getPool(): Pool {
   if (globalThis.__smsPgPool) return globalThis.__smsPgPool;
   const env = getServerEnv();
@@ -19,8 +34,10 @@ export function getPool(): Pool {
       retryable: true,
     });
   }
+  const ssl = resolvePgSslOption(env.DATABASE_URL);
   const pool = new Pool({
     connectionString: env.DATABASE_URL,
+    ...(ssl !== undefined ? { ssl } : {}),
     max: 15,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 8_000,

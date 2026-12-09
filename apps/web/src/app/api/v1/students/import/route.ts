@@ -1,12 +1,14 @@
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { requireActor } from '@/server/auth/guards';
+import { camelizeRow } from '@/server/db/pool';
 import { bulkImportStudents } from '@/server/modules/students/students.service';
 import { getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
 const schema = z.object({
   academicSessionId: z.string().uuid(),
   dryRun: z.boolean().default(true),
+  provisionAccounts: z.boolean().default(true),
   rows: z.array(z.object({
     rowNumber: z.number().int().positive(),
     admissionNumber: z.string().trim().optional(),
@@ -30,7 +32,7 @@ export async function POST(req: NextRequest) {
     const actor = await requireActor(req);
     const body = schema.parse(await req.json().catch(() => null));
     const result = await bulkImportStudents({ actor, ...body, requestId });
-    return jsonOk(result, requestId, { status: body.dryRun ? 200 : 201 });
+    return jsonOk(camelizeRow(result as Record<string, unknown>), requestId, { status: body.dryRun ? 200 : 201 });
   } catch (err) {
     return toErrorResponse(err, requestId, { operation: 'students.bulk_import' });
   }

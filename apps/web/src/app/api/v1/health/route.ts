@@ -1,6 +1,12 @@
 import { NextRequest } from 'next/server';
 import { dbQuery } from '@/server/db/pool';
-import { getServerEnv, isCloudinaryConfigured, isRazorpayConfigured, isSupabaseAuthConfigured } from '@/server/config/env';
+import {
+  getServerEnv,
+  isCloudinaryConfigured,
+  isOnlinePaymentActivated,
+  isRazorpayConfigured,
+  isSupabaseAuthConfigured,
+} from '@/server/config/env';
 import { getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
 export async function GET(req: NextRequest) {
@@ -16,7 +22,8 @@ export async function GET(req: NextRequest) {
         integrations: {
           supabaseAuth: isSupabaseAuthConfigured(),
           cloudinary: isCloudinaryConfigured(),
-          razorpayTestMode: isRazorpayConfigured(),
+          razorpayConfigured: isRazorpayConfigured(),
+          onlinePaymentActivated: isOnlinePaymentActivated(),
         },
       },
       requestId

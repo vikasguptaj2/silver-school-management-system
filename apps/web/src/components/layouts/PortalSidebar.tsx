@@ -62,6 +62,7 @@ export function PortalSidebar({ role, onClose }: PortalSidebarProps) {
       items: [
         { label: 'Students', href: '/admin/students', icon: Users, requiredAny: ['students.read', 'students.manage'] },
         { label: 'Teaching Staff', href: '/admin/teachers', icon: UserCheck, requiredAny: ['teachers.manage'] },
+        { label: 'Parents & Guardians', href: '/admin/guardians', icon: Users, requiredAny: ['students.read', 'students.manage'] },
       ],
     },
     {

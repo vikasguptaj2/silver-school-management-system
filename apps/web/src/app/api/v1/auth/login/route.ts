@@ -15,6 +15,7 @@ export async function POST(req: NextRequest) {
       identifier,
       password: parsed.password,
       schoolCode: parsed.schoolCode,
+      loginContext: parsed.loginContext,
       ip: getClientIp(req),
       userAgent: req.headers.get('user-agent') || '',
       requestId,

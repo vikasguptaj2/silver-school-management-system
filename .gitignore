@@ -41,6 +41,10 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
+# Supabase generated local state
+supabase/.temp/
+supabase/.branches/
+
 # OS Files
 .DS_Store
 Thumbs.db

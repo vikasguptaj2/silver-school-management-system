@@ -7,7 +7,7 @@ import { Button } from '../../../components/ui/Button';
 import { Input } from '../../../components/ui/Input';
 import { Badge } from '../../../components/ui/Badge';
 import { siteConfig } from '../../../config/site';
-import { api } from '../../../lib/api';
+import { api, formatApiError } from '../../../lib/api';
 import {
   School,
   Lock,
@@ -48,8 +48,17 @@ export default function AdminSettingsPage() {
   const [isChangingPassword, setIsChangingPassword] = useState(false);
   const [passwordSuccessMsg, setPasswordSuccessMsg] = useState<string | null>(null);
   const [passwordErrorMsg, setPasswordErrorMsg] = useState<string | null>(null);
+  const [healthStatus, setHealthStatus] = useState<{
+    database?: string;
+    integrations?: {
+      supabaseAuth?: boolean;
+      cloudinary?: boolean;
+      razorpayConfigured?: boolean;
+      onlinePaymentActivated?: boolean;
+    };
+  } | null>(null);
 
-  // Load saved school settings from PostgreSQL backend
+  // Load saved school settings & live runtime integration status
   useEffect(() => {
     const controller = new AbortController();
     api.schoolSettings
@@ -64,6 +73,12 @@ export default function AdminSettingsPage() {
             alternatePhone: s.alternatePhone || s.altPhone || prev.alternatePhone,
           }));
         }
+      })
+      .catch(() => undefined);
+    api.health
+      .check()
+      .then((res) => {
+        if (res.data) setHealthStatus(res.data);
       })
       .catch(() => undefined);
     return () => controller.abort();
@@ -99,8 +114,8 @@ export default function AdminSettingsPage() {
     setPasswordErrorMsg(null);
     setPasswordSuccessMsg(null);
 
-    if (passwordForm.newPassword.length < 6) {
-      setPasswordErrorMsg('New password must be at least 6 characters long.');
+    if (passwordForm.newPassword.length < 8) {
+      setPasswordErrorMsg('New password must be at least 8 characters long.');
       return;
     }
 
@@ -120,7 +135,7 @@ export default function AdminSettingsPage() {
       setPasswordForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
       setTimeout(() => setPasswordSuccessMsg(null), 4000);
     } catch (err: unknown) {
-      setPasswordErrorMsg(err instanceof Error ? err.message : 'Failed to update administrator password');
+      setPasswordErrorMsg(formatApiError(err, 'Failed to update administrator password'));
     } finally {
       setIsChangingPassword(false);
     }
@@ -147,7 +162,7 @@ export default function AdminSettingsPage() {
                 <p className="text-xs text-slate-500">Official institutional identity, contact parameters and portal headers.</p>
               </div>
             </div>
-            <Badge variant="info">School Code: 821571</Badge>
+            <Badge variant="info">School Code: {profileForm.schoolCode}</Badge>
           </div>
 
           {profileSuccessMsg && (
@@ -285,7 +300,8 @@ export default function AdminSettingsPage() {
                 label="New Master Password"
                 type="password"
                 required
-                placeholder="Minimum 6 characters"
+                minLength={8}
+                placeholder="Minimum 8 characters"
                 value={passwordForm.newPassword}
                 onChange={(e) => setPasswordForm({ ...passwordForm, newPassword: e.target.value })}
               />
@@ -320,26 +336,40 @@ export default function AdminSettingsPage() {
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
             <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
               <div className="flex items-center gap-2 font-bold text-slate-900">
-                <Layers className="w-4 h-4 text-indigo-600" /> Zero-Section Class Model
+                <Layers className="w-4 h-4 text-indigo-600" /> Supabase Auth & Identity
               </div>
-              <p className="text-slate-500 text-[11px]">Strictly Classes 1 to 12 without section fragmentation.</p>
-              <Badge variant="success" className="mt-2">Active & Enforced</Badge>
+              <p className="text-slate-500 text-[11px]">
+                Shared Supabase Auth verification with identifier aliases, RLS & role-context guards.
+              </p>
+              <Badge variant={healthStatus?.integrations?.supabaseAuth ? 'success' : 'warning'} className="mt-2">
+                {healthStatus?.integrations?.supabaseAuth ? 'Supabase Auth Active' : 'Checking'}
+              </Badge>
             </div>
 
             <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
               <div className="flex items-center gap-2 font-bold text-slate-900">
-                <Database className="w-4 h-4 text-emerald-600" /> PostgreSQL & Drizzle ORM
+                <Database className="w-4 h-4 text-emerald-600" /> PostgreSQL & Ledger
               </div>
-              <p className="text-slate-500 text-[11px]">Relational database connection pool with real-time ACID transactions.</p>
-              <Badge variant="success" className="mt-2">Operational</Badge>
+              <p className="text-slate-500 text-[11px]">
+                ACID financial counter cash collection & immutable multi-year enrollment ledger.
+              </p>
+              <Badge variant={healthStatus?.database === 'connected' ? 'success' : 'warning'} className="mt-2">
+                {healthStatus?.database === 'connected' ? 'Connected & Active' : 'Checking'}
+              </Badge>
             </div>
 
             <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
               <div className="flex items-center gap-2 font-bold text-slate-900">
-                <Cloud className="w-4 h-4 text-sky-600" /> Cloudinary Media Storage
+                <Cloud className="w-4 h-4 text-sky-600" /> Cloudinary & Payments
               </div>
-              <p className="text-slate-500 text-[11px]">Direct server-mediated CDN uploads for student & faculty credentials.</p>
-              <Badge variant="success" className="mt-2">Operational</Badge>
+              <p className="text-slate-500 text-[11px]">
+                {healthStatus?.integrations?.onlinePaymentActivated
+                  ? 'Cloudinary signed uploads & Razorpay online UPI checkout active.'
+                  : 'Cloudinary signed media active; Razorpay online UPI temporarily deferred (Cash active).'}
+              </p>
+              <Badge variant={healthStatus?.integrations?.cloudinary ? 'success' : 'warning'} className="mt-2">
+                {healthStatus?.integrations?.cloudinary ? 'Cloudinary Active' : 'Checking'}
+              </Badge>
             </div>
           </div>
         </Card>

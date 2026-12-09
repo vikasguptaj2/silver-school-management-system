@@ -172,6 +172,81 @@ export async function getStudentWithEnrollmentHistory(actor: AuthenticatedActor,
   });
 }
 
+export async function listGuardiansForAdmin(
+  actor: AuthenticatedActor,
+  filters?: { search?: string; status?: string }
+) {
+  requirePermission(actor, 'students.read');
+
+  const conditions = ['g.school_id = $1'];
+  const values: unknown[] = [actor.schoolId];
+  let idx = 2;
+
+  if (filters?.status && filters.status !== 'all') {
+    conditions.push(`g.status = $${idx++}`);
+    values.push(filters.status);
+  }
+  if (filters?.search && filters.search.trim()) {
+    conditions.push(
+      `(g.full_name ILIKE $${idx} OR g.phone ILIKE $${idx} OR COALESCE(g.email, '') ILIKE $${idx} OR EXISTS (
+        SELECT 1 FROM public.login_identifiers li
+        WHERE li.school_id = g.school_id AND li.user_id = g.profile_id AND li.identifier_normalized ILIKE $${idx}
+      ) OR EXISTS (
+        SELECT 1 FROM public.student_guardians sg2
+        JOIN public.students st2 ON st2.id = sg2.student_id
+        WHERE sg2.guardian_id = g.id AND (st2.admission_number ILIKE $${idx} OR st2.first_name ILIKE $${idx} OR st2.last_name ILIKE $${idx})
+      ))`
+    );
+    values.push(`%${filters.search.trim()}%`);
+    idx++;
+  }
+
+  const res = await dbQuery(
+    `SELECT g.id, g.profile_id, g.full_name, g.email, g.phone, g.occupation, g.status,
+            p.status AS account_status, p.must_change_password, p.last_login_at,
+            CASE WHEN g.profile_id IS NOT NULL THEN 'ready' ELSE 'pending' END AS provisioning_status,
+            (
+              SELECT upper(li.identifier_normalized)
+              FROM public.login_identifiers li
+              WHERE li.school_id = g.school_id
+                AND li.user_id = g.profile_id
+                AND li.identifier_type = 'staff_code'
+                AND li.is_active = true
+              ORDER BY li.created_at ASC
+              LIMIT 1
+            ) AS guardian_code,
+            COALESCE(
+              (
+                SELECT json_agg(
+                  json_build_object(
+                    'linkId', sg.id,
+                    'studentId', st.id,
+                    'admissionNumber', st.admission_number,
+                    'studentName', st.first_name || ' ' || st.last_name,
+                    'relationship', sg.relationship,
+                    'verificationStatus', sg.verification_status,
+                    'accessScope', sg.access_scope,
+                    'isPrimary', sg.is_primary,
+                    'revokedAt', sg.revoked_at
+                  )
+                  ORDER BY sg.is_primary DESC, sg.created_at ASC
+                )
+                FROM public.student_guardians sg
+                JOIN public.students st ON st.id = sg.student_id
+                WHERE sg.school_id = g.school_id AND sg.guardian_id = g.id
+              ),
+              '[]'::json
+            ) AS linked_students
+     FROM public.guardians g
+     LEFT JOIN public.profiles p ON p.id = g.profile_id
+     WHERE ${conditions.join(' AND ')}
+     ORDER BY g.created_at DESC`,
+    values
+  );
+
+  return res.rows;
+}
+
 export async function inviteAndLinkGuardian(params: {
   actor: AuthenticatedActor;
   studentId: string;
@@ -181,6 +256,7 @@ export async function inviteAndLinkGuardian(params: {
   relationship: 'father' | 'mother' | 'legal_guardian' | 'sibling' | 'grandparent' | 'other';
   accessScope: 'full' | 'academics_only' | 'fees_only';
   isPrimary: boolean;
+  initialPassword?: string;
   requestId: string;
 }) {
   requirePermission(params.actor, 'students.manage');
@@ -196,23 +272,51 @@ export async function inviteAndLinkGuardian(params: {
   const normalizedPhone = params.phone.replace(/\s+/g, '');
   const loginEmail = (params.email || `${normalizedPhone}@guardian.${params.actor.schoolCode.toLowerCase()}.local`).toLowerCase();
 
+  // Reuse existing Guardian ID (staff_code) if this guardian already has a profile, else generate GRD-XXXX
+  const existingGuardianCode = await dbQuery<{ identifier_normalized: string }>(
+    `SELECT li.identifier_normalized
+     FROM public.login_identifiers li
+     JOIN public.profiles p ON p.id = li.user_id
+     WHERE li.school_id = $1 AND li.identifier_type = 'staff_code'
+       AND (lower(p.email) = $2 OR li.user_id IN (
+         SELECT profile_id FROM public.guardians WHERE school_id = $1 AND phone = $3 AND profile_id IS NOT NULL
+       ))
+     LIMIT 1`,
+    [params.actor.schoolId, loginEmail, normalizedPhone]
+  );
+  let guardianCode = existingGuardianCode.rows[0]?.identifier_normalized?.toUpperCase() || '';
+  if (!guardianCode) {
+    const seqRes = await dbQuery<{ code: string }>(
+      `SELECT public.app_next_sequence_number($1, 'guardian_code', 'GRD-') AS code`,
+      [params.actor.schoolId]
+    );
+    guardianCode = seqRes.rows[0]!.code;
+  }
+
   const authInfo = await provisionAuthProfileIfNeeded({
     schoolId: params.actor.schoolId,
     email: loginEmail,
     fullName: params.fullName,
     phone: normalizedPhone,
     role: 'guardian',
+    initialPassword: params.initialPassword,
     loginIdentifiers: [
       { value: loginEmail, type: 'email' },
       { value: normalizedPhone, type: 'phone' },
+      { value: guardianCode, type: 'staff_code' },
     ],
   });
 
-  return withTransaction(async (client) => {
+  const linkRow = await withTransaction(async (client) => {
     const gRes = await client.query<{ id: string }>(
-      `INSERT INTO public.guardians (school_id, profile_id, full_name, email, phone)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (school_id, profile_id) DO UPDATE SET full_name = EXCLUDED.full_name, phone = EXCLUDED.phone, updated_at = now()
+      `INSERT INTO public.guardians (school_id, profile_id, full_name, email, phone, status)
+       VALUES ($1, $2, $3, $4, $5, 'active')
+       ON CONFLICT (school_id, profile_id) DO UPDATE SET
+         full_name = EXCLUDED.full_name,
+         phone = EXCLUDED.phone,
+         email = COALESCE(EXCLUDED.email, public.guardians.email),
+         status = 'active',
+         updated_at = now()
        RETURNING id`,
       [params.actor.schoolId, authInfo.userId, params.fullName, loginEmail, normalizedPhone]
     );
@@ -224,8 +328,11 @@ export async function inviteAndLinkGuardian(params: {
        ON CONFLICT (school_id, student_id, guardian_id) DO UPDATE SET
          verification_status = 'verified',
          access_scope = EXCLUDED.access_scope,
+         is_primary = EXCLUDED.is_primary,
          revoked_at = NULL,
          revoke_reason = NULL,
+         verified_by = EXCLUDED.verified_by,
+         verified_at = now(),
          updated_at = now()
        RETURNING *`,
       [params.actor.schoolId, params.studentId, gRes.rows[0]!.id, params.relationship, params.accessScope, params.isPrimary, params.actor.userId]
@@ -239,10 +346,233 @@ export async function inviteAndLinkGuardian(params: {
       resourceType: 'student_guardian',
       resourceId: linkRes.rows[0].id,
       requestId: params.requestId,
-      changes: { studentId: params.studentId, accessScope: params.accessScope },
+      changes: { studentId: params.studentId, accessScope: params.accessScope, guardianCode },
     });
 
     return linkRes.rows[0];
+  });
+
+  return {
+    ...linkRow,
+    guardianCode,
+    loginEmail,
+    provisioningMode: authInfo.provisioningMode,
+    createdNewAccount: authInfo.createdNewAccount,
+    activationLink: authInfo.activationLink,
+    temporaryPassword: authInfo.temporaryPassword,
+  };
+}
+
+export async function provisionAndVerifyGuardianById(params: {
+  actor: AuthenticatedActor;
+  guardianId: string;
+  initialPassword?: string;
+  requestId: string;
+}) {
+  requirePermission(params.actor, 'students.manage');
+
+  const gRes = await dbQuery<{
+    id: string;
+    profile_id: string | null;
+    full_name: string;
+    email: string | null;
+    phone: string;
+  }>(
+    `SELECT id, profile_id, full_name, email, phone
+     FROM public.guardians WHERE id = $1 AND school_id = $2 LIMIT 1`,
+    [params.guardianId, params.actor.schoolId]
+  );
+  const g = gRes.rows[0];
+  if (!g) {
+    throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Guardian not found.', httpStatus: 404 });
+  }
+
+  const normalizedPhone = g.phone.replace(/\s+/g, '');
+  const loginEmail = (g.email || `${normalizedPhone}@guardian.${params.actor.schoolCode.toLowerCase()}.local`).toLowerCase();
+  const seqRes = await dbQuery<{ code: string }>(
+    `SELECT public.app_next_sequence_number($1, 'guardian_code', 'GRD-') AS code`,
+    [params.actor.schoolId]
+  );
+  const guardianCode = seqRes.rows[0]!.code;
+
+  const authInfo = await provisionAuthProfileIfNeeded({
+    schoolId: params.actor.schoolId,
+    email: loginEmail,
+    fullName: g.full_name,
+    phone: normalizedPhone,
+    role: 'guardian',
+    initialPassword: params.initialPassword,
+    loginIdentifiers: [
+      { value: loginEmail, type: 'email' },
+      { value: normalizedPhone, type: 'phone' },
+      { value: guardianCode, type: 'staff_code' },
+    ],
+  });
+
+  await withTransaction(async (client) => {
+    await client.query(
+      `UPDATE public.guardians
+       SET profile_id = COALESCE(profile_id, $2), status = 'active', updated_at = now()
+       WHERE id = $1 AND school_id = $3`,
+      [g.id, authInfo.userId, params.actor.schoolId]
+    );
+    await writeAuditLog(client, {
+      schoolId: params.actor.schoolId,
+      actorId: params.actor.userId,
+      actorRole: params.actor.activeRole,
+      operation: 'guardian.provision_account',
+      resourceType: 'guardian',
+      resourceId: g.id,
+      requestId: params.requestId,
+      changes: { guardianCode, createdNewAccount: authInfo.createdNewAccount },
+    });
+  });
+
+  return {
+    guardianId: g.id,
+    guardianCode,
+    loginEmail,
+    provisioningMode: authInfo.provisioningMode,
+    createdNewAccount: authInfo.createdNewAccount,
+    activationLink: authInfo.activationLink,
+    temporaryPassword: authInfo.temporaryPassword,
+  };
+}
+
+export async function updateGuardianOrLink(params: {
+  actor: AuthenticatedActor;
+  guardianId: string;
+  action: 'set_status' | 'update_link' | 'provision_account';
+  status?: 'active' | 'inactive' | 'suspended';
+  linkId?: string;
+  accessScope?: 'full' | 'academics_only' | 'fees_only';
+  verificationStatus?: 'verified' | 'revoked';
+  isPrimary?: boolean;
+  initialPassword?: string;
+  requestId: string;
+}) {
+  requirePermission(params.actor, 'students.manage');
+
+  if (params.action === 'provision_account') {
+    return provisionAndVerifyGuardianById({
+      actor: params.actor,
+      guardianId: params.guardianId,
+      initialPassword: params.initialPassword,
+      requestId: params.requestId,
+    });
+  }
+
+  return withTransaction(async (client) => {
+    const gRes = await client.query<{ id: string; profile_id: string | null }>(
+      `SELECT id, profile_id FROM public.guardians WHERE id = $1 AND school_id = $2 FOR UPDATE`,
+      [params.guardianId, params.actor.schoolId]
+    );
+    const guardian = gRes.rows[0];
+    if (!guardian) {
+      throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Guardian not found.', httpStatus: 404 });
+    }
+
+    if (params.action === 'set_status' && params.status) {
+      await client.query(
+        `UPDATE public.guardians SET status = $3, updated_at = now() WHERE id = $1 AND school_id = $2`,
+        [guardian.id, params.actor.schoolId, params.status]
+      );
+      if (guardian.profile_id) {
+        const memStatus = params.status === 'active' ? 'active' : 'suspended';
+        await client.query(
+          `UPDATE public.school_memberships SET status = $3, updated_at = now()
+           WHERE school_id = $1 AND user_id = $2 AND role = 'guardian'`,
+          [params.actor.schoolId, guardian.profile_id, memStatus]
+        );
+        if (params.status !== 'active') {
+          await client.query(
+            `UPDATE public.user_sessions SET revoked_at = now()
+             WHERE school_id = $1 AND user_id = $2 AND revoked_at IS NULL`,
+            [params.actor.schoolId, guardian.profile_id]
+          );
+        }
+      }
+      await writeAuditLog(client, {
+        schoolId: params.actor.schoolId,
+        actorId: params.actor.userId,
+        actorRole: params.actor.activeRole,
+        operation: 'guardian.status_updated',
+        resourceType: 'guardian',
+        resourceId: guardian.id,
+        requestId: params.requestId,
+        changes: { status: params.status },
+      });
+      return { guardianId: guardian.id, status: params.status };
+    }
+
+    if (params.action === 'update_link' && params.linkId) {
+      const upd = await client.query(
+        `UPDATE public.student_guardians
+         SET access_scope = COALESCE($4, access_scope),
+             verification_status = COALESCE($5, verification_status),
+             is_primary = COALESCE($6, is_primary),
+             verified_by = CASE WHEN $5 = 'verified' THEN $7 ELSE verified_by END,
+             verified_at = CASE WHEN $5 = 'verified' THEN now() ELSE verified_at END,
+             revoked_at = CASE WHEN $5 = 'revoked' THEN now() WHEN $5 = 'verified' THEN NULL ELSE revoked_at END,
+             updated_at = now()
+         WHERE id = $1 AND guardian_id = $2 AND school_id = $3
+         RETURNING *`,
+        [
+          params.linkId,
+          guardian.id,
+          params.actor.schoolId,
+          params.accessScope ?? null,
+          params.verificationStatus ?? null,
+          params.isPrimary ?? null,
+          params.actor.userId,
+        ]
+      );
+      if (upd.rowCount === 0) {
+        throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Guardian student link not found.', httpStatus: 404 });
+      }
+      await writeAuditLog(client, {
+        schoolId: params.actor.schoolId,
+        actorId: params.actor.userId,
+        actorRole: params.actor.activeRole,
+        operation: 'guardian.link_updated',
+        resourceType: 'student_guardian',
+        resourceId: params.linkId,
+        requestId: params.requestId,
+        changes: { accessScope: params.accessScope, verificationStatus: params.verificationStatus },
+      });
+      return upd.rows[0];
+    }
+
+    throw new DomainError({ code: ERROR_CODES.VALIDATION_FAILED, message: 'Invalid guardian update payload.', httpStatus: 400 });
+  });
+}
+
+export async function resetGuardianPassword(params: {
+  actor: AuthenticatedActor;
+  guardianId: string;
+  newPassword?: string;
+  requestId: string;
+}) {
+  requirePermission(params.actor, 'students.manage');
+  const res = await dbQuery<{ profile_id: string | null }>(
+    `SELECT profile_id FROM public.guardians WHERE id = $1 AND school_id = $2 LIMIT 1`,
+    [params.guardianId, params.actor.schoolId]
+  );
+  const profileId = res.rows[0]?.profile_id;
+  if (!profileId) {
+    throw new DomainError({
+      code: ERROR_CODES.RESOURCE_NOT_FOUND,
+      message: 'Guardian portal account has not been provisioned yet. Provision the account first.',
+      httpStatus: 404,
+    });
+  }
+  return adminSetPasswordForUser({
+    actor: params.actor,
+    targetUserId: profileId,
+    newPassword: params.newPassword,
+    resourceType: 'guardian',
+    resourceId: params.guardianId,
+    requestId: params.requestId,
   });
 }
 
@@ -299,6 +629,7 @@ export async function bulkImportStudents(params: {
   actor: AuthenticatedActor;
   academicSessionId: string;
   dryRun: boolean;
+  provisionAccounts?: boolean;
   rows: BulkStudentRowInput[];
   requestId: string;
 }) {
@@ -362,12 +693,12 @@ export async function bulkImportStudents(params: {
     });
   }
 
-  return withTransaction(async (client) => {
+  const committed = await withTransaction(async (client) => {
     const admYearCode = await resolveSessionYearCode(params.actor.schoolId, {
       academicSessionId: params.academicSessionId,
       client,
     });
-    let createdCount = 0;
+    const createdStudentIds: { studentId: string; admissionNumber: string }[] = [];
     for (const r of validRows) {
       const validatedSection = await assertSectionCapacityAvailable(client, {
         schoolId: params.actor.schoolId,
@@ -417,8 +748,9 @@ export async function bulkImportStudents(params: {
         enrollmentId: enr.rows[0]!.id,
         studentId: stu.rows[0]!.id,
       });
-      createdCount++;
+      createdStudentIds.push({ studentId: stu.rows[0]!.id, admissionNumber: admNo });
     }
+    const createdCount = createdStudentIds.length;
 
     const jobRes = await client.query(
       `INSERT INTO public.import_jobs (school_id, academic_session_id, import_type, status, total_rows, valid_rows, failed_rows, summary_json, created_by)
@@ -445,8 +777,31 @@ export async function bulkImportStudents(params: {
       payload: { jobId: jobRes.rows[0].id, createdCount },
     });
 
-    return jobRes.rows[0];
+    return { job: jobRes.rows[0], createdStudentIds };
   });
+
+  let provisionedCount = 0;
+  let provisioningFailedCount = 0;
+  if (params.provisionAccounts !== false) {
+    for (const item of committed.createdStudentIds) {
+      const prov = await provisionEnrolledStudentAccount({
+        schoolId: params.actor.schoolId,
+        schoolCode: params.actor.schoolCode,
+        studentId: item.studentId,
+      });
+      if (prov.provisioningStatus === 'ready') {
+        provisionedCount++;
+      } else {
+        provisioningFailedCount++;
+      }
+    }
+  }
+
+  return {
+    ...committed.job,
+    provisioned_count: provisionedCount,
+    provisioning_failed_count: provisioningFailedCount,
+  };
 }
 
 export async function updateStudentRecord(params: {
@@ -599,7 +954,7 @@ export async function updateStudentRecord(params: {
 export async function resetStudentPassword(params: {
   actor: AuthenticatedActor;
   studentId: string;
-  newPassword: string;
+  newPassword?: string;
   requestId: string;
 }) {
   requirePermission(params.actor, 'students.manage');
@@ -615,7 +970,7 @@ export async function resetStudentPassword(params: {
       httpStatus: 404,
     });
   }
-  await adminSetPasswordForUser({
+  return adminSetPasswordForUser({
     actor: params.actor,
     targetUserId: profileId,
     newPassword: params.newPassword,

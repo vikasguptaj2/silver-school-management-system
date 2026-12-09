@@ -8,6 +8,7 @@ const approveSchema = z.object({
   sectionId: z.string().uuid().optional(),
   rollNumber: z.string().trim().max(32).optional(),
   remarks: z.string().trim().max(1000).optional(),
+  initialPassword: z.string().trim().min(8).max(200).optional(),
 });
 
 export async function POST(req: NextRequest, context: { params: Promise<{ id: string }> }) {
@@ -22,6 +23,7 @@ export async function POST(req: NextRequest, context: { params: Promise<{ id: st
       sectionId: body.sectionId,
       rollNumber: body.rollNumber,
       remarks: body.remarks,
+      initialPassword: body.initialPassword,
       idempotencyKey: getIdempotencyKey(req),
       requestId,
     });

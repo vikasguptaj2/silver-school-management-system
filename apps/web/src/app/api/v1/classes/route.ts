@@ -1,8 +1,31 @@
 import { NextRequest } from 'next/server';
+import { z } from 'zod';
 import { requireActor } from '@/server/auth/guards';
 import { camelizeRows } from '@/server/db/pool';
-import { listClassStructure } from '@/server/modules/academics/academics.service';
+import {
+  bootstrapAcademicCatalogForSession,
+  createClassOfferingForSession,
+  listClassStructure,
+} from '@/server/modules/academics/academics.service';
 import { getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
+
+const createClassSchema = z.discriminatedUnion('action', [
+  z.object({
+    action: z.literal('bootstrap_catalog'),
+    academicSessionId: z.string().uuid().optional(),
+  }),
+  z.object({
+    action: z.literal('create_class'),
+    academicSessionId: z.string().uuid().optional(),
+    name: z.string().trim().min(1).max(64),
+    code: z.string().trim().max(32).optional(),
+    numericGrade: z.number().int().min(0).max(15),
+    streamName: z.string().trim().max(80).optional(),
+    sectionName: z.string().trim().max(32).optional(),
+    capacity: z.number().int().positive().max(500).optional(),
+    isTerminal: z.boolean().optional(),
+  }),
+]);
 
 export async function GET(req: NextRequest) {
   const requestId = getRequestId(req);
@@ -75,5 +98,41 @@ export async function GET(req: NextRequest) {
     });
   } catch (err) {
     return toErrorResponse(err, requestId, { operation: 'classes.list' });
+  }
+}
+
+export async function POST(req: NextRequest) {
+  const requestId = getRequestId(req);
+  try {
+    const actor = await requireActor(req);
+    const raw = await req.json().catch(() => null);
+    const normalized = raw && typeof raw === 'object' && !('action' in raw)
+      ? { action: 'create_class', ...raw }
+      : raw;
+    const body = createClassSchema.parse(normalized);
+
+    const result =
+      body.action === 'bootstrap_catalog'
+        ? await bootstrapAcademicCatalogForSession({
+            actor,
+            academicSessionId: body.academicSessionId,
+            requestId,
+          })
+        : await createClassOfferingForSession({
+            actor,
+            academicSessionId: body.academicSessionId,
+            name: body.name,
+            code: body.code,
+            numericGrade: body.numericGrade,
+            streamName: body.streamName,
+            sectionName: body.sectionName,
+            capacity: body.capacity,
+            isTerminal: body.isTerminal,
+            requestId,
+          });
+
+    return jsonOk(result, requestId, { status: 201 });
+  } catch (err) {
+    return toErrorResponse(err, requestId, { operation: 'classes.create' });
   }
 }

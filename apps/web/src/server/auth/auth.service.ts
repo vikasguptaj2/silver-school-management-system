@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { cookies } from 'next/headers';
-import { ERROR_CODES, isAdminPortalRole, resolvePortalPath } from '@sdicusasa/shared';
+import { ERROR_CODES, isAdminPortalRole, resolvePortalPath, type LoginContext } from '@sdicusasa/shared';
 import {
   assertAuthRuntimeConfigured,
   getCookieSecret,
@@ -18,6 +18,36 @@ import { DomainError } from '../observability/http';
 
 export const SESSION_COOKIE_NAME = 'sms_session';
 const SESSION_TTL_SECONDS = 60 * 60 * 12; // 12 hours
+
+export const STAFF_ASSIGNABLE_ROLES = [
+  'teacher',
+  'exam_officer',
+  'admission_officer',
+  'accountant',
+  'admin',
+] as const;
+
+export const OPERATIONAL_PERMISSION_CATALOG = [
+  { key: 'students.read', label: 'View Students' },
+  { key: 'students.manage', label: 'Manage Students & Guardians' },
+  { key: 'teachers.manage', label: 'Manage Faculty' },
+  { key: 'academics.manage', label: 'Manage Classes, Timetable & Homework' },
+  { key: 'attendance.read', label: 'View Attendance' },
+  { key: 'attendance.manage', label: 'Mark & Edit Attendance' },
+  { key: 'exams.manage', label: 'Manage Exams & Marks' },
+  { key: 'finance.read', label: 'View Fees & Receipts' },
+  { key: 'finance.manage', label: 'Collect Cash & Manage Fees' },
+  { key: 'admissions.manage', label: 'Review & Approve Admissions' },
+  { key: 'content.manage', label: 'Manage Notices, Events & Gallery' },
+  { key: 'reports.export', label: 'Export CSV Reports' },
+  { key: 'audit.read', label: 'View Audit Logs' },
+] as const;
+
+export function generateStrongTempPassword(): string {
+  const randomPart = crypto.randomBytes(9).toString('base64url').replace(/[^a-zA-Z0-9]/g, '');
+  const suffix = String(crypto.randomInt(100, 999));
+  return `Sms@${randomPart.slice(0, 8)}${suffix}!`;
+}
 
 export interface AuthenticatedActor {
   userId: string;
@@ -238,10 +268,93 @@ export async function loadVerifiedActorByUserId(
   };
 }
 
+export function resolveLoginContextAuthorization(params: {
+  loginContext?: LoginContext;
+  identifierType: string;
+  availableRoles: string[];
+}): string | undefined {
+  if (!params.loginContext) {
+    return undefined;
+  }
+
+  switch (params.loginContext) {
+    case 'admin': {
+      const adminRole = params.availableRoles.find((r) => isAdminPortalRole(r));
+      if (!adminRole) {
+        throw new DomainError({
+          code: ERROR_CODES.ACCESS_DENIED,
+          message: 'This account is not authorized for the Administrator portal. Use the Teacher or Student / Parent login option.',
+          httpStatus: 403,
+        });
+      }
+      if (params.identifierType !== 'email') {
+        throw new DomainError({
+          code: ERROR_CODES.ACCESS_DENIED,
+          message: 'Administrator login requires your registered administrator email address.',
+          httpStatus: 403,
+        });
+      }
+      return adminRole;
+    }
+    case 'teacher': {
+      if (!params.availableRoles.includes('teacher')) {
+        throw new DomainError({
+          code: ERROR_CODES.ACCESS_DENIED,
+          message: 'This account does not have an active Teacher portal assignment.',
+          httpStatus: 403,
+        });
+      }
+      if (params.identifierType !== 'employee_code' && params.identifierType !== 'staff_code') {
+        throw new DomainError({
+          code: ERROR_CODES.ACCESS_DENIED,
+          message: 'Teacher login requires your school-assigned Employee ID.',
+          httpStatus: 403,
+        });
+      }
+      return 'teacher';
+    }
+    case 'student': {
+      if (!params.availableRoles.includes('student')) {
+        throw new DomainError({
+          code: ERROR_CODES.ACCESS_DENIED,
+          message: 'This account does not hold an active Student portal role.',
+          httpStatus: 403,
+        });
+      }
+      if (params.identifierType !== 'admission_number') {
+        throw new DomainError({
+          code: ERROR_CODES.ACCESS_DENIED,
+          message: 'Student login requires your permanent Admission Number.',
+          httpStatus: 403,
+        });
+      }
+      return 'student';
+    }
+    case 'parent': {
+      if (!params.availableRoles.includes('guardian')) {
+        throw new DomainError({
+          code: ERROR_CODES.ACCESS_DENIED,
+          message: 'This account does not hold an active Parent / Guardian portal role.',
+          httpStatus: 403,
+        });
+      }
+      if (!['staff_code', 'phone', 'email'].includes(params.identifierType)) {
+        throw new DomainError({
+          code: ERROR_CODES.ACCESS_DENIED,
+          message: 'Parent login requires your Guardian Login ID, registered phone number, or email address.',
+          httpStatus: 403,
+        });
+      }
+      return 'guardian';
+    }
+  }
+}
+
 export async function loginWithIdentifier(params: {
   identifier: string;
   password: string;
   schoolCode?: string;
+  loginContext?: LoginContext;
   ip: string;
   userAgent: string;
   requestId: string;
@@ -311,7 +424,60 @@ export async function loginWithIdentifier(params: {
     });
   }
 
-  const actor = await loadVerifiedActorByUserId(record.user_id, school.id);
+  let actor = await loadVerifiedActorByUserId(record.user_id, school.id);
+
+  let requestedRole: string | undefined;
+  try {
+    requestedRole = resolveLoginContextAuthorization({
+      loginContext: params.loginContext,
+      identifierType: record.identifier_type,
+      availableRoles: actor.availableRoles,
+    });
+  } catch (err) {
+    await dbQuery(
+      `INSERT INTO public.audit_logs (school_id, actor_id, actor_role, operation, resource_type, resource_id, request_id, result, changes_json)
+       VALUES ($1::uuid, $2::uuid, $3, 'auth.login_role_mismatch', 'profile', $4::text, $5, 'denied', $6::jsonb)`,
+      [
+        school.id,
+        actor.userId,
+        actor.activeRole,
+        String(actor.userId),
+        params.requestId,
+        JSON.stringify({
+          loginContext: params.loginContext || null,
+          identifierType: record.identifier_type,
+          availableRoles: actor.availableRoles,
+        }),
+      ]
+    ).catch(() => undefined);
+    throw err;
+  }
+
+  if (requestedRole && requestedRole !== actor.activeRole) {
+    actor = await loadVerifiedActorByUserId(record.user_id, school.id, requestedRole);
+  }
+
+  if (actor.activeRole === 'teacher' && !actor.teacherId) {
+    throw new DomainError({
+      code: ERROR_CODES.ACCOUNT_DISABLED,
+      message: 'Your teacher profile is inactive. Please contact the school administrator.',
+      httpStatus: 403,
+    });
+  }
+  if (actor.activeRole === 'guardian' && !actor.guardianId) {
+    throw new DomainError({
+      code: ERROR_CODES.ACCOUNT_DISABLED,
+      message: 'Your guardian account is inactive or suspended. Please contact the school office.',
+      httpStatus: 403,
+    });
+  }
+  if (actor.activeRole === 'student' && !actor.studentId) {
+    throw new DomainError({
+      code: ERROR_CODES.ACCOUNT_DISABLED,
+      message: 'No active student identity is linked to this login account.',
+      httpStatus: 403,
+    });
+  }
 
   const sessionId = crypto.randomUUID();
   const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
@@ -557,11 +723,21 @@ export async function changePasswordForActor(params: {
 export async function adminSetPasswordForUser(params: {
   actor: AuthenticatedActor;
   targetUserId: string;
-  newPassword: string;
-  resourceType: 'student' | 'teacher' | 'profile';
+  newPassword?: string;
+  resourceType: 'student' | 'teacher' | 'guardian' | 'profile';
   resourceId: string;
   requestId: string;
-}): Promise<void> {
+}): Promise<{ reset: boolean; temporaryPassword: string; wasGenerated: boolean }> {
+  const effectivePassword = (params.newPassword || '').trim() || generateStrongTempPassword();
+  if (effectivePassword.length < 8) {
+    throw new DomainError({
+      code: ERROR_CODES.VALIDATION_FAILED,
+      message: 'Password must be at least 8 characters long.',
+      httpStatus: 400,
+    });
+  }
+  const wasGenerated = !(params.newPassword || '').trim();
+
   const authMode = assertAuthRuntimeConfigured();
   const useSupabase = authMode === 'supabase';
 
@@ -575,7 +751,7 @@ export async function adminSetPasswordForUser(params: {
       });
     }
     const { error } = await admin.auth.admin.updateUserById(params.targetUserId, {
-      password: params.newPassword,
+      password: effectivePassword,
     });
     if (error) {
       throw new DomainError({
@@ -590,7 +766,7 @@ export async function adminSetPasswordForUser(params: {
     if (!useSupabase) {
       await client.query(
         `UPDATE auth.users SET encrypted_password = crypt($2, gen_salt('bf', 10)), updated_at = now() WHERE id = $1`,
-        [params.targetUserId, params.newPassword]
+        [params.targetUserId, effectivePassword]
       );
     }
     await client.query(
@@ -610,8 +786,210 @@ export async function adminSetPasswordForUser(params: {
       resourceType: params.resourceType,
       resourceId: params.resourceId,
       requestId: params.requestId,
+      changes: { wasGenerated, mustChangePassword: true },
     });
   });
+
+  return { reset: true, temporaryPassword: effectivePassword, wasGenerated };
+}
+
+export async function adminRevokeSessionsForUser(params: {
+  actor: AuthenticatedActor;
+  targetUserId: string;
+  reason?: string;
+  requestId: string;
+}): Promise<{ revokedCount: number }> {
+  return withTransaction(async (client) => {
+    const upd = await client.query<{ id: string }>(
+      `UPDATE public.user_sessions
+       SET revoked_at = now()
+       WHERE school_id = $1 AND user_id = $2 AND revoked_at IS NULL
+       RETURNING id`,
+      [params.actor.schoolId, params.targetUserId]
+    );
+
+    await writeAuditLog(client, {
+      schoolId: params.actor.schoolId,
+      actorId: params.actor.userId,
+      actorRole: params.actor.activeRole,
+      operation: 'admin.sessions_revoked',
+      resourceType: 'profile',
+      resourceId: params.targetUserId,
+      requestId: params.requestId,
+      reason: params.reason || 'Revoked by administrator',
+      changes: { revokedCount: upd.rowCount ?? 0 },
+    });
+
+    return { revokedCount: upd.rowCount ?? 0 };
+  });
+}
+
+export async function getUserAccessProfile(schoolId: string, userId: string) {
+  const profRes = await dbQuery<{
+    id: string;
+    email: string;
+    full_name: string;
+    phone: string | null;
+    status: string;
+    must_change_password: boolean;
+    last_login_at: Date | null;
+  }>(
+    `SELECT id, email, full_name, phone, status, must_change_password, last_login_at
+     FROM public.profiles WHERE id = $1 LIMIT 1`,
+    [userId]
+  );
+  const profile = profRes.rows[0];
+  if (!profile) {
+    throw new DomainError({
+      code: ERROR_CODES.RESOURCE_NOT_FOUND,
+      message: 'User profile not found.',
+      httpStatus: 404,
+    });
+  }
+
+  const memRes = await dbQuery<{ role: string; status: string; permissions: unknown }>(
+    `SELECT role, status, permissions
+     FROM public.school_memberships
+     WHERE school_id = $1 AND user_id = $2`,
+    [schoolId, userId]
+  );
+
+  const activeRoles: string[] = [];
+  const customPermissions = new Set<string>();
+  for (const row of memRes.rows) {
+    if (row.status === 'active') {
+      activeRoles.push(row.role);
+      if (Array.isArray(row.permissions)) {
+        for (const p of row.permissions) {
+          if (typeof p === 'string') customPermissions.add(p);
+        }
+      }
+    }
+  }
+
+  const sessRes = await dbQuery<{ active_sessions: string }>(
+    `SELECT count(*)::text AS active_sessions
+     FROM public.user_sessions
+     WHERE school_id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > now()`,
+    [schoolId, userId]
+  );
+
+  return {
+    userId: profile.id,
+    email: profile.email,
+    fullName: profile.full_name,
+    status: profile.status,
+    mustChangePassword: profile.must_change_password,
+    lastLoginAt: profile.last_login_at,
+    activeRoles,
+    customPermissions: Array.from(customPermissions),
+    activeSessions: Number(sessRes.rows[0]?.active_sessions ?? 0),
+    availableRoleOptions: STAFF_ASSIGNABLE_ROLES,
+    availablePermissions: OPERATIONAL_PERMISSION_CATALOG,
+  };
+}
+
+export async function updateStaffRolesAndPermissions(params: {
+  actor: AuthenticatedActor;
+  targetUserId: string;
+  roles: string[];
+  permissions: string[];
+  accountStatus?: 'active' | 'inactive' | 'suspended';
+  requestId: string;
+}) {
+  const validAssignable = new Set<string>(STAFF_ASSIGNABLE_ROLES);
+  const cleanedRoles = Array.from(new Set(params.roles.filter((r) => validAssignable.has(r))));
+  if (cleanedRoles.length === 0) {
+    throw new DomainError({
+      code: ERROR_CODES.VALIDATION_FAILED,
+      message: 'At least one authorized staff or teacher role must remain assigned.',
+      httpStatus: 422,
+    });
+  }
+
+  const validPermKeys = new Set<string>(OPERATIONAL_PERMISSION_CATALOG.map((p) => p.key));
+  const cleanedPerms = Array.from(new Set(params.permissions.filter((p) => validPermKeys.has(p))));
+
+  await withTransaction(async (client) => {
+    const existingRes = await client.query<{ role: string; status: string }>(
+      `SELECT role, status FROM public.school_memberships WHERE school_id = $1 AND user_id = $2`,
+      [params.actor.schoolId, params.targetUserId]
+    );
+    const hasOwner = existingRes.rows.some((r) => r.role === 'owner' && r.status === 'active');
+    if (hasOwner && params.accountStatus && params.accountStatus !== 'active' && params.targetUserId === params.actor.userId) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: 'Administrators cannot deactivate their own signed-in owner account.',
+        httpStatus: 400,
+      });
+    }
+
+    // Revoke unselected staff roles (preserve owner/student/guardian memberships)
+    for (const row of existingRes.rows) {
+      if (validAssignable.has(row.role) && !cleanedRoles.includes(row.role)) {
+        await client.query(
+          `UPDATE public.school_memberships
+           SET status = 'revoked', revoked_at = now(), updated_at = now()
+           WHERE school_id = $1 AND user_id = $2 AND role = $3`,
+          [params.actor.schoolId, params.targetUserId, row.role]
+        );
+      }
+    }
+
+    const memberStatus = params.accountStatus === 'active' || !params.accountStatus ? 'active' : 'suspended';
+    for (const roleName of cleanedRoles) {
+      const rolePerms = roleName === 'admin' ? ['*'] : cleanedPerms;
+      await client.query(
+        `INSERT INTO public.school_memberships (school_id, user_id, role, status, permissions, created_by)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+         ON CONFLICT (school_id, user_id, role) DO UPDATE SET
+           status = EXCLUDED.status,
+           permissions = EXCLUDED.permissions,
+           revoked_at = CASE WHEN EXCLUDED.status = 'active' THEN NULL ELSE now() END,
+           updated_at = now()`,
+        [
+          params.actor.schoolId,
+          params.targetUserId,
+          roleName,
+          memberStatus,
+          JSON.stringify(rolePerms),
+          params.actor.userId,
+        ]
+      );
+    }
+
+    if (params.accountStatus) {
+      await client.query(
+        `UPDATE public.profiles SET status = $2, updated_at = now() WHERE id = $1`,
+        [params.targetUserId, params.accountStatus]
+      );
+      await client.query(
+        `UPDATE public.teachers SET status = $3, updated_at = now()
+         WHERE school_id = $1 AND profile_id = $2`,
+        [params.actor.schoolId, params.targetUserId, params.accountStatus === 'active' ? 'active' : params.accountStatus]
+      );
+      if (params.accountStatus !== 'active') {
+        await client.query(
+          `UPDATE public.user_sessions SET revoked_at = now()
+           WHERE school_id = $1 AND user_id = $2 AND revoked_at IS NULL`,
+          [params.actor.schoolId, params.targetUserId]
+        );
+      }
+    }
+
+    await writeAuditLog(client, {
+      schoolId: params.actor.schoolId,
+      actorId: params.actor.userId,
+      actorRole: params.actor.activeRole,
+      operation: 'admin.staff_permissions_updated',
+      resourceType: 'profile',
+      resourceId: params.targetUserId,
+      requestId: params.requestId,
+      changes: { roles: cleanedRoles, permissions: cleanedPerms, accountStatus: params.accountStatus },
+    });
+  });
+
+  return getUserAccessProfile(params.actor.schoolId, params.targetUserId);
 }
 
 export function serializeActorForClient(actor: AuthenticatedActor) {

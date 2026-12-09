@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
-import { api } from '../lib/api';
+import { api, formatApiError } from '../lib/api';
 
 export interface AuthUser {
   id: string;
@@ -143,7 +143,12 @@ export function useAuth() {
   }, [router, verifySession]);
 
   const login = useCallback(
-    async (credentials: { email?: string; identifier?: string; password: string }) => {
+    async (credentials: {
+      email?: string;
+      identifier?: string;
+      password: string;
+      loginContext?: 'admin' | 'teacher' | 'student' | 'parent';
+    }) => {
       try {
         const res = await api.auth.login(credentials);
         if (res.success && res.data?.user) {
@@ -171,8 +176,7 @@ export function useAuth() {
         }
         return { success: false, error: 'Authentication failed. Check credentials.' };
       } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : 'Invalid credentials';
-        return { success: false, error: message };
+        return { success: false, error: formatApiError(err, 'Invalid credentials') };
       }
     },
     [router]
@@ -201,9 +205,9 @@ export function useAuth() {
           router.push(res.data.portalPath || '/');
           return { success: true };
         }
-        return { success: false };
-      } catch {
-        return { success: false };
+        return { success: false, error: 'Unable to switch active role.' };
+      } catch (err: unknown) {
+        return { success: false, error: formatApiError(err, 'Unable to switch active role.') };
       }
     },
     [router]

@@ -12,6 +12,7 @@ import {
   upiOrderCreateSchema,
   promotionExecuteSchema,
   enrollmentLifecycleActionSchema,
+  loginAliasSchema,
   mediaSignUploadSchema,
   mediaFinalizeSchema,
 } from '@sdicusasa/shared';
@@ -21,6 +22,8 @@ import {
   getServerEnv,
   isLocalIsolatedDatabaseUrl,
   isLocalPgAuthFallbackAllowed,
+  isOnlinePaymentActivated,
+  isRazorpayConfigured,
   resetServerEnvCacheForTests,
 } from '../config/env';
 import { validateUploadPolicy, verifyUploadedResource } from '../integrations/cloudinary';
@@ -31,7 +34,12 @@ import {
 import { redactSensitiveData } from '../observability/logger';
 import { escapeCsvCell } from '../modules/operations/ops.service';
 import { REPORT_DEFINITIONS, renderReportCsv } from '../modules/reports/reports.service';
-import { type AuthenticatedActor, verifySignedSessionToken } from '../auth/auth.service';
+import {
+  type AuthenticatedActor,
+  generateStrongTempPassword,
+  resolveLoginContextAuthorization,
+  verifySignedSessionToken,
+} from '../auth/auth.service';
 import {
   assertStudentAcademicAccess,
   assertStudentDocumentAccess,
@@ -612,5 +620,121 @@ describe('Multi-Year Lifecycle, Promotion Scale & Billing Helpers (ERP-02 / ERP-
       periodKey: '2029-01',
       monthLabel: 'January 2029',
     });
+  });
+});
+
+describe('Three Login Options Role Validation, Temp Credentials & Razorpay Deferral', () => {
+  it('enforces server-side loginContext role and identifier matching without privilege elevation', () => {
+    expect(
+      resolveLoginContextAuthorization({
+        loginContext: 'admin',
+        identifierType: 'email',
+        availableRoles: ['owner'],
+      })
+    ).toBe('owner');
+
+    // Teacher credentials entered via Admin option must fail cleanly
+    expect(() =>
+      resolveLoginContextAuthorization({
+        loginContext: 'admin',
+        identifierType: 'employee_code',
+        availableRoles: ['teacher'],
+      })
+    ).toThrow(/not authorized for the Administrator portal/i);
+
+    // Even a dual-role user entering an Employee Code via Admin tab is rejected
+    expect(() =>
+      resolveLoginContextAuthorization({
+        loginContext: 'admin',
+        identifierType: 'employee_code',
+        availableRoles: ['owner', 'teacher'],
+      })
+    ).toThrow(/registered administrator email/i);
+
+    // Dual-role user choosing Teacher with employee_code stays scoped to teacher role
+    expect(
+      resolveLoginContextAuthorization({
+        loginContext: 'teacher',
+        identifierType: 'employee_code',
+        availableRoles: ['owner', 'teacher'],
+      })
+    ).toBe('teacher');
+
+    // Teacher option requires Employee ID
+    expect(() =>
+      resolveLoginContextAuthorization({
+        loginContext: 'teacher',
+        identifierType: 'email',
+        availableRoles: ['teacher'],
+      })
+    ).toThrow(/Employee ID/i);
+
+    // Student option requires permanent Admission Number
+    expect(
+      resolveLoginContextAuthorization({
+        loginContext: 'student',
+        identifierType: 'admission_number',
+        availableRoles: ['student'],
+      })
+    ).toBe('student');
+
+    expect(() =>
+      resolveLoginContextAuthorization({
+        loginContext: 'student',
+        identifierType: 'phone',
+        availableRoles: ['student', 'guardian'],
+      })
+    ).toThrow(/Admission Number/i);
+
+    // Parent / Guardian option rejects Student Admission Number and allows Guardian ID/Phone/Email
+    expect(() =>
+      resolveLoginContextAuthorization({
+        loginContext: 'parent',
+        identifierType: 'admission_number',
+        availableRoles: ['guardian'],
+      })
+    ).toThrow(/Guardian Login ID/i);
+
+    expect(
+      resolveLoginContextAuthorization({
+        loginContext: 'parent',
+        identifierType: 'staff_code',
+        availableRoles: ['guardian'],
+      })
+    ).toBe('guardian');
+
+    expect(
+      loginAliasSchema.safeParse({
+        identifier: 'ADM-2026-0001',
+        password: 'password123',
+        loginContext: 'student',
+      }).success
+    ).toBe(true);
+
+    expect(
+      loginAliasSchema.safeParse({
+        identifier: 'ADM-2026-0001',
+        password: 'password123',
+        loginContext: 'superadmin',
+      }).success
+    ).toBe(false);
+  });
+
+  it('generates strong temporary passwords and defers online Razorpay checkout when disabled', () => {
+    const temp = generateStrongTempPassword();
+    expect(temp.length).toBeGreaterThanOrEqual(12);
+    expect(/[A-Z]/.test(temp) || /[a-z]/.test(temp)).toBe(true);
+    expect(/\d/.test(temp)).toBe(true);
+
+    process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID = 'rzp_test_deferred123';
+    process.env.RAZORPAY_KEY_SECRET = 'secret_deferred_key';
+    delete process.env.ENABLE_ONLINE_PAYMENT;
+    resetServerEnvCacheForTests();
+    expect(isRazorpayConfigured()).toBe(true);
+    expect(isOnlinePaymentActivated()).toBe(false);
+
+    process.env.ENABLE_ONLINE_PAYMENT = 'true';
+    resetServerEnvCacheForTests();
+    expect(isOnlinePaymentActivated()).toBe(true);
   });
 });

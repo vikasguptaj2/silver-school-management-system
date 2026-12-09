@@ -102,6 +102,15 @@ export default function AdminClassesPage() {
   const [newSectionName, setNewSectionName] = useState('');
   const [newSectionRoom, setNewSectionRoom] = useState('');
   const [isSessionModalOpen, setIsSessionModalOpen] = useState(false);
+  const [isCreateClassOpen, setIsCreateClassOpen] = useState(false);
+  const [isBootstrappingCatalog, setIsBootstrappingCatalog] = useState(false);
+  const [newClassForm, setNewClassForm] = useState({
+    name: '',
+    numericGrade: 1,
+    streamName: 'General',
+    sectionName: 'A',
+    capacity: 60,
+  });
   const [newSessionForm, setNewSessionForm] = useState({ name: '', startDate: '', endDate: '', setAsDefault: false });
   const [isAssigning, setIsAssigning] = useState(false);
   const [assignError, setAssignError] = useState<string | null>(null);
@@ -315,6 +324,44 @@ export default function AdminClassesPage() {
     }
   };
 
+  const handleBootstrapCatalog = async () => {
+    setIsBootstrappingCatalog(true);
+    try {
+      await api.classes.create({
+        action: 'bootstrap_catalog',
+        academicSessionId: selectedSessionId || undefined,
+      });
+      showToast('Standard Classes (1–12), Streams, Sections & Subjects initialized cleanly!');
+      void loadClasses();
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to initialize class catalog');
+    } finally {
+      setIsBootstrappingCatalog(false);
+    }
+  };
+
+  const handleCreateClassOffering = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newClassForm.name.trim()) return;
+    try {
+      await api.classes.create({
+        action: 'create_class',
+        academicSessionId: selectedSessionId || undefined,
+        name: newClassForm.name.trim(),
+        numericGrade: Number(newClassForm.numericGrade),
+        streamName: newClassForm.streamName.trim() || 'General',
+        sectionName: newClassForm.sectionName.trim() || 'A',
+        capacity: Number(newClassForm.capacity) || 60,
+      });
+      setIsCreateClassOpen(false);
+      setNewClassForm({ name: '', numericGrade: 1, streamName: 'General', sectionName: 'A', capacity: 60 });
+      showToast('Class & stream offering created cleanly!');
+      void loadClasses();
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to create class offering');
+    }
+  };
+
   return (
     <PortalLayout
       role="admin"
@@ -343,7 +390,28 @@ export default function AdminClassesPage() {
             Configure academic sessions, sections, class offerings, and scoped teacher assignments.
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {!isReadOnlySession && (
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                isLoading={isBootstrappingCatalog}
+                onClick={() => void handleBootstrapCatalog()}
+                className="text-xs gap-1.5"
+              >
+                <Layers className="w-3.5 h-3.5" /> Initialize Classes (1–12)
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setIsCreateClassOpen(true)}
+                className="text-xs gap-1.5"
+              >
+                <Plus className="w-3.5 h-3.5" /> Add Class / Stream
+              </Button>
+            </>
+          )}
           <Button size="sm" variant="outline" onClick={() => setIsSessionModalOpen(true)} className="text-xs gap-1.5">
             <Plus className="w-3.5 h-3.5" /> Academic Sessions
           </Button>
@@ -750,6 +818,77 @@ export default function AdminClassesPage() {
             </div>
           </form>
         </div>
+      </Modal>
+      <Modal
+        isOpen={isCreateClassOpen}
+        onClose={() => setIsCreateClassOpen(false)}
+        title="Add Class & Stream Offering"
+        maxWidth="md"
+      >
+        <form onSubmit={handleCreateClassOffering} className="space-y-3 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Class Name</label>
+              <input
+                type="text"
+                required
+                placeholder="e.g. Class 11"
+                value={newClassForm.name}
+                onChange={(e) => setNewClassForm({ ...newClassForm, name: e.target.value })}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Numeric Grade (1–12)</label>
+              <input
+                type="number"
+                min={0}
+                max={15}
+                required
+                value={newClassForm.numericGrade}
+                onChange={(e) => setNewClassForm({ ...newClassForm, numericGrade: Number(e.target.value) })}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Stream</label>
+              <input
+                type="text"
+                placeholder="General / Science / Commerce / Arts"
+                value={newClassForm.streamName}
+                onChange={(e) => setNewClassForm({ ...newClassForm, streamName: e.target.value })}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Initial Section & Capacity</label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  required
+                  placeholder="A"
+                  value={newClassForm.sectionName}
+                  onChange={(e) => setNewClassForm({ ...newClassForm, sectionName: e.target.value })}
+                  className="w-1/2 px-3 py-2 rounded-xl border border-slate-200 bg-white"
+                />
+                <input
+                  type="number"
+                  min={1}
+                  max={500}
+                  value={newClassForm.capacity}
+                  onChange={(e) => setNewClassForm({ ...newClassForm, capacity: Number(e.target.value) })}
+                  className="w-1/2 px-3 py-2 rounded-xl border border-slate-200 bg-white"
+                />
+              </div>
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+            <Button type="button" variant="outline" onClick={() => setIsCreateClassOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="submit">Save Class Offering</Button>
+          </div>
+        </form>
       </Modal>
     </PortalLayout>
   );

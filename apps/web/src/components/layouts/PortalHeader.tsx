@@ -7,7 +7,7 @@ import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
 import { Modal } from '../ui/Modal';
 import { useAuth } from '../../hooks/useAuth';
-import { api } from '../../lib/api';
+import { api, formatApiError } from '../../lib/api';
 import { AcademicSessionSelector } from '../academic/AcademicSessionSelector';
 
 export interface PortalHeaderProps {
@@ -37,7 +37,7 @@ export function PortalHeader({
   showSessionSelector = false,
   onToggleSidebar,
 }: PortalHeaderProps) {
-  const { user, switchRole, refreshSession } = useAuth();
+  const { user, switchRole, refreshSession, logout } = useAuth();
   const [isPwdModalOpen, setIsPwdModalOpen] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -74,9 +74,12 @@ export function PortalHeader({
     setIsSwitchingRole(true);
     setRoleSwitchError(null);
     try {
-      await switchRole(nextRole);
+      const res = await switchRole(nextRole);
+      if (!res.success) {
+        setRoleSwitchError(res.error || 'Unable to switch active role.');
+      }
     } catch (err: unknown) {
-      setRoleSwitchError(err instanceof Error ? err.message : 'Unable to switch active role.');
+      setRoleSwitchError(formatApiError(err, 'Unable to switch active role.'));
     } finally {
       setIsSwitchingRole(false);
     }
@@ -109,7 +112,7 @@ export function PortalHeader({
         setPwdSuccess(null);
       }, 1000);
     } catch (err: unknown) {
-      setPwdError(err instanceof Error ? err.message : 'Unable to update password.');
+      setPwdError(formatApiError(err, 'Unable to update password.'));
     } finally {
       setIsSavingPwd(false);
     }
@@ -221,14 +224,17 @@ export function PortalHeader({
 
       <Modal
         isOpen={isPwdModalOpen}
-        onClose={() => setIsPwdModalOpen(false)}
-        title="Change Account Password"
+        onClose={() => {
+          if (!user?.mustChangePassword) setIsPwdModalOpen(false);
+        }}
+        preventClose={Boolean(user?.mustChangePassword)}
+        title={user?.mustChangePassword ? 'Password Change Required' : 'Change Account Password'}
         maxWidth="sm"
       >
         <form onSubmit={handlePasswordSubmit} className="space-y-4 text-xs">
           {user?.mustChangePassword && (
             <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-medium">
-              Your account currently uses a temporary password issued by an administrator. Please set a private password now.
+              Your account currently uses an initial or administrator-reset temporary password. Please set a private password before accessing portal actions.
             </div>
           )}
           {pwdError && (
@@ -267,9 +273,15 @@ export function PortalHeader({
             onChange={(e) => setConfirmPassword(e.target.value)}
           />
           <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="outline" onClick={() => setIsPwdModalOpen(false)}>
-              Cancel
-            </Button>
+            {user?.mustChangePassword ? (
+              <Button type="button" variant="outline" onClick={() => void logout()}>
+                Sign Out
+              </Button>
+            ) : (
+              <Button type="button" variant="outline" onClick={() => setIsPwdModalOpen(false)}>
+                Cancel
+              </Button>
+            )}
             <Button type="submit" isLoading={isSavingPwd}>
               Update Password
             </Button>

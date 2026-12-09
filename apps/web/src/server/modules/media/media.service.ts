@@ -102,10 +102,11 @@ export async function signUploadRequest(params: {
       params.purpose === 'gallery_image' ||
       params.purpose === 'event_cover' ||
       params.purpose === 'notice_attachment' ||
-      params.purpose === 'certificate' ||
-      params.purpose === 'report_card'
+      params.purpose === 'certificate'
     ) {
       requirePermission(params.actor, 'content.manage');
+    } else if (params.purpose === 'report_card') {
+      requireAnyPermission(params.actor, ['exams.manage', 'content.manage']);
     } else if (params.purpose === 'teacher_photo') {
       requirePermission(params.actor, 'teachers.manage');
     } else if (params.purpose === 'student_photo') {
@@ -449,15 +450,15 @@ export async function deleteMediaAsset(params: {
   assetId: string;
   requestId: string;
 }) {
-  requirePermission(params.actor, 'content.manage');
   const res = await dbQuery<{
     id: string;
+    purpose: MediaPurpose;
     public_id: string;
     resource_type: 'image' | 'raw' | 'video';
     delivery_mode: 'public' | 'authenticated';
     status: string;
   }>(
-    `SELECT id, public_id, resource_type, delivery_mode, status
+    `SELECT id, purpose, public_id, resource_type, delivery_mode, status
      FROM public.media_assets
      WHERE id = $1 AND school_id = $2 AND status <> 'deleted'
      LIMIT 1`,
@@ -467,6 +468,18 @@ export async function deleteMediaAsset(params: {
   const asset = res.rows[0];
   if (!asset) {
     throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Media asset not found.', httpStatus: 404 });
+  }
+
+  if (asset.purpose === 'teacher_photo') {
+    requireAnyPermission(params.actor, ['teachers.manage', 'content.manage']);
+  } else if (asset.purpose === 'student_photo') {
+    requireAnyPermission(params.actor, ['students.manage', 'content.manage']);
+  } else if (asset.purpose === 'admission_document') {
+    requireAnyPermission(params.actor, ['admissions.manage', 'content.manage']);
+  } else if (asset.purpose === 'report_card') {
+    requireAnyPermission(params.actor, ['exams.manage', 'content.manage']);
+  } else {
+    requirePermission(params.actor, 'content.manage');
   }
 
   if (asset.status === 'verified') {

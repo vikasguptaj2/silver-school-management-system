@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { ERROR_CODES, parseAcademicSession } from '@sdicusasa/shared';
 import { type AuthenticatedActor, resolveDefaultSchool } from '../../auth/auth.service';
 import { requirePermission } from '../../auth/guards';
+import { isCloudinaryConfigured, isOnlinePaymentActivated } from '../../config/env';
 import { dbQuery, enforceRateLimit, withTransaction, writeAuditLog } from '../../db/pool';
 import { DomainError } from '../../observability/http';
 
@@ -82,6 +83,8 @@ export async function getPublicSchoolSettings(schoolCode?: string) {
     websiteContent: row?.website_content_json ?? {},
     academicPolicy: row?.academic_policy_json ?? {},
     admissionOpen: row?.admission_open ?? true,
+    onlinePaymentEnabled: isOnlinePaymentActivated(),
+    mediaUploadsEnabled: isCloudinaryConfigured(),
     updatedAt: row?.updated_at ?? null,
   };
 }

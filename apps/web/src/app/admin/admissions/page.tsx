@@ -8,7 +8,11 @@ import { Badge } from '../../../components/ui/Badge';
 import { Modal } from '../../../components/ui/Modal';
 import { Select } from '../../../components/ui/Select';
 import { Input } from '../../../components/ui/Input';
-import { api } from '../../../lib/api';
+import {
+  IssuedCredentialBanner,
+  type IssuedCredentialNotice,
+} from '../../../components/admin/IssuedCredentialBanner';
+import { api, formatApiError } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
 import { SCHOOL_CLASSES, type AdmissionStatus } from '@sdicusasa/shared';
 import {
@@ -88,10 +92,12 @@ export default function AdminAdmissionsPage() {
   const [reviewStatus, setReviewStatus] = useState<AdmissionStatus>('approved');
   const [adminRemarks, setAdminRemarks] = useState('Application and documents verified. Approved for enrollment.');
   const [selectedSectionId, setSelectedSectionId] = useState('');
+  const [initialPassword, setInitialPassword] = useState('');
   const [sectionsForClass, setSectionsForClass] = useState<ClassSectionOption[]>([]);
   const [isUpdating, setIsUpdating] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [issuedCredential, setIssuedCredential] = useState<IssuedCredentialNotice | null>(null);
 
   const loadAdmissions = useCallback(async () => {
     setIsLoading(true);
@@ -178,12 +184,25 @@ export default function AdminAdmissionsPage() {
     setIsUpdating(true);
     try {
       const res = await api.admissions.retryProvisioning(admId);
-      showToast(`Provisioning status: ${res.data?.provisioningStatus || 'updated'}`);
+      const data = res.data as {
+        provisioningStatus?: string;
+        temporaryPassword?: string | null;
+        activationLink?: string | null;
+      };
+      if (data?.temporaryPassword || data?.activationLink) {
+        setIssuedCredential({
+          title: `Provisioned Login — ${selectedAdmission?.studentFirstName || ''} ${selectedAdmission?.studentLastName || ''}`,
+          loginId: selectedAdmission?.applicationNumber || 'Student Admission No',
+          temporaryPassword: data.temporaryPassword,
+          activationLink: data.activationLink,
+        });
+      }
+      showToast(`Provisioning status: ${data?.provisioningStatus || 'updated'}`);
       const fresh = await api.admissions.get(admId);
       if (fresh.data) setSelectedAdmission(fresh.data);
       loadAdmissions();
     } catch (err: unknown) {
-      setStatusError(err instanceof Error ? err.message : 'Retry provisioning failed.');
+      setStatusError(formatApiError(err, 'Retry provisioning failed.'));
     } finally {
       setIsUpdating(false);
     }
@@ -206,20 +225,35 @@ export default function AdminAdmissionsPage() {
         status: reviewStatus,
         remarks: adminRemarks.trim() || undefined,
         sectionId: reviewStatus === 'approved' && selectedSectionId ? selectedSectionId : undefined,
+        initialPassword: reviewStatus === 'approved' && initialPassword.trim() ? initialPassword.trim() : undefined,
       });
 
       if (res.success) {
-        const provStatus = (res.data as { provisioningStatus?: string })?.provisioningStatus;
+        const data = res.data as {
+          admissionNumber?: string;
+          provisioningStatus?: string;
+          temporaryPassword?: string | null;
+          activationLink?: string | null;
+        };
+        if (reviewStatus === 'approved' && (data?.temporaryPassword || data?.activationLink)) {
+          setIssuedCredential({
+            title: `Enrolled Student Credentials — ${selectedAdmission.studentFirstName} ${selectedAdmission.studentLastName}`,
+            loginId: data.admissionNumber || 'Assigned Admission No',
+            temporaryPassword: data.temporaryPassword,
+            activationLink: data.activationLink,
+          });
+        }
         const suffix =
-          reviewStatus === 'approved' && provStatus
-            ? ` (Account: ${provStatus})`
+          reviewStatus === 'approved' && data?.provisioningStatus
+            ? ` (Account: ${data.provisioningStatus})`
             : '';
         showToast(`Application ${selectedAdmission.applicationNumber} updated to ${reviewStatus.toUpperCase()}${suffix}`);
+        setInitialPassword('');
         setSelectedAdmission(null);
         loadAdmissions();
       }
     } catch (err: unknown) {
-      setStatusError(err instanceof Error ? err.message : 'Failed to update admission status');
+      setStatusError(formatApiError(err, 'Failed to update admission status'));
     } finally {
       setIsUpdating(false);
     }
@@ -251,6 +285,11 @@ export default function AdminAdmissionsPage() {
           <span className="text-sm font-semibold">{toastMessage}</span>
         </div>
       )}
+
+      <IssuedCredentialBanner
+        credential={issuedCredential}
+        onDismiss={() => setIssuedCredential(null)}
+      />
 
       {/* Filter & Search Bar */}
       <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
@@ -539,6 +578,17 @@ export default function AdminAdmissionsPage() {
                   value={adminRemarks}
                   onChange={(e) => setAdminRemarks(e.target.value)}
                 />
+
+                {reviewStatus === 'approved' && (
+                  <Input
+                    label="Initial Student Temp Password (Optional)"
+                    type="password"
+                    minLength={8}
+                    placeholder="Auto-generated if left blank"
+                    value={initialPassword}
+                    onChange={(e) => setInitialPassword(e.target.value)}
+                  />
+                )}
               </div>
 
               {selectedAdmission.status === 'enrolled' && selectedAdmission.provisioningStatus === 'failed' && (

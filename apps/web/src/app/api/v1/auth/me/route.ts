@@ -52,7 +52,7 @@ export async function GET(req: NextRequest) {
            JOIN public.sections sec ON sec.id = ta.section_id
            LEFT JOIN public.subjects sub ON sub.id = ta.subject_id
            WHERE ta.school_id = $1 AND ta.teacher_id = $2 AND ta.status = 'active'
-           ORDER BY sess.start_date DESC, c.display_order ASC, sec.name ASC`,
+           ORDER BY (sess.is_default = true) DESC, (sess.status = 'active') DESC, sess.start_date DESC, c.display_order ASC, sec.name ASC`,
           [actor.schoolId, actor.teacherId]
         ),
       ]);

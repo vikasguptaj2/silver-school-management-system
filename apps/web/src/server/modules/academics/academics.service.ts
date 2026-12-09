@@ -582,3 +582,269 @@ export async function updateAcademicSessionStatus(params: {
     return upd.rows[0];
   });
 }
+
+export async function bootstrapAcademicCatalogForSession(params: {
+  actor: AuthenticatedActor;
+  academicSessionId?: string;
+  requestId: string;
+}) {
+  requirePermission(params.actor, 'academics.manage');
+
+  return withTransaction(async (client) => {
+    const sessRes = await client.query<{ id: string; name: string; status: string }>(
+      params.academicSessionId
+        ? `SELECT id, name, status FROM public.academic_sessions WHERE school_id = $1 AND id = $2 LIMIT 1`
+        : `SELECT id, name, status FROM public.academic_sessions WHERE school_id = $1 AND is_default = true LIMIT 1`,
+      params.academicSessionId ? [params.actor.schoolId, params.academicSessionId] : [params.actor.schoolId]
+    );
+    const session = sessRes.rows[0];
+    if (!session) {
+      throw new DomainError({
+        code: ERROR_CODES.RESOURCE_NOT_FOUND,
+        message: 'Target academic session not found. Create an academic session first.',
+        httpStatus: 404,
+      });
+    }
+    if (session.status === 'archived') {
+      throw new DomainError({
+        code: ERROR_CODES.SESSION_LOCKED,
+        message: 'Cannot initialize offerings inside an archived academic session.',
+        httpStatus: 409,
+      });
+    }
+
+    const streamSpecs = [
+      { code: 'GEN', name: 'General' },
+      { code: 'SCI', name: 'Science' },
+      { code: 'COM', name: 'Commerce' },
+      { code: 'ART', name: 'Arts' },
+    ];
+    const streamMap = new Map<string, string>();
+    for (const s of streamSpecs) {
+      const sRes = await client.query<{ id: string }>(
+        `INSERT INTO public.streams (school_id, code, name, status)
+         VALUES ($1, $2, $3, 'active')
+         ON CONFLICT (school_id, code) DO UPDATE SET name = EXCLUDED.name, status = 'active'
+         RETURNING id`,
+        [params.actor.schoolId, s.code, s.name]
+      );
+      streamMap.set(s.code, sRes.rows[0]!.id);
+    }
+
+    const classIds: string[] = [];
+    for (let grade = 1; grade <= 12; grade++) {
+      const code = `CLS-${String(grade).padStart(2, '0')}`;
+      const name = `Class ${grade}`;
+      const cRes = await client.query<{ id: string }>(
+        `INSERT INTO public.classes (school_id, code, name, numeric_grade, display_order, is_terminal, status)
+         VALUES ($1, $2, $3, $4, $4, $5, 'active')
+         ON CONFLICT (school_id, code) DO UPDATE SET status = 'active', is_terminal = EXCLUDED.is_terminal
+         RETURNING id`,
+        [params.actor.schoolId, code, name, grade, grade === 12]
+      );
+      classIds.push(cRes.rows[0]!.id);
+    }
+
+    for (let i = 0; i < 11; i++) {
+      await client.query(
+        `UPDATE public.classes SET next_class_id = $3, updated_at = now()
+         WHERE school_id = $1 AND id = $2 AND next_class_id IS NULL`,
+        [params.actor.schoolId, classIds[i], classIds[i + 1]]
+      );
+    }
+
+    let createdOfferings = 0;
+    for (let grade = 1; grade <= 12; grade++) {
+      const classId = classIds[grade - 1]!;
+      const streamCodes = grade >= 11 ? ['SCI', 'COM', 'ART'] : ['GEN'];
+      for (const sc of streamCodes) {
+        const streamId = streamMap.get(sc) || null;
+        let offRes = await client.query<{ id: string }>(
+          `SELECT id FROM public.class_offerings
+           WHERE school_id = $1 AND academic_session_id = $2 AND class_id = $3
+             AND COALESCE(stream_id, '00000000-0000-0000-0000-000000000000'::uuid) = COALESCE($4::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
+           LIMIT 1`,
+          [params.actor.schoolId, session.id, classId, streamId]
+        );
+        if (offRes.rowCount === 0) {
+          offRes = await client.query<{ id: string }>(
+            `INSERT INTO public.class_offerings (school_id, academic_session_id, class_id, stream_id, capacity, status)
+             VALUES ($1, $2, $3, $4, 60, 'active')
+             RETURNING id`,
+            [params.actor.schoolId, session.id, classId, streamId]
+          );
+          createdOfferings++;
+        }
+        const offeringId = offRes.rows[0]!.id;
+        await client.query(
+          `INSERT INTO public.sections (school_id, class_offering_id, name, capacity, status)
+           VALUES ($1, $2, 'A', 60, 'active')
+           ON CONFLICT (school_id, class_offering_id, name) DO NOTHING`,
+          [params.actor.schoolId, offeringId]
+        );
+      }
+    }
+
+    const defaultSubjects = [
+      { code: 'HINDI', name: 'Hindi', isOptional: false },
+      { code: 'ENG', name: 'English', isOptional: false },
+      { code: 'MATH', name: 'Mathematics', isOptional: false },
+      { code: 'SCI', name: 'Science', isOptional: false },
+      { code: 'SST', name: 'Social Studies', isOptional: false },
+      { code: 'PHY', name: 'Physics', isOptional: true },
+      { code: 'CHEM', name: 'Chemistry', isOptional: true },
+      { code: 'BIO', name: 'Biology', isOptional: true },
+      { code: 'ACC', name: 'Accountancy', isOptional: true },
+      { code: 'BST', name: 'Business Studies', isOptional: true },
+      { code: 'ECON', name: 'Economics', isOptional: true },
+      { code: 'HIST', name: 'History', isOptional: true },
+      { code: 'COMP', name: 'Computer Science', isOptional: true },
+    ];
+    for (const sub of defaultSubjects) {
+      await client.query(
+        `INSERT INTO public.subjects (school_id, code, name, is_optional, status)
+         VALUES ($1, $2, $3, $4, 'active')
+         ON CONFLICT (school_id, code) DO NOTHING`,
+        [params.actor.schoolId, sub.code, sub.name, sub.isOptional]
+      );
+    }
+
+    const defaultCategories = [
+      { code: 'TUITION', name: 'Monthly Tuition Fee', desc: 'Recurring monthly academic tuition fee' },
+      { code: 'ADMISSION', name: 'Admission & Registration Fee', desc: 'One-time admission charge for new students' },
+      { code: 'EXAM', name: 'Examination Fee', desc: 'Periodic/annual examination assessment fee' },
+      { code: 'ANNUAL', name: 'Annual Development Fee', desc: 'Yearly library, lab & campus facility charge' },
+    ];
+    for (const cat of defaultCategories) {
+      await client.query(
+        `INSERT INTO public.fee_categories (school_id, code, name, description, is_active)
+         VALUES ($1, $2, $3, $4, true)
+         ON CONFLICT (school_id, code) DO NOTHING`,
+        [params.actor.schoolId, cat.code, cat.name, cat.desc]
+      );
+    }
+
+    const defaultPeriods = [
+      { order: 1, name: 'Period 1', start: '08:00', end: '08:45', isBreak: false },
+      { order: 2, name: 'Period 2', start: '08:45', end: '09:30', isBreak: false },
+      { order: 3, name: 'Period 3', start: '09:30', end: '10:15', isBreak: false },
+      { order: 4, name: 'Recess Break', start: '10:15', end: '10:40', isBreak: true },
+      { order: 5, name: 'Period 4', start: '10:40', end: '11:25', isBreak: false },
+      { order: 6, name: 'Period 5', start: '11:25', end: '12:10', isBreak: false },
+      { order: 7, name: 'Period 6', start: '12:10', end: '12:55', isBreak: false },
+    ];
+    for (const p of defaultPeriods) {
+      await client.query(
+        `INSERT INTO public.school_periods (school_id, name, period_order, start_time, end_time, is_break)
+         VALUES ($1, $2, $3, $4::time, $5::time, $6)
+         ON CONFLICT (school_id, period_order) DO NOTHING`,
+        [params.actor.schoolId, p.name, p.order, p.start, p.end, p.isBreak]
+      );
+    }
+
+    await writeAuditLog(client, {
+      schoolId: params.actor.schoolId,
+      actorId: params.actor.userId,
+      actorRole: params.actor.activeRole,
+      operation: 'academics.catalog_bootstrapped',
+      resourceType: 'academic_session',
+      resourceId: session.id,
+      requestId: params.requestId,
+      changes: { sessionName: session.name, createdOfferings },
+    });
+
+    return { academicSessionId: session.id, sessionName: session.name, createdOfferings };
+  });
+}
+
+export async function createClassOfferingForSession(params: {
+  actor: AuthenticatedActor;
+  academicSessionId?: string;
+  name: string;
+  code?: string;
+  numericGrade: number;
+  streamName?: string;
+  sectionName?: string;
+  capacity?: number;
+  isTerminal?: boolean;
+  requestId: string;
+}) {
+  requirePermission(params.actor, 'academics.manage');
+
+  return withTransaction(async (client) => {
+    const sessRes = await client.query<{ id: string; status: string }>(
+      params.academicSessionId
+        ? `SELECT id, status FROM public.academic_sessions WHERE school_id = $1 AND id = $2 LIMIT 1`
+        : `SELECT id, status FROM public.academic_sessions WHERE school_id = $1 AND is_default = true LIMIT 1`,
+      params.academicSessionId ? [params.actor.schoolId, params.academicSessionId] : [params.actor.schoolId]
+    );
+    const session = sessRes.rows[0];
+    if (!session) {
+      throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Target academic session not found.', httpStatus: 404 });
+    }
+    if (session.status === 'archived') {
+      throw new DomainError({ code: ERROR_CODES.SESSION_LOCKED, message: 'Cannot add classes to an archived session.', httpStatus: 409 });
+    }
+
+    const cleanName = params.name.trim();
+    const cleanCode = (params.code || cleanName.toUpperCase().replace(/[^A-Z0-9]+/g, '-')).slice(0, 32);
+
+    const clsRes = await client.query<{ id: string }>(
+      `INSERT INTO public.classes (school_id, code, name, numeric_grade, display_order, is_terminal, status)
+       VALUES ($1, $2, $3, $4, $4, $5, 'active')
+       ON CONFLICT (school_id, name) DO UPDATE SET status = 'active', updated_at = now()
+       RETURNING id`,
+      [params.actor.schoolId, cleanCode, cleanName, params.numericGrade, Boolean(params.isTerminal)]
+    );
+    const classId = clsRes.rows[0]!.id;
+
+    const cleanStream = (params.streamName || 'General').trim();
+    const streamCode = cleanStream.toUpperCase().replace(/[^A-Z0-9]+/g, '_').slice(0, 32) || 'GEN';
+    const streamRes = await client.query<{ id: string }>(
+      `INSERT INTO public.streams (school_id, code, name, status)
+       VALUES ($1, $2, $3, 'active')
+       ON CONFLICT (school_id, code) DO UPDATE SET status = 'active'
+       RETURNING id`,
+      [params.actor.schoolId, streamCode, cleanStream]
+    );
+    const streamId = streamRes.rows[0]!.id;
+
+    let offRes = await client.query<{ id: string }>(
+      `SELECT id FROM public.class_offerings
+       WHERE school_id = $1 AND academic_session_id = $2 AND class_id = $3
+         AND COALESCE(stream_id, '00000000-0000-0000-0000-000000000000'::uuid) = $4::uuid
+       LIMIT 1`,
+      [params.actor.schoolId, session.id, classId, streamId]
+    );
+    if (offRes.rowCount === 0) {
+      offRes = await client.query<{ id: string }>(
+        `INSERT INTO public.class_offerings (school_id, academic_session_id, class_id, stream_id, capacity, status)
+         VALUES ($1, $2, $3, $4, $5, 'active')
+         RETURNING id`,
+        [params.actor.schoolId, session.id, classId, streamId, params.capacity ?? 60]
+      );
+    }
+    const offeringId = offRes.rows[0]!.id;
+
+    const initialSection = (params.sectionName || 'A').trim();
+    await client.query(
+      `INSERT INTO public.sections (school_id, class_offering_id, name, capacity, status)
+       VALUES ($1, $2, $3, $4, 'active')
+       ON CONFLICT (school_id, class_offering_id, name) DO NOTHING`,
+      [params.actor.schoolId, offeringId, initialSection, params.capacity ?? 60]
+    );
+
+    await writeAuditLog(client, {
+      schoolId: params.actor.schoolId,
+      actorId: params.actor.userId,
+      actorRole: params.actor.activeRole,
+      operation: 'class_offering.create',
+      resourceType: 'class_offering',
+      resourceId: offeringId,
+      requestId: params.requestId,
+      changes: { name: cleanName, streamName: cleanStream, initialSection },
+    });
+
+    return { classId, offeringId, name: cleanName, streamName: cleanStream };
+  });
+}

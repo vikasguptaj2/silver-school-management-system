@@ -6,7 +6,7 @@ import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
 import { OfficialReceiptModal, type OfficialReceiptData } from '../../../components/finance/OfficialReceiptModal';
 import { useAuth } from '../../../hooks/useAuth';
-import { api } from '../../../lib/api';
+import { api, formatApiError } from '../../../lib/api';
 import { formatDate, formatCurrency } from '../../../lib/utils';
 import { CheckCircle2, AlertCircle, Smartphone, Receipt, Users, Layers, Printer } from 'lucide-react';
 
@@ -82,6 +82,19 @@ export default function StudentFeesPage() {
   const [receiptLoading, setReceiptLoading] = useState(false);
   const [receiptError, setReceiptError] = useState<string | null>(null);
   const [activeReceipt, setActiveReceipt] = useState<OfficialReceiptData | null>(null);
+  const [onlinePaymentEnabled, setOnlinePaymentEnabled] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    api.schoolSettings
+      .get(controller.signal)
+      .then((res) => {
+        const enabled = Boolean((res.data as { onlinePaymentEnabled?: boolean })?.onlinePaymentEnabled);
+        setOnlinePaymentEnabled(enabled);
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, []);
 
   const handleViewReceipt = async (paymentOrReceiptId: string) => {
     setIsReceiptOpen(true);
@@ -298,7 +311,7 @@ export default function StudentFeesPage() {
     } catch (err: unknown) {
       setPaymentMessage({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to initiate UPI payment.',
+        text: formatApiError(err, 'Failed to initiate UPI payment.'),
       });
     } finally {
       setIsPaying(false);
@@ -491,15 +504,25 @@ export default function StudentFeesPage() {
                   <strong className="font-mono text-base text-slate-900">
                     {formatCurrency(selectedTotalPaise / 100)}
                   </strong>
-                  <span className="block text-[11px] text-slate-400">Cash payments are accepted at the school fee counter.</span>
+                  <span className="block text-[11px] text-slate-500 mt-0.5">
+                    {onlinePaymentEnabled
+                      ? 'Cash payments are accepted at the school fee counter, or pay online via UPI.'
+                      : 'Online UPI activation is temporarily deferred. Please settle fee dues in Cash at the school fee counter.'}
+                  </span>
                 </div>
-                <Button
-                  onClick={handlePayWithUpi}
-                  isLoading={isPaying}
-                  className="gap-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs"
-                >
-                  <Smartphone className="w-4 h-4" /> Pay via Razorpay UPI
-                </Button>
+                {onlinePaymentEnabled ? (
+                  <Button
+                    onClick={handlePayWithUpi}
+                    isLoading={isPaying}
+                    className="gap-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs"
+                  >
+                    <Smartphone className="w-4 h-4" /> Pay via Razorpay UPI
+                  </Button>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
+                    <Smartphone className="w-3.5 h-3.5" /> Online UPI Deferred (Counter Cash Active)
+                  </span>
+                )}
               </div>
             )}
           </>

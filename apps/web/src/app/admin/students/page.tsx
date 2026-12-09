@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
@@ -8,7 +9,11 @@ import { Badge } from '../../../components/ui/Badge';
 import { Input } from '../../../components/ui/Input';
 import { Select } from '../../../components/ui/Select';
 import { Modal } from '../../../components/ui/Modal';
-import { api } from '../../../lib/api';
+import {
+  IssuedCredentialBanner,
+  type IssuedCredentialNotice,
+} from '../../../components/admin/IssuedCredentialBanner';
+import { api, formatApiError } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
 import { useAcademicSession } from '../../../hooks/useAcademicSession';
 import { Plus, UserCheck, Eye, AlertCircle, KeyRound, Power, CheckCircle } from 'lucide-react';
@@ -93,6 +98,7 @@ export default function AdminStudentsPage() {
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [isSettingPassword, setIsSettingPassword] = useState(false);
   const [successToast, setSuccessToast] = useState<string | null>(null);
+  const [issuedCredential, setIssuedCredential] = useState<IssuedCredentialNotice | null>(null);
 
   // New Student Form State
   const [newStudent, setNewStudent] = useState({
@@ -125,6 +131,7 @@ export default function AdminStudentsPage() {
     email: '',
     relationship: 'father' as 'father' | 'mother' | 'legal_guardian' | 'sibling' | 'grandparent' | 'other',
     accessScope: 'full' as 'full' | 'academics_only' | 'fees_only',
+    initialPassword: '',
   });
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [importCsvText, setImportCsvText] = useState('');
@@ -205,10 +212,20 @@ export default function AdminStudentsPage() {
         academicSessionId: newStudent.academicSessionId || selectedSessionId,
         classId: targetCls?.id || newStudent.classId,
         sectionId: resolvedSectionId,
-        admissionNumber: newStudent.admissionNumber.trim().toUpperCase(),
+        admissionNumber: newStudent.admissionNumber.trim()
+          ? newStudent.admissionNumber.trim().toUpperCase()
+          : undefined,
+        initialPassword: newStudent.password.trim() ? newStudent.password.trim() : undefined,
       };
       const res = await api.students.create(payload);
       if (res.success) {
+        const created = res.data as {
+          admissionNumber?: string;
+          provisioningStatus?: string;
+          provisioningError?: string | null;
+          temporaryPassword?: string | null;
+          activationLink?: string | null;
+        };
         setIsModalOpen(false);
         setNewStudent({
           admissionNumber: '',
@@ -233,25 +250,32 @@ export default function AdminStudentsPage() {
           email: '',
           password: '',
         });
+        if (created?.temporaryPassword || created?.activationLink) {
+          setIssuedCredential({
+            title: `Student Portal Account Ready (${payload.firstName} ${payload.lastName})`,
+            loginId: created.admissionNumber || 'Assigned Admission No',
+            temporaryPassword: created.temporaryPassword,
+            activationLink: created.activationLink,
+          });
+        }
         const provNote =
-          res.data?.provisioningStatus === 'failed'
-            ? ' Login provisioning failed (use Retry in student directory).'
+          created?.provisioningStatus === 'failed'
+            ? ` Login provisioning failed (${created.provisioningError || 'retry in directory'}).`
             : '';
         showToast(
-          `Student ${payload.firstName} ${payload.lastName} (${res.data?.admissionNumber || 'Enrolled'}) registered successfully!${provNote}`
+          `Student ${payload.firstName} ${payload.lastName} (${created?.admissionNumber || 'Enrolled'}) registered cleanly!${provNote}`
         );
         loadData();
       }
     } catch (err: unknown) {
-      let msg = 'Registration failed';
+      let msg = formatApiError(err, 'Registration failed');
       if (err && typeof err === 'object') {
-        const apiErr = err as { message?: string; fields?: Record<string, string | string[]> };
-        if (apiErr.message) msg = apiErr.message;
-        if (apiErr.fields && typeof apiErr.fields === 'object') {
+        const apiErr = err as { fields?: Record<string, string | string[]> };
+        if (apiErr.fields && typeof apiErr.fields === 'object' && !Array.isArray(apiErr.fields)) {
           const fieldDetails = Object.entries(apiErr.fields)
             .map(([k, v]) => `${k}: ${Array.isArray(v) ? v[0] : v}`)
             .join(' • ');
-          msg = `${msg} (${fieldDetails})`;
+          if (fieldDetails) msg = `${msg} (${fieldDetails})`;
         }
       }
       setFormError(msg);
@@ -278,20 +302,36 @@ export default function AdminStudentsPage() {
     e.preventDefault();
     if (!selectedStudent || !guardianForm.fullName || !guardianForm.phone) return;
     try {
-      await api.guardians.inviteAndLink({
+      const res = await api.guardians.inviteAndLink({
         studentId: selectedStudent.id,
         fullName: guardianForm.fullName,
         phone: guardianForm.phone,
         email: guardianForm.email || undefined,
         relationship: guardianForm.relationship,
         accessScope: guardianForm.accessScope,
+        initialPassword: guardianForm.initialPassword.trim() || undefined,
         isPrimary: true,
       });
-      setGuardianForm({ fullName: '', phone: '', email: '', relationship: 'father', accessScope: 'full' });
+      const data = res.data as {
+        guardianCode?: string;
+        loginEmail?: string;
+        temporaryPassword?: string | null;
+        activationLink?: string | null;
+      };
+      if (data?.temporaryPassword || data?.guardianCode) {
+        setIssuedCredential({
+          title: `Guardian Account Linked (${guardianForm.fullName})`,
+          loginId: data.guardianCode || guardianForm.phone,
+          email: data.loginEmail || guardianForm.email || null,
+          temporaryPassword: data.temporaryPassword,
+          activationLink: data.activationLink,
+        });
+      }
+      setGuardianForm({ fullName: '', phone: '', email: '', relationship: 'father', accessScope: 'full', initialPassword: '' });
       showToast('Verified guardian linked to student portal!');
       handleOpenStudentOverview(selectedStudent);
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : 'Failed to link guardian');
+      alert(formatApiError(err, 'Failed to link guardian'));
     }
   };
 
@@ -310,15 +350,28 @@ export default function AdminStudentsPage() {
   const handleRetryProvisioning = async (student: AdminStudentItem) => {
     try {
       const res = await api.students.retryProvisioning(student.id);
-      const status = (res.data as { provisioningStatus?: string; error?: string })?.provisioningStatus;
+      const data = res.data as {
+        provisioningStatus?: string;
+        error?: string;
+        temporaryPassword?: string | null;
+        activationLink?: string | null;
+      };
+      if (data?.temporaryPassword || data?.activationLink) {
+        setIssuedCredential({
+          title: `Provisioned Login — ${student.firstName} ${student.lastName}`,
+          loginId: student.admissionNumber,
+          temporaryPassword: data.temporaryPassword,
+          activationLink: data.activationLink,
+        });
+      }
       showToast(
-        status === 'ready'
+        data?.provisioningStatus === 'ready'
           ? `Student login provisioned cleanly for ${student.admissionNumber}!`
-          : `Provisioning retry failed: ${(res.data as { error?: string })?.error || 'Check auth settings'}`
+          : `Provisioning retry failed: ${data?.error || 'Check auth settings'}`
       );
       void loadData();
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : 'Provisioning retry failed');
+      alert(formatApiError(err, 'Provisioning retry failed'));
     }
   };
 
@@ -381,21 +434,25 @@ export default function AdminStudentsPage() {
         sectionId: defaultSectionId,
         rollNumber: rollNumber || undefined,
         contactPhone: phone,
-        addressLine1: 'School Admission Registry',
-        city: 'Firozabad',
+        addressLine1: 'Village Usasa, Rasra Road',
+        city: 'Ballia',
         state: 'Uttar Pradesh',
-        pincode: '283203',
+        pincode: '277124',
       };
     });
     try {
       const res = await api.students.bulkImport({
         academicSessionId: activeSess.id,
         dryRun,
+        provisionAccounts: true,
         rows,
       });
       setImportPreview(res.data);
       if (!dryRun) {
-        showToast('Bulk student import committed!');
+        const provCount = (res.data as { provisionedCount?: number })?.provisionedCount;
+        showToast(
+          `Bulk student import committed${typeof provCount === 'number' ? ` (${provCount} accounts provisioned)` : ''}!`
+        );
         setIsImportModalOpen(false);
         loadData();
       }
@@ -447,31 +504,41 @@ export default function AdminStudentsPage() {
     setIsPasswordModalOpen(true);
   };
 
-  const handleSavePassword = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSavePassword = async (e: React.FormEvent | null, autoGenerate = false) => {
+    e?.preventDefault();
     if (!selectedStudent) return;
 
-    if (!newPassword || newPassword.length < 6) {
-      setPasswordError('Password must be at least 6 characters long.');
-      return;
-    }
+    if (!autoGenerate) {
+      if (!newPassword || newPassword.length < 8) {
+        setPasswordError('Password must be at least 8 characters long.');
+        return;
+      }
 
-    if (newPassword !== confirmPassword) {
-      setPasswordError('Passwords do not match. Please re-enter.');
-      return;
+      if (newPassword !== confirmPassword) {
+        setPasswordError('Passwords do not match. Please re-enter.');
+        return;
+      }
     }
 
     setIsSettingPassword(true);
     setPasswordError(null);
 
     try {
-      const res = await api.students.setPassword(selectedStudent.id, newPassword);
+      const res = await api.students.setPassword(
+        selectedStudent.id,
+        autoGenerate ? undefined : newPassword
+      );
       if (res.success) {
         setIsPasswordModalOpen(false);
-        showToast(`Password for ${selectedStudent.firstName} ${selectedStudent.lastName} updated successfully!`);
+        setIssuedCredential({
+          title: `Student Password Reset — ${selectedStudent.firstName} ${selectedStudent.lastName}`,
+          loginId: selectedStudent.admissionNumber,
+          temporaryPassword: res.data?.temporaryPassword,
+        });
+        showToast(`Temporary password issued for ${selectedStudent.firstName} ${selectedStudent.lastName}!`);
       }
     } catch (err: unknown) {
-      setPasswordError(err instanceof Error ? err.message : 'Failed to update password');
+      setPasswordError(formatApiError(err, 'Failed to update password'));
     } finally {
       setIsSettingPassword(false);
     }
@@ -489,6 +556,11 @@ export default function AdminStudentsPage() {
           <button onClick={() => setSuccessToast(null)} className="text-emerald-700 hover:text-emerald-900 cursor-pointer font-bold">✕</button>
         </div>
       )}
+
+      <IssuedCredentialBanner
+        credential={issuedCredential}
+        onDismiss={() => setIssuedCredential(null)}
+      />
 
       {/* Header Actions & Filter Bar */}
       <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4">
@@ -627,7 +699,7 @@ export default function AdminStudentsPage() {
         maxWidth="md"
       >
         {selectedStudent && (
-          <form onSubmit={handleSavePassword} className="space-y-4">
+          <form onSubmit={(e) => void handleSavePassword(e, false)} className="space-y-4">
             {passwordError && (
               <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 flex items-center gap-2 text-xs text-rose-700">
                 <AlertCircle className="w-4 h-4 shrink-0" />
@@ -637,38 +709,51 @@ export default function AdminStudentsPage() {
 
             <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 text-xs space-y-1">
               <p className="text-slate-600">
-                Setting a new password will immediately update this student&apos;s portal credentials.
+                Setting a temporary password revokes existing sessions and requires the student to set a private password after signing in.
               </p>
               <p className="font-semibold text-slate-800">
-                Login Identifier: <span className="font-mono text-indigo-600">{selectedStudent.admissionNumber}</span> or <span className="font-mono text-indigo-600">{selectedStudent.user?.email || `${selectedStudent.admissionNumber.toLowerCase()}@sdicusasa.edu.in`}</span>
+                Student Login ID: <span className="font-mono text-indigo-600">{selectedStudent.admissionNumber}</span>
               </p>
             </div>
 
             <Input
-              label="New Password"
+              label="New Temporary Password"
               type="password"
               required
-              placeholder="Minimum 6 characters"
+              minLength={8}
+              placeholder="Minimum 8 characters"
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
             />
 
             <Input
-              label="Confirm New Password"
+              label="Confirm Temporary Password"
               type="password"
               required
-              placeholder="Re-enter new password"
+              minLength={8}
+              placeholder="Re-enter password"
               value={confirmPassword}
               onChange={(e) => setConfirmPassword(e.target.value)}
             />
 
-            <div className="pt-2 flex justify-end gap-2 border-t border-slate-100">
-              <Button type="button" variant="outline" onClick={() => setIsPasswordModalOpen(false)}>
-                Cancel
+            <div className="pt-2 flex flex-wrap justify-between gap-2 border-t border-slate-100">
+              <Button
+                type="button"
+                variant="outline"
+                isLoading={isSettingPassword}
+                onClick={() => void handleSavePassword(null, true)}
+                className="text-xs"
+              >
+                Auto-Generate Temp Password
               </Button>
-              <Button type="submit" isLoading={isSettingPassword} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold">
-                Update Password
-              </Button>
+              <div className="flex gap-2">
+                <Button type="button" variant="outline" onClick={() => setIsPasswordModalOpen(false)}>
+                  Cancel
+                </Button>
+                <Button type="submit" isLoading={isSettingPassword} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold">
+                  Update Password
+                </Button>
+              </div>
             </div>
           </form>
         )}
@@ -689,11 +774,10 @@ export default function AdminStudentsPage() {
         )}
 
         <form onSubmit={handleCreateStudent} className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <Input
-              label="Admission Number"
-              required
-              placeholder="e.g. ADM2026101"
+              label="Admission Number (Optional)"
+              placeholder="Auto-generated if blank"
               value={newStudent.admissionNumber}
               onChange={(e) => setNewStudent({ ...newStudent, admissionNumber: e.target.value })}
             />
@@ -702,6 +786,14 @@ export default function AdminStudentsPage() {
               placeholder="e.g. 101"
               value={newStudent.rollNumber}
               onChange={(e) => setNewStudent({ ...newStudent, rollNumber: e.target.value })}
+            />
+            <Input
+              label="Initial Temp Password (Optional)"
+              type="password"
+              minLength={8}
+              placeholder="Auto-generated if blank"
+              value={newStudent.password}
+              onChange={(e) => setNewStudent({ ...newStudent, password: e.target.value })}
             />
           </div>
 
@@ -884,9 +976,14 @@ export default function AdminStudentsPage() {
                 </div>
 
                 <div>
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block mb-1">
-                    Verified Guardians ({studentDetail.guardians.length})
-                  </span>
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                      Verified Guardians ({studentDetail.guardians.length})
+                    </span>
+                    <Link href="/admin/guardians" className="text-[11px] font-semibold text-indigo-600 hover:underline">
+                      Open Guardians Directory →
+                    </Link>
+                  </div>
                   <div className="space-y-1">
                     {studentDetail.guardians.map((g) => (
                       <div key={g.linkId} className="px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-100 flex items-center justify-between text-[11px]">
@@ -899,24 +996,72 @@ export default function AdminStudentsPage() {
                       </div>
                     ))}
                   </div>
-                  <form onSubmit={handleInviteGuardian} className="mt-2 grid grid-cols-3 gap-1.5">
-                    <input
-                      type="text"
-                      required
-                      placeholder="Guardian Name"
-                      value={guardianForm.fullName}
-                      onChange={(e) => setGuardianForm({ ...guardianForm, fullName: e.target.value })}
-                      className="px-2 py-1 rounded border border-slate-200 text-[11px]"
-                    />
-                    <input
-                      type="text"
-                      required
-                      placeholder="Phone"
-                      value={guardianForm.phone}
-                      onChange={(e) => setGuardianForm({ ...guardianForm, phone: e.target.value })}
-                      className="px-2 py-1 rounded border border-slate-200 text-[11px]"
-                    />
-                    <Button type="submit" size="sm" variant="outline" className="text-[11px]">Link Parent</Button>
+                  <form onSubmit={handleInviteGuardian} className="mt-2 space-y-1.5">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                      <input
+                        type="text"
+                        required
+                        placeholder="Guardian Name"
+                        value={guardianForm.fullName}
+                        onChange={(e) => setGuardianForm({ ...guardianForm, fullName: e.target.value })}
+                        className="px-2 py-1 rounded border border-slate-200 text-[11px]"
+                      />
+                      <input
+                        type="text"
+                        required
+                        placeholder="Phone"
+                        value={guardianForm.phone}
+                        onChange={(e) => setGuardianForm({ ...guardianForm, phone: e.target.value })}
+                        className="px-2 py-1 rounded border border-slate-200 text-[11px]"
+                      />
+                      <select
+                        value={guardianForm.relationship}
+                        onChange={(e) =>
+                          setGuardianForm({
+                            ...guardianForm,
+                            relationship: e.target.value as 'father' | 'mother' | 'legal_guardian' | 'sibling' | 'grandparent' | 'other',
+                          })
+                        }
+                        className="px-2 py-1 rounded border border-slate-200 text-[11px] bg-white"
+                      >
+                        <option value="father">Father</option>
+                        <option value="mother">Mother</option>
+                        <option value="legal_guardian">Legal Guardian</option>
+                        <option value="other">Other</option>
+                      </select>
+                      <select
+                        value={guardianForm.accessScope}
+                        onChange={(e) =>
+                          setGuardianForm({
+                            ...guardianForm,
+                            accessScope: e.target.value as 'full' | 'academics_only' | 'fees_only',
+                          })
+                        }
+                        className="px-2 py-1 rounded border border-slate-200 text-[11px] bg-white"
+                      >
+                        <option value="full">Full Scope</option>
+                        <option value="academics_only">Academics Only</option>
+                        <option value="fees_only">Fees Only</option>
+                      </select>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                      <input
+                        type="email"
+                        placeholder="Guardian Email (optional)"
+                        value={guardianForm.email}
+                        onChange={(e) => setGuardianForm({ ...guardianForm, email: e.target.value })}
+                        className="px-2 py-1 rounded border border-slate-200 text-[11px]"
+                      />
+                      <input
+                        type="password"
+                        minLength={8}
+                        placeholder="Temp Password (auto if blank)"
+                        value={guardianForm.initialPassword}
+                        onChange={(e) => setGuardianForm({ ...guardianForm, initialPassword: e.target.value })}
+                        className="px-2 py-1 rounded border border-slate-200 text-[11px]"
+                      />
+                      <Button type="submit" size="sm" variant="outline" className="text-[11px]">Link Parent Account</Button>
+                    </div>
                   </form>
                 </div>
 

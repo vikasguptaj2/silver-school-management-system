@@ -18,6 +18,18 @@ export interface ApiRequestError extends Error {
   retryable?: boolean;
 }
 
+export function formatApiError(err: unknown, fallback = 'Operation failed. Please try again.'): string {
+  if (!err || typeof err !== 'object') {
+    return fallback;
+  }
+  const apiErr = err as Partial<ApiRequestError>;
+  const msg = typeof apiErr.message === 'string' && apiErr.message.trim() ? apiErr.message.trim() : fallback;
+  if (apiErr.requestId && !msg.includes(apiErr.requestId)) {
+    return `${msg} (Ref: ${apiErr.requestId})`;
+  }
+  return msg;
+}
+
 /* eslint-disable @typescript-eslint/no-explicit-any */
 class ApiClient {
   private async request<T>(
@@ -65,7 +77,13 @@ class ApiClient {
   };
 
   auth = {
-    login: (body: { email?: string; identifier?: string; password: string; schoolCode?: string }) =>
+    login: (body: {
+      email?: string;
+      identifier?: string;
+      password: string;
+      schoolCode?: string;
+      loginContext?: 'admin' | 'teacher' | 'student' | 'parent';
+    }) =>
       this.request<ApiResponse<{ user: any; portalPath: string }>>('/auth/login', {
         method: 'POST',
         body: JSON.stringify(body),
@@ -268,12 +286,19 @@ class ApiClient {
         method: 'PATCH',
         body: JSON.stringify(body),
       }),
-    updateStatus: (id: string, body: { status: string; remarks?: string; adminRemarks?: string | null; sectionId?: string }) => {
+    updateStatus: (
+      id: string,
+      body: { status: string; remarks?: string; adminRemarks?: string | null; sectionId?: string; initialPassword?: string }
+    ) => {
       const resolvedRemarks = body.remarks ?? body.adminRemarks ?? undefined;
       if (body.status === 'approved') {
         return this.request<ApiResponse<any>>(`/admissions/${id}/approve`, {
           method: 'POST',
-          body: JSON.stringify({ remarks: resolvedRemarks, sectionId: body.sectionId }),
+          body: JSON.stringify({
+            remarks: resolvedRemarks,
+            sectionId: body.sectionId,
+            initialPassword: body.initialPassword,
+          }),
         });
       }
       return this.request<ApiResponse<any>>(`/admissions/${id}`, {
@@ -281,7 +306,11 @@ class ApiClient {
         body: JSON.stringify({ status: body.status, remarks: resolvedRemarks }),
       });
     },
-    approveAndEnroll: (id: string, body?: { sectionId?: string; rollNumber?: string; remarks?: string }, idempotencyKey?: string) =>
+    approveAndEnroll: (
+      id: string,
+      body?: { sectionId?: string; rollNumber?: string; remarks?: string; initialPassword?: string },
+      idempotencyKey?: string
+    ) =>
       this.request<ApiResponse<any>>(`/admissions/${id}/approve`, {
         method: 'POST',
         body: JSON.stringify(body ?? {}),
@@ -323,11 +352,14 @@ class ApiClient {
       this.request<ApiResponse<any>>(`/students/${id}`, {
         method: 'DELETE',
       }),
-    setPassword: (id: string, newPassword: string) =>
-      this.request<ApiResponse<any>>(`/students/${id}/reset-password`, {
-        method: 'POST',
-        body: JSON.stringify({ newPassword }),
-      }),
+    setPassword: (id: string, newPassword?: string) =>
+      this.request<ApiResponse<{ reset: boolean; temporaryPassword: string; wasGenerated: boolean }>>(
+        `/students/${id}/reset-password`,
+        {
+          method: 'POST',
+          body: JSON.stringify(newPassword ? { newPassword } : {}),
+        }
+      ),
     retryProvisioning: (id: string) =>
       this.request<ApiResponse<any>>(`/students/${id}/retry-provisioning`, {
         method: 'POST',
@@ -349,7 +381,7 @@ class ApiClient {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    bulkImport: (body: { academicSessionId: string; dryRun: boolean; rows: any[] }) =>
+    bulkImport: (body: { academicSessionId: string; dryRun: boolean; provisionAccounts?: boolean; rows: any[] }) =>
       this.request<ApiResponse<any>>('/students/import', {
         method: 'POST',
         body: JSON.stringify(body),
@@ -358,11 +390,42 @@ class ApiClient {
 
   guardians = {
     myChildren: (signal?: AbortSignal) => this.request<ApiResponse<any[]>>('/guardians', { signal }),
+    listAdmin: (params?: { search?: string; status?: string }, signal?: AbortSignal) => {
+      const qs = new URLSearchParams();
+      if (params?.search) qs.set('search', params.search);
+      if (params?.status) qs.set('status', params.status);
+      const q = qs.toString();
+      return this.request<ApiResponse<any[]>>(`/guardians${q ? `?${q}` : ''}`, { signal });
+    },
     inviteAndLink: (body: any) =>
       this.request<ApiResponse<any>>('/guardians', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
+    update: (
+      guardianId: string,
+      body: {
+        action: 'set_status' | 'update_link' | 'provision_account';
+        status?: 'active' | 'inactive' | 'suspended';
+        linkId?: string;
+        accessScope?: 'full' | 'academics_only' | 'fees_only';
+        verificationStatus?: 'verified' | 'revoked';
+        isPrimary?: boolean;
+        initialPassword?: string;
+      }
+    ) =>
+      this.request<ApiResponse<any>>(`/admin/guardians/${guardianId}`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      }),
+    setPassword: (guardianId: string, newPassword?: string) =>
+      this.request<ApiResponse<{ reset: boolean; temporaryPassword: string; wasGenerated: boolean }>>(
+        `/admin/guardians/${guardianId}/reset-password`,
+        {
+          method: 'POST',
+          body: JSON.stringify(newPassword ? { newPassword } : {}),
+        }
+      ),
     revokeLink: (linkId: string, reason: string) =>
       this.request<ApiResponse<any>>(`/guardians/${linkId}/revoke`, {
         method: 'POST',
@@ -371,7 +434,14 @@ class ApiClient {
   };
 
   teachers = {
-    list: (_params?: any, signal?: AbortSignal) => this.request<ApiResponse<any[]>>('/teachers', { signal }),
+    list: (params?: { search?: string; status?: string; limit?: number }, signal?: AbortSignal) => {
+      const qs = new URLSearchParams();
+      if (params?.search) qs.set('search', params.search);
+      if (params?.status && params.status !== 'all') qs.set('status', params.status);
+      if (params?.limit) qs.set('limit', String(params.limit));
+      const q = qs.toString();
+      return this.request<ApiResponse<any[]>>(`/teachers${q ? `?${q}` : ''}`, { signal });
+    },
     get: (id: string) => this.request<ApiResponse<any>>(`/teachers/${id}`),
     create: (body: any) =>
       this.request<ApiResponse<any>>('/teachers', {
@@ -388,10 +458,27 @@ class ApiClient {
         method: 'PATCH',
         body: JSON.stringify({ status: 'inactive' }),
       }),
-    setPassword: (id: string, newPassword: string) =>
-      this.request<ApiResponse<any>>(`/teachers/${id}/reset-password`, {
+    setPassword: (id: string, newPassword?: string) =>
+      this.request<ApiResponse<{ reset: boolean; temporaryPassword: string; wasGenerated: boolean }>>(
+        `/teachers/${id}/reset-password`,
+        {
+          method: 'POST',
+          body: JSON.stringify(newPassword ? { newPassword } : {}),
+        }
+      ),
+    retryProvisioning: (id: string, body?: { email?: string; initialPassword?: string }) =>
+      this.request<ApiResponse<any>>(`/teachers/${id}/retry-provisioning`, {
         method: 'POST',
-        body: JSON.stringify({ newPassword }),
+        body: JSON.stringify(body ?? {}),
+      }),
+    getPermissions: (id: string) => this.request<ApiResponse<any>>(`/teachers/${id}/permissions`),
+    updatePermissions: (
+      id: string,
+      body: { roles: string[]; permissions: string[]; accountStatus?: 'active' | 'inactive' | 'suspended' }
+    ) =>
+      this.request<ApiResponse<any>>(`/teachers/${id}/permissions`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
       }),
   };
 
@@ -902,6 +989,11 @@ class ApiClient {
       this.request<ApiResponse<any>>('/admin/ops-health', {
         method: 'POST',
         body: JSON.stringify(body),
+      }),
+    revokeUserSessions: (userId: string, reason?: string) =>
+      this.request<ApiResponse<{ revokedCount: number }>>(`/admin/users/${userId}/revoke-sessions`, {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
       }),
   };
 

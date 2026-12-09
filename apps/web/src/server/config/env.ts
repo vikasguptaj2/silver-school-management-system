@@ -138,6 +138,10 @@ export function isRazorpayConfigured(): boolean {
   );
 }
 
+export function isOnlinePaymentActivated(): boolean {
+  return process.env.ENABLE_ONLINE_PAYMENT === 'true' && isRazorpayConfigured();
+}
+
 export function isDemoModeEnabled(): boolean {
   const e = getServerEnv();
   return e.APP_ENV !== 'production' && e.DEMO_MODE === 'true';

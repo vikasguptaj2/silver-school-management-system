@@ -8,9 +8,13 @@ import { Badge } from '../../../components/ui/Badge';
 import { Input } from '../../../components/ui/Input';
 import { Select } from '../../../components/ui/Select';
 import { Modal } from '../../../components/ui/Modal';
-import { api } from '../../../lib/api';
+import { api, formatApiError } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
 import { INDIAN_STATES } from '@sdicusasa/shared';
+import {
+  IssuedCredentialBanner,
+  type IssuedCredentialNotice,
+} from '../../../components/admin/IssuedCredentialBanner';
 import {
   Plus,
   UserCheck,
@@ -26,6 +30,9 @@ import {
   Trash2,
   Layers,
   KeyRound,
+  ShieldCheck,
+  LogOut,
+  RefreshCw,
 } from 'lucide-react';
 
 interface TeacherAllocationItem {
@@ -37,11 +44,15 @@ interface TeacherAllocationItem {
 
 interface AdminTeacherItem {
   id: string;
+  profileId?: string | null;
   employeeCode: string;
   firstName: string;
   middleName?: string | null;
   lastName: string;
   email?: string;
+  accountStatus?: string | null;
+  mustChangePassword?: boolean;
+  provisioningStatus?: string | null;
   qualification: string;
   specialization: string;
   experienceYears?: number;
@@ -56,6 +67,8 @@ interface AdminTeacherItem {
   status: string;
   user?: { email?: string } | null;
   allocations?: TeacherAllocationItem[];
+  assignedRoles?: string[];
+  permissions?: string[];
 }
 
 interface TeacherSessionOption {
@@ -116,7 +129,7 @@ const defaultFormData: TeacherFormData = {
   experienceYears: 3,
   phone: '',
   alternatePhone: '',
-  joiningDate: '2026-04-15',
+  joiningDate: new Date().toISOString().slice(0, 10),
   dateOfBirth: '1990-05-15',
   gender: 'female',
   addressLine1: 'Civil Lines, Main Road',
@@ -139,7 +152,24 @@ export default function AdminTeachersPage() {
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [isAssignModalOpen, setIsAssignModalOpen] = useState(false);
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
+  const [isPermissionsModalOpen, setIsPermissionsModalOpen] = useState(false);
   const [selectedTeacher, setSelectedTeacher] = useState<AdminTeacherItem | null>(null);
+  const [issuedCredential, setIssuedCredential] = useState<IssuedCredentialNotice | null>(null);
+
+  // Permissions & Role Assignment State
+  const [permState, setPermState] = useState<{
+    userId: string;
+    email?: string;
+    activeRoles: string[];
+    customPermissions: string[];
+    accountStatus: 'active' | 'inactive' | 'suspended';
+    activeSessions: number;
+    availableRoleOptions: string[];
+    availablePermissions: { key: string; label: string }[];
+  } | null>(null);
+  const [isLoadingPerms, setIsLoadingPerms] = useState(false);
+  const [isSavingPerms, setIsSavingPerms] = useState(false);
+  const [permError, setPermError] = useState<string | null>(null);
 
   // Password Management State
   const [newPassword, setNewPassword] = useState('');
@@ -189,37 +219,49 @@ export default function AdminTeachersPage() {
     return () => clearTimeout(timer);
   }, [loadTeachers]);
 
-  // Load academic metadata for allocations
+  // Load academic sessions metadata
   useEffect(() => {
-    async function loadAcademicData() {
+    async function loadSessions() {
       try {
-        const [sessRes, classRes] = await Promise.all([
-          api.classes.getSessions(),
-          api.classes.list(),
-        ]);
+        const sessRes = await api.classes.getSessions();
         if (sessRes.data && sessRes.data.length > 0) {
           setSessions(sessRes.data);
           const current = sessRes.data.find((s: TeacherSessionOption) => Boolean(s.isCurrent)) || sessRes.data[0];
           setSelectedSessionId(current.id);
         }
-        if (classRes.data && classRes.data.length > 0) {
-          setClassesList(classRes.data);
-          setSelectedClassId(classRes.data[0].id);
-          if (classRes.data[0].sections?.length > 0) {
-            setSelectedSectionId(classRes.data[0].sections[0].id);
-          }
-        }
       } catch (err) {
-        console.error('Failed to load academic data', err);
+        console.error('Failed to load academic sessions', err);
       }
     }
-    loadAcademicData();
+    loadSessions();
   }, []);
+
+  // Load class offerings when selectedSessionId changes
+  useEffect(() => {
+    async function loadClassesForSession() {
+      try {
+        const classRes = await api.classes.list(selectedSessionId || undefined);
+        if (classRes.data && classRes.data.length > 0) {
+          setClassesList(classRes.data);
+          const firstKey = classRes.data[0].offeringId || classRes.data[0].id;
+          setSelectedClassId(firstKey);
+          setSelectedSectionId(classRes.data[0].sections?.[0]?.id || '');
+        } else {
+          setClassesList([]);
+          setSelectedClassId('');
+          setSelectedSectionId('');
+        }
+      } catch (err) {
+        console.error('Failed to load classes for session', err);
+      }
+    }
+    loadClassesForSession();
+  }, [selectedSessionId]);
 
   // Update subjects when selectedClassId changes
   useEffect(() => {
     if (!selectedClassId) return;
-    const clsObj = classesList.find((c) => c.id === selectedClassId);
+    const clsObj = classesList.find((c) => (c.offeringId || c.id) === selectedClassId || c.id === selectedClassId);
     async function loadClassDetails() {
       try {
         const subRes = await api.classes.getSubjects(clsObj?.offeringId || selectedClassId);
@@ -242,7 +284,6 @@ export default function AdminTeachersPage() {
 
   const validateForm = (data: TeacherFormData) => {
     const errors: Record<string, string> = {};
-    if (!data.employeeCode.trim()) errors.employeeCode = 'Employee code is required';
     if (!data.email.trim() || !/\S+@\S+\.\S+/.test(data.email)) errors.email = 'Valid official email is required';
     if (!data.firstName.trim()) errors.firstName = 'First name is required';
     if (!data.lastName.trim()) errors.lastName = 'Last name is required';
@@ -252,6 +293,10 @@ export default function AdminTeachersPage() {
     const cleanPhone = data.phone.replace(/\D/g, '');
     if (!cleanPhone || cleanPhone.length < 10) {
       errors.phone = 'Valid 10-digit Indian mobile number is required';
+    }
+
+    if (data.password && data.password.trim().length > 0 && data.password.trim().length < 8) {
+      errors.password = 'Initial temporary password must be at least 8 characters long';
     }
 
     if (!data.joiningDate) errors.joiningDate = 'Joining date is required';
@@ -275,24 +320,43 @@ export default function AdminTeachersPage() {
     try {
       const payload = {
         ...formData,
-        employeeCode: formData.employeeCode.trim().toUpperCase(),
+        employeeCode: formData.employeeCode.trim() ? formData.employeeCode.trim().toUpperCase() : undefined,
+        initialPassword: formData.password?.trim() ? formData.password.trim() : undefined,
         email: formData.email.trim().toLowerCase(),
         phone: formData.phone.replace(/\D/g, ''),
-        alternatePhone: formData.alternatePhone ? formData.alternatePhone.replace(/\D/g, '') : null,
+        alternatePhone: formData.alternatePhone ? formData.alternatePhone.replace(/\D/g, '') : undefined,
       };
 
       const res = await api.teachers.create(payload);
-      if (res.success) {
+      if (res.success && res.data) {
+        const created = res.data as {
+          firstName?: string;
+          lastName?: string;
+          employeeCode?: string;
+          email?: string;
+          temporaryPassword?: string | null;
+          activationLink?: string | null;
+        };
         setIsAddModalOpen(false);
-        setFormData(defaultFormData);
-        showToast(`Faculty member ${payload.firstName} ${payload.lastName} (${payload.employeeCode}) added successfully!`);
+        setFormData({ ...defaultFormData, joiningDate: new Date().toISOString().slice(0, 10) });
+        if (created.temporaryPassword || created.activationLink) {
+          setIssuedCredential({
+            title: `Faculty Account Created — ${created.firstName || payload.firstName} ${created.lastName || payload.lastName}`,
+            loginId: created.employeeCode || payload.employeeCode || 'Assigned Employee ID',
+            email: created.email || payload.email,
+            temporaryPassword: created.temporaryPassword,
+            activationLink: created.activationLink,
+          });
+        }
+        showToast(
+          `Faculty member ${payload.firstName} ${payload.lastName} (${created.employeeCode || payload.employeeCode || 'Onboarded'}) added cleanly!`
+        );
         loadTeachers();
       }
     } catch (err: unknown) {
       const apiErr = err as { message?: string; fields?: Record<string, string | string[]> };
-      const msg = apiErr?.message || 'Failed to add faculty member';
-      setGeneralError(msg);
-      if (apiErr?.fields) {
+      setGeneralError(formatApiError(err, apiErr?.message || 'Failed to add faculty member'));
+      if (apiErr?.fields && typeof apiErr.fields === 'object') {
         const fieldMap: Record<string, string> = {};
         Object.entries(apiErr.fields).forEach(([k, v]) => {
           fieldMap[k] = Array.isArray(v) ? v[0] : String(v);
@@ -397,33 +461,115 @@ export default function AdminTeachersPage() {
     setIsPasswordModalOpen(true);
   };
 
-  const handleSavePassword = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSavePassword = async (e: React.FormEvent | null, autoGenerate = false) => {
+    e?.preventDefault();
     if (!selectedTeacher) return;
 
-    if (!newPassword || newPassword.length < 6) {
-      setPasswordError('Password must be at least 6 characters long.');
-      return;
-    }
+    if (!autoGenerate) {
+      if (!newPassword || newPassword.length < 8) {
+        setPasswordError('Password must be at least 8 characters long.');
+        return;
+      }
 
-    if (newPassword !== confirmPassword) {
-      setPasswordError('Passwords do not match. Please re-enter.');
-      return;
+      if (newPassword !== confirmPassword) {
+        setPasswordError('Passwords do not match. Please re-enter.');
+        return;
+      }
     }
 
     setIsSettingPassword(true);
     setPasswordError(null);
 
     try {
-      const res = await api.teachers.setPassword(selectedTeacher.id, newPassword);
+      const res = await api.teachers.setPassword(
+        selectedTeacher.id,
+        autoGenerate ? undefined : newPassword
+      );
       if (res.success) {
         setIsPasswordModalOpen(false);
-        showToast(`Password for ${selectedTeacher.firstName} ${selectedTeacher.lastName} updated successfully!`);
+        setIssuedCredential({
+          title: `Password Reset — ${selectedTeacher.firstName} ${selectedTeacher.lastName}`,
+          loginId: selectedTeacher.employeeCode,
+          email: selectedTeacher.email || selectedTeacher.user?.email || null,
+          temporaryPassword: res.data?.temporaryPassword,
+        });
+        showToast(`Temporary password updated cleanly for ${selectedTeacher.firstName} ${selectedTeacher.lastName}!`);
       }
     } catch (err: unknown) {
-      setPasswordError(err instanceof Error ? err.message : 'Failed to update password');
+      setPasswordError(formatApiError(err, 'Failed to update password'));
     } finally {
       setIsSettingPassword(false);
+    }
+  };
+
+  const handleOpenPermissionsModal = async (teacher: AdminTeacherItem) => {
+    setSelectedTeacher(teacher);
+    setPermState(null);
+    setPermError(null);
+    setIsPermissionsModalOpen(true);
+    setIsLoadingPerms(true);
+    try {
+      const res = await api.teachers.getPermissions(teacher.id);
+      if (res.data) {
+        setPermState(res.data);
+      }
+    } catch (err: unknown) {
+      setPermError(formatApiError(err, 'Unable to load roles & permissions profile.'));
+    } finally {
+      setIsLoadingPerms(false);
+    }
+  };
+
+  const handleSavePermissions = async () => {
+    if (!selectedTeacher || !permState) return;
+    setIsSavingPerms(true);
+    setPermError(null);
+    try {
+      const res = await api.teachers.updatePermissions(selectedTeacher.id, {
+        roles: permState.activeRoles,
+        permissions: permState.customPermissions,
+        accountStatus: permState.accountStatus,
+      });
+      if (res.data) setPermState(res.data);
+      showToast(`Roles & operational permissions updated for ${selectedTeacher.firstName}!`);
+      setIsPermissionsModalOpen(false);
+      loadTeachers();
+    } catch (err: unknown) {
+      setPermError(formatApiError(err, 'Unable to update roles & permissions.'));
+    } finally {
+      setIsSavingPerms(false);
+    }
+  };
+
+  const handleRevokeSessions = async (userId: string, nameLabel: string) => {
+    try {
+      const res = await api.admin.revokeUserSessions(userId, 'Revoked via faculty workspace');
+      showToast(`Revoked ${res.data?.revokedCount ?? 0} active session(s) for ${nameLabel}.`);
+      if (permState) {
+        setPermState({ ...permState, activeSessions: 0 });
+      }
+    } catch (err: unknown) {
+      setPermError(formatApiError(err, 'Failed to revoke active sessions.'));
+    }
+  };
+
+  const handleRetryProvisioning = async (teacher: AdminTeacherItem) => {
+    try {
+      const res = await api.teachers.retryProvisioning(teacher.id);
+      const data = res.data as { temporaryPassword?: string | null; activationLink?: string | null };
+      if (data?.temporaryPassword || data?.activationLink) {
+        setIssuedCredential({
+          title: `Provisioned Login — ${teacher.firstName} ${teacher.lastName}`,
+          loginId: teacher.employeeCode,
+          email: teacher.email || teacher.user?.email || null,
+          temporaryPassword: data.temporaryPassword,
+          activationLink: data.activationLink,
+        });
+      }
+      showToast(`Account provisioning completed for ${teacher.employeeCode}.`);
+      loadTeachers();
+    } catch (err: unknown) {
+      alert(formatApiError(err, 'Failed to provision teacher account'));
     }
   };
 
@@ -450,7 +596,7 @@ export default function AdminTeachersPage() {
     setAllocError(null);
 
     try {
-      const clsObj = classesList.find((c) => c.id === selectedClassId);
+      const clsObj = classesList.find((c) => (c.offeringId || c.id) === selectedClassId || c.id === selectedClassId);
       if (!clsObj?.offeringId || !selectedSectionId) {
         setAllocError('Please select a class offering with an active section.');
         setIsAllocating(false);
@@ -534,6 +680,11 @@ export default function AdminTeachersPage() {
         </div>
       )}
 
+      <IssuedCredentialBanner
+        credential={issuedCredential}
+        onDismiss={() => setIssuedCredential(null)}
+      />
+
       {/* Header Actions & Filter */}
       <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4">
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 w-full sm:w-auto">
@@ -615,7 +766,7 @@ export default function AdminTeachersPage() {
                   </p>
                   <p className="flex items-center gap-2 truncate">
                     <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                    <span className="truncate">{teacher.user?.email || 'No login account'}</span>
+                    <span className="truncate">{teacher.email || teacher.user?.email || 'No login account'}</span>
                   </p>
                   <p className="flex items-center gap-2">
                     <Layers className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
@@ -623,11 +774,20 @@ export default function AdminTeachersPage() {
                       {teacher.allocations?.length || 0} Assigned Class{(teacher.allocations?.length || 0) === 1 ? '' : 'es'}
                     </span>
                   </p>
+                  {teacher.assignedRoles && teacher.assignedRoles.length > 0 && (
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {teacher.assignedRoles.map((r) => (
+                        <span key={r} className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[10px] font-bold uppercase">
+                          {r.replace('_', ' ')}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
 
               {/* Bottom Card Actions */}
-              <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between">
+              <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
                 <Button
                   size="sm"
                   variant="outline"
@@ -638,9 +798,27 @@ export default function AdminTeachersPage() {
                 </Button>
 
                 <div className="flex items-center gap-1">
+                  {teacher.provisioningStatus === 'not_started' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRetryProvisioning(teacher)}
+                      title="Provision Teacher Portal Account"
+                      className="p-1.5 text-amber-600 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenPermissionsModal(teacher)}
+                    title="Manage Roles & Operational Permissions"
+                    className="p-1.5 text-slate-400 hover:text-emerald-700 hover:bg-emerald-50 rounded-lg transition-colors cursor-pointer"
+                  >
+                    <ShieldCheck className="w-4 h-4" />
+                  </button>
                   <button
                     onClick={() => handleOpenPasswordModal(teacher)}
-                    title="Set / Change Password"
+                    title="Set / Reset Temporary Password"
                     className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors cursor-pointer"
                   >
                     <KeyRound className="w-4 h-4" />
@@ -700,9 +878,8 @@ export default function AdminTeachersPage() {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <Input
-                  label="Employee Code"
-                  required
-                  placeholder="e.g. EMP20261"
+                  label="Employee ID (Auto-generated if blank)"
+                  placeholder="Leave blank for EMP-YYYY-XXXX"
                   value={formData.employeeCode}
                   onChange={(e) => setFormData({ ...formData, employeeCode: e.target.value })}
                 />
@@ -710,7 +887,7 @@ export default function AdminTeachersPage() {
               </div>
               <div>
                 <Input
-                  label="Official Email (Login)"
+                  label="Official Email (Account Reference)"
                   type="email"
                   required
                   placeholder="faculty@sdicusasa.edu.in"
@@ -719,6 +896,17 @@ export default function AdminTeachersPage() {
                 />
                 {formErrors.email && <p className="text-[11px] text-rose-600 mt-1">{formErrors.email}</p>}
               </div>
+            </div>
+            <div>
+              <Input
+                label="Initial Temporary Password (Optional — leave blank to auto-generate)"
+                type="password"
+                minLength={8}
+                placeholder="Minimum 8 chars or leave blank to auto-issue once"
+                value={formData.password || ''}
+                onChange={(e) => setFormData({ ...formData, password: e.target.value })}
+              />
+              {formErrors.password && <p className="text-[11px] text-rose-600 mt-1">{formErrors.password}</p>}
             </div>
           </div>
 
@@ -868,7 +1056,7 @@ export default function AdminTeachersPage() {
         maxWidth="md"
       >
         {selectedTeacher && (
-          <form onSubmit={handleSavePassword} className="space-y-4">
+          <form onSubmit={(e) => void handleSavePassword(e, false)} className="space-y-4">
             {passwordError && (
               <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 flex items-center gap-2 text-xs text-rose-700">
                 <AlertCircle className="w-4 h-4 shrink-0" />
@@ -878,38 +1066,51 @@ export default function AdminTeachersPage() {
 
             <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 text-xs space-y-1">
               <p className="text-slate-600">
-                Setting a new password will immediately update this teacher&apos;s portal credentials.
+                Setting a temporary password revokes existing sessions and requires the teacher to choose a private password on next sign-in.
               </p>
               <p className="font-semibold text-slate-800">
-                Login Identifier: <span className="font-mono text-indigo-600">{selectedTeacher.employeeCode}</span> or <span className="font-mono text-indigo-600">{selectedTeacher.user?.email || 'N/A'}</span>
+                Teacher Login ID: <span className="font-mono text-indigo-600">{selectedTeacher.employeeCode}</span> ({selectedTeacher.email || selectedTeacher.user?.email || 'No email'})
               </p>
             </div>
 
             <Input
-              label="New Password"
+              label="New Temporary Password"
               type="password"
               required
-              placeholder="Minimum 6 characters"
+              minLength={8}
+              placeholder="Minimum 8 characters"
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
             />
 
             <Input
-              label="Confirm New Password"
+              label="Confirm Temporary Password"
               type="password"
               required
-              placeholder="Re-enter new password"
+              minLength={8}
+              placeholder="Re-enter password"
               value={confirmPassword}
               onChange={(e) => setConfirmPassword(e.target.value)}
             />
 
-            <div className="pt-2 flex justify-end gap-2 border-t border-slate-100">
-              <Button type="button" variant="outline" onClick={() => setIsPasswordModalOpen(false)}>
-                Cancel
+            <div className="pt-2 flex flex-wrap justify-between gap-2 border-t border-slate-100">
+              <Button
+                type="button"
+                variant="outline"
+                isLoading={isSettingPassword}
+                onClick={() => void handleSavePassword(null, true)}
+                className="text-xs"
+              >
+                Auto-Generate Temp Password
               </Button>
-              <Button type="submit" isLoading={isSettingPassword} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold">
-                Update Password
-              </Button>
+              <div className="flex gap-2">
+                <Button type="button" variant="outline" onClick={() => setIsPasswordModalOpen(false)}>
+                  Cancel
+                </Button>
+                <Button type="submit" isLoading={isSettingPassword} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold">
+                  Update Password
+                </Button>
+              </div>
             </div>
           </form>
         )}
@@ -947,7 +1148,7 @@ export default function AdminTeachersPage() {
             <div className="grid grid-cols-2 gap-4 text-xs">
               <div className="p-3 bg-white rounded-xl border border-slate-100 space-y-1">
                 <span className="text-slate-400 block font-semibold">Official Email</span>
-                <span className="font-medium text-slate-800 break-all">{selectedTeacher.user?.email || 'N/A'}</span>
+                <span className="font-medium text-slate-800 break-all">{selectedTeacher.email || selectedTeacher.user?.email || 'N/A'}</span>
               </div>
               <div className="p-3 bg-white rounded-xl border border-slate-100 space-y-1">
                 <span className="text-slate-400 block font-semibold">Phone</span>
@@ -991,7 +1192,7 @@ export default function AdminTeachersPage() {
                         <span className="text-indigo-600 font-semibold">{alloc.subject?.name || 'All Subjects'}</span>
                       </div>
                       <Badge variant="default" className="text-[10px] font-mono">
-                        {alloc.academicSession?.name || '2026-27'}
+                        {alloc.academicSession?.name || 'Session'}
                       </Badge>
                     </div>
                   ))}
@@ -1107,22 +1308,22 @@ export default function AdminTeachersPage() {
 
                 {/* Class */}
                 <Select
-                  label="School Class (1 to 12)"
+                  label="School Class & Stream (1 to 12)"
                   required
                   value={selectedClassId}
                   onChange={(e) => {
-                    const nextClassId = e.target.value;
-                    setSelectedClassId(nextClassId);
-                    const nextCls = classesList.find((c) => c.id === nextClassId);
+                    const nextKey = e.target.value;
+                    setSelectedClassId(nextKey);
+                    const nextCls = classesList.find((c) => (c.offeringId || c.id) === nextKey || c.id === nextKey);
                     setSelectedSectionId(nextCls?.sections?.[0]?.id || '');
-                    if (!nextClassId) {
+                    if (!nextKey) {
                       setSubjectsList([]);
                       setSelectedSubjectId('');
                     }
                   }}
                   options={classesList.map((c) => ({
-                    value: c.id,
-                    label: c.name,
+                    value: c.offeringId || c.id,
+                    label: (c as TeacherClassOption & { displayName?: string }).displayName || c.name,
                   }))}
                 />
               </div>
@@ -1135,7 +1336,7 @@ export default function AdminTeachersPage() {
                   onChange={(e) => setSelectedSectionId(e.target.value)}
                   options={[
                     { value: '', label: 'Select Section...' },
-                    ...((classesList.find((c) => c.id === selectedClassId)?.sections) || []).map((sec) => ({
+                    ...((classesList.find((c) => (c.offeringId || c.id) === selectedClassId || c.id === selectedClassId)?.sections) || []).map((sec) => ({
                       value: sec.id,
                       label: `Section ${sec.name}${sec.roomNumber ? ` (${sec.roomNumber})` : ''}`,
                     })),
@@ -1268,6 +1469,149 @@ export default function AdminTeachersPage() {
             </Button>
           </div>
         </form>
+      </Modal>
+
+      {/* ========================================================================= */}
+      {/* 6. ROLES, OPERATIONAL PERMISSIONS & SESSION CONTROL MODAL */}
+      {/* ========================================================================= */}
+      <Modal
+        isOpen={isPermissionsModalOpen}
+        onClose={() => setIsPermissionsModalOpen(false)}
+        title={`Roles & Operational Permissions — ${selectedTeacher?.firstName || ''} ${selectedTeacher?.lastName || ''}`}
+        maxWidth="lg"
+      >
+        <div className="space-y-4 text-xs">
+          {permError && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 flex items-center gap-2 text-rose-700">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{permError}</span>
+            </div>
+          )}
+
+          {isLoadingPerms ? (
+            <div className="py-8 text-center text-slate-500">Loading access control profile...</div>
+          ) : permState ? (
+            <>
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <span className="font-bold text-slate-900 block">
+                    {selectedTeacher?.employeeCode} • Active Sessions: {permState.activeSessions}
+                  </span>
+                  <span className="text-[11px] text-slate-500">{permState.email}</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <select
+                    aria-label="Account Status"
+                    value={permState.accountStatus}
+                    onChange={(e) =>
+                      setPermState({
+                        ...permState,
+                        accountStatus: e.target.value as 'active' | 'inactive' | 'suspended',
+                      })
+                    }
+                    className="border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white font-semibold"
+                  >
+                    <option value="active">Account Active</option>
+                    <option value="inactive">Account Inactive</option>
+                    <option value="suspended">Account Suspended</option>
+                  </select>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      void handleRevokeSessions(
+                        permState.userId,
+                        `${selectedTeacher?.firstName || ''} ${selectedTeacher?.lastName || ''}`
+                      )
+                    }
+                    className="gap-1 text-amber-800 border-amber-300 hover:bg-amber-50"
+                  >
+                    <LogOut className="w-3.5 h-3.5" /> Revoke Sessions
+                  </Button>
+                </div>
+              </div>
+
+              <div>
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600 block mb-2">
+                  Authorized Staff Roles
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  {permState.availableRoleOptions.map((roleOpt) => {
+                    const checked = permState.activeRoles.includes(roleOpt);
+                    return (
+                      <label
+                        key={roleOpt}
+                        className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border cursor-pointer font-semibold ${
+                          checked
+                            ? 'bg-indigo-50 border-indigo-300 text-indigo-900'
+                            : 'bg-white border-slate-200 text-slate-600'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            const nextRoles = e.target.checked
+                              ? [...permState.activeRoles, roleOpt]
+                              : permState.activeRoles.filter((r) => r !== roleOpt);
+                            setPermState({ ...permState, activeRoles: nextRoles });
+                          }}
+                        />
+                        <span className="capitalize">{roleOpt.replace('_', ' ')}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600 block mb-2">
+                  Explicit Operational Permissions
+                </span>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto p-1">
+                  {permState.availablePermissions.map((perm) => {
+                    const checked = permState.customPermissions.includes(perm.key);
+                    return (
+                      <label
+                        key={perm.key}
+                        className={`flex items-center gap-2 p-2.5 rounded-xl border cursor-pointer ${
+                          checked
+                            ? 'bg-emerald-50/70 border-emerald-300 text-emerald-950'
+                            : 'bg-white border-slate-200 text-slate-700'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            const nextPerms = e.target.checked
+                              ? [...permState.customPermissions, perm.key]
+                              : permState.customPermissions.filter((p) => p !== perm.key);
+                            setPermState({ ...permState, customPermissions: nextPerms });
+                          }}
+                        />
+                        <div>
+                          <span className="font-bold block">{perm.label}</span>
+                          <span className="font-mono text-[10px] text-slate-500">{perm.key}</span>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="pt-3 flex justify-end gap-2 border-t border-slate-100">
+                <Button type="button" variant="outline" onClick={() => setIsPermissionsModalOpen(false)}>
+                  Cancel
+                </Button>
+                <Button type="button" isLoading={isSavingPerms} onClick={() => void handleSavePermissions()}>
+                  Save Access & Permissions
+                </Button>
+              </div>
+            </>
+          ) : null}
+        </div>
       </Modal>
     </PortalLayout>
   );

@@ -1,15 +1,23 @@
 import { NextRequest } from 'next/server';
-import { guardianInviteSchema } from '@sdicusasa/shared';
+import { ERROR_CODES, guardianInviteSchema, isAdminPortalRole } from '@sdicusasa/shared';
 import { requireActor } from '@/server/auth/guards';
-import { camelizeRows, withRlsTransaction } from '@/server/db/pool';
-import { inviteAndLinkGuardian } from '@/server/modules/students/students.service';
+import { camelizeRow, camelizeRows, withRlsTransaction } from '@/server/db/pool';
+import { inviteAndLinkGuardian, listGuardiansForAdmin } from '@/server/modules/students/students.service';
 import { DomainError, getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
-import { ERROR_CODES } from '@sdicusasa/shared';
 
 export async function GET(req: NextRequest) {
   const requestId = getRequestId(req);
   try {
     const actor = await requireActor(req, { verifyCsrf: false });
+    if (isAdminPortalRole(actor.activeRole)) {
+      const sp = req.nextUrl.searchParams;
+      const rows = await listGuardiansForAdmin(actor, {
+        search: sp.get('search') || undefined,
+        status: sp.get('status') || undefined,
+      });
+      return jsonOk(camelizeRows(rows as Record<string, unknown>[]), requestId);
+    }
+
     if (actor.activeRole !== 'guardian' || !actor.guardianId) {
       throw new DomainError({
         code: ERROR_CODES.ACCESS_DENIED,
@@ -93,7 +101,7 @@ export async function POST(req: NextRequest) {
     const actor = await requireActor(req);
     const body = guardianInviteSchema.parse(await req.json().catch(() => null));
     const link = await inviteAndLinkGuardian({ actor, ...body, requestId });
-    return jsonOk(link, requestId, { status: 201 });
+    return jsonOk(camelizeRow(link as Record<string, unknown>), requestId, { status: 201 });
   } catch (err) {
     return toErrorResponse(err, requestId, { operation: 'guardians.invite' });
   }

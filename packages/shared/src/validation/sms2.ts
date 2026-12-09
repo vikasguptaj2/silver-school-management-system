@@ -13,11 +13,15 @@ export const nonNegativePaiseSchema = z
   .min(0)
   .max(100_000_000_00);
 
+export const loginContextSchema = z.enum(['admin', 'teacher', 'student', 'parent']);
+export type LoginContext = z.infer<typeof loginContextSchema>;
+
 export const loginAliasSchema = z.object({
   identifier: z.string().trim().min(2).max(150).optional(),
   email: z.string().trim().min(2).max(150).optional(),
   password: z.string().min(6).max(200),
   schoolCode: z.string().trim().min(2).max(32).optional(),
+  loginContext: loginContextSchema.optional(),
 }).refine((val) => Boolean(val.identifier || val.email), {
   message: 'Login identifier or email is required',
   path: ['identifier'],
@@ -83,6 +87,7 @@ export const guardianInviteSchema = z.object({
   relationship: z.enum(['father', 'mother', 'legal_guardian', 'sibling', 'grandparent', 'other']),
   accessScope: z.enum(['full', 'academics_only', 'fees_only']).default('full'),
   isPrimary: z.boolean().default(false),
+  initialPassword: z.string().trim().min(8).max(200).optional(),
 });
 
 export const promotionDecisionEnum = z.enum([

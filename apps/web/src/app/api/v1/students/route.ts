@@ -11,6 +11,8 @@ import { listScopedStudents } from '@/server/modules/students/students.service';
 import { DomainError, getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
 const directAdmitSchema = z.object({
+  admissionNumber: z.string().trim().max(50).optional(),
+  initialPassword: z.string().trim().min(8).max(200).optional(),
   firstName: z.string().trim().min(1).max(100),
   middleName: z.string().trim().max(100).optional(),
   lastName: z.string().trim().min(1).max(100),
@@ -89,15 +91,31 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      const yearCode = await resolveSessionYearCode(actor.schoolId, {
-        academicSessionId: body.academicSessionId,
-        client,
-      });
-      const seq = await client.query<{ val: string }>(
-        `SELECT public.app_next_sequence_number($1, 'student_adm_no', $2) AS val`,
-        [actor.schoolId, `ADM-${yearCode}-`]
-      );
-      const admNo = seq.rows[0]!.val;
+      const requestedAdm = (body.admissionNumber || '').trim().toUpperCase();
+      let admNo = requestedAdm;
+      if (admNo) {
+        const dup = await client.query<{ id: string }>(
+          `SELECT id FROM public.students WHERE school_id = $1 AND upper(admission_number) = $2 LIMIT 1`,
+          [actor.schoolId, admNo]
+        );
+        if ((dup.rowCount ?? 0) > 0) {
+          throw new DomainError({
+            code: ERROR_CODES.VERSION_CONFLICT,
+            message: `Admission number '${admNo}' is already assigned to another student.`,
+            httpStatus: 409,
+          });
+        }
+      } else {
+        const yearCode = await resolveSessionYearCode(actor.schoolId, {
+          academicSessionId: body.academicSessionId,
+          client,
+        });
+        const seq = await client.query<{ val: string }>(
+          `SELECT public.app_next_sequence_number($1, 'student_adm_no', $2) AS val`,
+          [actor.schoolId, `ADM-${yearCode}-`]
+        );
+        admNo = seq.rows[0]!.val;
+      }
 
       const stuRes = await client.query<{ id: string }>(
         `INSERT INTO public.students (
@@ -162,6 +180,7 @@ export async function POST(req: NextRequest) {
       schoolId: actor.schoolId,
       schoolCode: actor.schoolCode,
       studentId: created.id,
+      initialPassword: body.initialPassword,
     });
 
     return jsonOk(

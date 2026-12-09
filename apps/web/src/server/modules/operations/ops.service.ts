@@ -34,7 +34,10 @@ export function escapeCsvCell(value: unknown): string {
 // -----------------------------------------------------------------------------
 // Teachers Onboarding & Listing
 // -----------------------------------------------------------------------------
-export async function listTeachers(actor: AuthenticatedActor) {
+export async function listTeachers(
+  actor: AuthenticatedActor,
+  filters?: { search?: string; status?: string }
+) {
   if (actor.activeRole === 'teacher') {
     const res = await dbQuery(
       `SELECT id, employee_code, first_name, middle_name, last_name, qualification, specialization, status
@@ -44,20 +47,91 @@ export async function listTeachers(actor: AuthenticatedActor) {
     return res.rows;
   }
   requirePermission(actor, 'teachers.manage');
+
+  const conditions = ['t.school_id = $1'];
+  const values: unknown[] = [actor.schoolId];
+  let idx = 2;
+
+  if (filters?.status && filters.status !== 'all') {
+    conditions.push(`t.status = $${idx++}`);
+    values.push(filters.status);
+  }
+  if (filters?.search && filters.search.trim()) {
+    conditions.push(
+      `(t.employee_code ILIKE $${idx} OR t.first_name ILIKE $${idx} OR t.last_name ILIKE $${idx} OR COALESCE(p.email, '') ILIKE $${idx} OR t.phone ILIKE $${idx})`
+    );
+    values.push(`%${filters.search.trim()}%`);
+    idx++;
+  }
+
   const res = await dbQuery(
-    `SELECT t.id, t.employee_code, t.first_name, t.middle_name, t.last_name, t.gender, t.phone,
-            t.qualification, t.specialization, t.experience_years, t.joining_date::text, t.status, p.email
+    `SELECT t.id, t.profile_id, t.employee_code, t.first_name, t.middle_name, t.last_name,
+            t.date_of_birth::text, t.gender, t.phone, t.qualification, t.specialization,
+            t.experience_years, t.joining_date::text, t.address_line1, t.city, t.state, t.pincode,
+            t.status, p.email, p.status AS account_status, p.must_change_password, p.last_login_at,
+            CASE WHEN t.profile_id IS NOT NULL THEN 'ready' ELSE 'not_started' END AS provisioning_status,
+            COALESCE(
+              (
+                SELECT json_agg(
+                  json_build_object(
+                    'id', ta.id,
+                    'assignmentType', ta.assignment_type,
+                    'academicSession', json_build_object('id', sess.id, 'name', sess.name),
+                    'class', json_build_object('id', c.id, 'name', CASE WHEN st.name IS NOT NULL THEN c.name || ' (' || st.name || ') - Sec ' || sec.name ELSE c.name || ' - Sec ' || sec.name END),
+                    'section', json_build_object('id', sec.id, 'name', sec.name),
+                    'subject', CASE WHEN sub.id IS NOT NULL THEN json_build_object('id', sub.id, 'name', sub.name, 'code', sub.code) ELSE NULL END
+                  )
+                  ORDER BY sess.start_date DESC, c.display_order ASC, sec.name ASC
+                )
+                FROM public.teacher_allocations ta
+                JOIN public.academic_sessions sess ON sess.id = ta.academic_session_id
+                JOIN public.class_offerings co ON co.id = ta.class_offering_id
+                JOIN public.classes c ON c.id = co.class_id
+                LEFT JOIN public.streams st ON st.id = co.stream_id
+                JOIN public.sections sec ON sec.id = ta.section_id
+                LEFT JOIN public.subjects sub ON sub.id = ta.subject_id
+                WHERE ta.school_id = t.school_id
+                  AND ta.teacher_id = t.id
+                  AND ta.status = 'active'
+              ),
+              '[]'::json
+            ) AS allocations,
+            COALESCE(
+              (
+                SELECT json_agg(DISTINCT sm.role)
+                FROM public.school_memberships sm
+                WHERE sm.school_id = t.school_id
+                  AND sm.user_id = t.profile_id
+                  AND sm.status = 'active'
+                  AND sm.revoked_at IS NULL
+              ),
+              '[]'::json
+            ) AS assigned_roles,
+            COALESCE(
+              (
+                SELECT json_agg(DISTINCT perm_val)
+                FROM public.school_memberships sm2,
+                     LATERAL jsonb_array_elements_text(sm2.permissions) AS perm_val
+                WHERE sm2.school_id = t.school_id
+                  AND sm2.user_id = t.profile_id
+                  AND sm2.status = 'active'
+                  AND sm2.revoked_at IS NULL
+              ),
+              '[]'::json
+            ) AS permissions
      FROM public.teachers t
      LEFT JOIN public.profiles p ON p.id = t.profile_id
-     WHERE t.school_id = $1
-     ORDER BY t.first_name ASC`,
-    [actor.schoolId]
+     WHERE ${conditions.join(' AND ')}
+     ORDER BY t.first_name ASC, t.last_name ASC`,
+    values
   );
   return res.rows;
 }
 
 export async function createTeacherOnboarding(params: {
   actor: AuthenticatedActor;
+  employeeCode?: string;
+  initialPassword?: string;
   email: string;
   firstName: string;
   middleName?: string;
@@ -77,14 +151,32 @@ export async function createTeacherOnboarding(params: {
 }) {
   requirePermission(params.actor, 'teachers.manage');
 
-  const empYear = await resolveSessionYearCode(params.actor.schoolId, {
-    preferStartDate: params.joiningDate,
-  });
-  const empRes = await dbQuery<{ code: string }>(
-    `SELECT public.app_next_sequence_number($1, 'teacher_emp_code', $2) AS code`,
-    [params.actor.schoolId, `EMP-${empYear}-`]
-  );
-  const employeeCode = empRes.rows[0]!.code;
+  const requestedCode = (params.employeeCode || '').trim().toUpperCase();
+  if (requestedCode) {
+    const dupCheck = await dbQuery<{ id: string }>(
+      `SELECT id FROM public.teachers WHERE school_id = $1 AND upper(employee_code) = $2 LIMIT 1`,
+      [params.actor.schoolId, requestedCode]
+    );
+    if ((dupCheck.rowCount ?? 0) > 0) {
+      throw new DomainError({
+        code: ERROR_CODES.VERSION_CONFLICT,
+        message: `Employee ID '${requestedCode}' is already assigned to another faculty member.`,
+        httpStatus: 409,
+      });
+    }
+  }
+
+  let employeeCode = requestedCode;
+  if (!employeeCode) {
+    const empYear = await resolveSessionYearCode(params.actor.schoolId, {
+      preferStartDate: params.joiningDate,
+    });
+    const empRes = await dbQuery<{ code: string }>(
+      `SELECT public.app_next_sequence_number($1, 'teacher_emp_code', $2) AS code`,
+      [params.actor.schoolId, `EMP-${empYear}-`]
+    );
+    employeeCode = empRes.rows[0]!.code;
+  }
 
   const authInfo = await provisionAuthProfileIfNeeded({
     schoolId: params.actor.schoolId,
@@ -92,13 +184,14 @@ export async function createTeacherOnboarding(params: {
     fullName: `${params.firstName} ${params.lastName}`,
     phone: params.phone,
     role: 'teacher',
+    initialPassword: params.initialPassword,
     loginIdentifiers: [
       { value: params.email, type: 'email' },
       { value: employeeCode, type: 'employee_code' },
     ],
   });
 
-  return withTransaction(async (client) => {
+  const teacherRow = await withTransaction(async (client) => {
     const res = await client.query(
       `INSERT INTO public.teachers (
          school_id, profile_id, employee_code, first_name, middle_name, last_name,
@@ -134,10 +227,19 @@ export async function createTeacherOnboarding(params: {
       resourceType: 'teacher',
       resourceId: res.rows[0].id,
       requestId: params.requestId,
-      changes: { employeeCode },
+      changes: { employeeCode, createdNewAccount: authInfo.createdNewAccount },
     });
     return res.rows[0];
   });
+
+  return {
+    ...teacherRow,
+    email: params.email.trim().toLowerCase(),
+    provisioning_status: 'ready',
+    provisioning_mode: authInfo.provisioningMode,
+    activation_link: authInfo.activationLink,
+    temporary_password: authInfo.temporaryPassword,
+  };
 }
 
 export async function getTeacherDetail(actor: AuthenticatedActor, teacherId: string) {
@@ -150,7 +252,56 @@ export async function getTeacherDetail(actor: AuthenticatedActor, teacherId: str
   }
 
   const res = await dbQuery(
-    `SELECT t.*, p.email
+    `SELECT t.*, p.email, p.status AS account_status, p.must_change_password, p.last_login_at,
+            COALESCE(
+              (
+                SELECT json_agg(
+                  json_build_object(
+                    'id', ta.id,
+                    'assignmentType', ta.assignment_type,
+                    'academicSession', json_build_object('id', sess.id, 'name', sess.name),
+                    'class', json_build_object('id', c.id, 'name', CASE WHEN st.name IS NOT NULL THEN c.name || ' (' || st.name || ') - Sec ' || sec.name ELSE c.name || ' - Sec ' || sec.name END),
+                    'section', json_build_object('id', sec.id, 'name', sec.name),
+                    'subject', CASE WHEN sub.id IS NOT NULL THEN json_build_object('id', sub.id, 'name', sub.name, 'code', sub.code) ELSE NULL END
+                  )
+                  ORDER BY sess.start_date DESC, c.display_order ASC, sec.name ASC
+                )
+                FROM public.teacher_allocations ta
+                JOIN public.academic_sessions sess ON sess.id = ta.academic_session_id
+                JOIN public.class_offerings co ON co.id = ta.class_offering_id
+                JOIN public.classes c ON c.id = co.class_id
+                LEFT JOIN public.streams st ON st.id = co.stream_id
+                JOIN public.sections sec ON sec.id = ta.section_id
+                LEFT JOIN public.subjects sub ON sub.id = ta.subject_id
+                WHERE ta.school_id = t.school_id
+                  AND ta.teacher_id = t.id
+                  AND ta.status = 'active'
+              ),
+              '[]'::json
+            ) AS allocations,
+            COALESCE(
+              (
+                SELECT json_agg(DISTINCT sm.role)
+                FROM public.school_memberships sm
+                WHERE sm.school_id = t.school_id
+                  AND sm.user_id = t.profile_id
+                  AND sm.status = 'active'
+                  AND sm.revoked_at IS NULL
+              ),
+              '[]'::json
+            ) AS assigned_roles,
+            COALESCE(
+              (
+                SELECT json_agg(DISTINCT perm_val)
+                FROM public.school_memberships sm2,
+                     LATERAL jsonb_array_elements_text(sm2.permissions) AS perm_val
+                WHERE sm2.school_id = t.school_id
+                  AND sm2.user_id = t.profile_id
+                  AND sm2.status = 'active'
+                  AND sm2.revoked_at IS NULL
+              ),
+              '[]'::json
+            ) AS permissions
      FROM public.teachers t
      LEFT JOIN public.profiles p ON p.id = t.profile_id
      WHERE t.id = $1 AND t.school_id = $2
@@ -259,7 +410,7 @@ export async function updateTeacherOnboarding(params: {
 export async function resetTeacherPassword(params: {
   actor: AuthenticatedActor;
   teacherId: string;
-  newPassword: string;
+  newPassword?: string;
   requestId: string;
 }) {
   requirePermission(params.actor, 'teachers.manage');
@@ -275,7 +426,7 @@ export async function resetTeacherPassword(params: {
       httpStatus: 404,
     });
   }
-  await adminSetPasswordForUser({
+  return adminSetPasswordForUser({
     actor: params.actor,
     targetUserId: profileId,
     newPassword: params.newPassword,
@@ -283,6 +434,74 @@ export async function resetTeacherPassword(params: {
     resourceId: params.teacherId,
     requestId: params.requestId,
   });
+}
+
+export async function retryTeacherProvisioning(params: {
+  actor: AuthenticatedActor;
+  teacherId: string;
+  email?: string;
+  initialPassword?: string;
+  requestId: string;
+}) {
+  requirePermission(params.actor, 'teachers.manage');
+  const res = await dbQuery<{
+    id: string;
+    profile_id: string | null;
+    employee_code: string;
+    first_name: string;
+    last_name: string;
+    phone: string;
+  }>(
+    `SELECT id, profile_id, employee_code, first_name, last_name, phone
+     FROM public.teachers WHERE id = $1 AND school_id = $2 LIMIT 1`,
+    [params.teacherId, params.actor.schoolId]
+  );
+  const t = res.rows[0];
+  if (!t) {
+    throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Teacher not found.', httpStatus: 404 });
+  }
+  const email =
+    (params.email || '').trim().toLowerCase() ||
+    `${t.employee_code.toLowerCase()}@teacher.${params.actor.schoolCode.toLowerCase()}.local`;
+
+  const authInfo = await provisionAuthProfileIfNeeded({
+    schoolId: params.actor.schoolId,
+    email,
+    fullName: `${t.first_name} ${t.last_name}`,
+    phone: t.phone,
+    role: 'teacher',
+    initialPassword: params.initialPassword,
+    loginIdentifiers: [
+      { value: email, type: 'email' },
+      { value: t.employee_code, type: 'employee_code' },
+    ],
+  });
+
+  await dbQuery(
+    `UPDATE public.teachers SET profile_id = COALESCE(profile_id, $2), updated_at = now()
+     WHERE id = $1 AND school_id = $3`,
+    [t.id, authInfo.userId, params.actor.schoolId]
+  );
+
+  await dbQuery(
+    `INSERT INTO public.audit_logs (school_id, actor_id, actor_role, operation, resource_type, resource_id, request_id, changes_json)
+     VALUES ($1, $2, $3, 'teacher.retry_provisioning', 'teacher', $4, $5, $6::jsonb)`,
+    [
+      params.actor.schoolId,
+      params.actor.userId,
+      params.actor.activeRole,
+      t.id,
+      params.requestId,
+      JSON.stringify({ userId: authInfo.userId, provisioningMode: authInfo.provisioningMode }),
+    ]
+  );
+
+  return {
+    provisioningStatus: 'ready' as const,
+    provisioningMode: authInfo.provisioningMode,
+    activationLink: authInfo.activationLink,
+    temporaryPassword: authInfo.temporaryPassword,
+  };
 }
 
 // -----------------------------------------------------------------------------
