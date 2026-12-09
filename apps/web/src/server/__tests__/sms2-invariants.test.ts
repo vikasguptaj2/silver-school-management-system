@@ -11,6 +11,7 @@ import {
   cashPaymentCreateSchema,
   upiOrderCreateSchema,
   promotionExecuteSchema,
+  enrollmentLifecycleActionSchema,
   mediaSignUploadSchema,
   mediaFinalizeSchema,
 } from '@sdicusasa/shared';
@@ -38,6 +39,11 @@ import {
   assertStudentProfileAccess,
 } from '../authorization';
 import { signAdmissionUploadToken, verifyAdmissionUploadToken } from '../modules/media/media.service';
+import { extractSessionStartYear } from '../modules/academics/session-year';
+import {
+  isStructureCompatibleWithPeriod,
+  normalizePeriodKeyForSession,
+} from '../modules/finance/finance.service';
 
 let baselineEnv: NodeJS.ProcessEnv;
 
@@ -524,5 +530,87 @@ describe('Resource-Specific Student Authorization Guards', () => {
 
     expect(() => assertStudentFinanceAccess(feesGuardian, targetStudentId)).not.toThrow();
     await expect(assertStudentAcademicAccess(feesGuardian, targetStudentId)).rejects.toThrow(/denied/i);
+  });
+});
+
+describe('Multi-Year Lifecycle, Promotion Scale & Billing Helpers (ERP-02 / ERP-03 / ERP-06 / ERP-13)', () => {
+  it('derives sequence start years dynamically without hardcoded year literals', () => {
+    expect(extractSessionStartYear('2026–27')).toBe(2026);
+    expect(extractSessionStartYear('2029-30')).toBe(2029);
+    expect(extractSessionStartYear('2035-04-01')).toBe(2035);
+    expect(extractSessionStartYear('2035-02-15')).toBe(2034);
+    const dynamicFallback = extractSessionStartYear(undefined);
+    expect(Number.isInteger(dynamicFallback)).toBe(true);
+    expect(dynamicFallback).toBeGreaterThanOrEqual(2025);
+  });
+
+  it('validates large promotion batches (>100 students) and mid-year lifecycle transitions', () => {
+    const srcSess = '11111111-1111-4111-8111-111111111111';
+    const tgtSess = '22222222-2222-4222-8222-222222222222';
+    const items = Array.from({ length: 250 }, (_, idx) => ({
+      sourceEnrollmentId: `33333333-3333-4333-8333-${String(idx + 1).padStart(12, '0')}`,
+      decision: (idx % 5 === 0
+        ? 'retain'
+        : idx % 7 === 0
+        ? 'change_stream'
+        : idx % 11 === 0
+        ? 'withdraw'
+        : 'promote') as 'promote' | 'retain' | 'change_stream' | 'withdraw',
+    }));
+
+    expect(
+      promotionExecuteSchema.safeParse({
+        sourceSessionId: srcSess,
+        targetSessionId: tgtSess,
+        items,
+      }).success
+    ).toBe(true);
+
+    expect(
+      enrollmentLifecycleActionSchema.safeParse({
+        action: 'stream_change',
+        studentId: srcSess,
+        targetOfferingId: tgtSess,
+        targetSectionId: '44444444-4444-4444-8444-444444444444',
+        reason: 'Approved switch from Science to Commerce',
+      }).success
+    ).toBe(true);
+
+    expect(
+      enrollmentLifecycleActionSchema.safeParse({
+        action: 'withdraw',
+        studentId: srcSess,
+        reason: 'no',
+      }).success
+    ).toBe(false);
+  });
+
+  it('enforces fee frequency compatibility and academic-year month period resolution', () => {
+    expect(isStructureCompatibleWithPeriod('monthly', 'April')).toBe(true);
+    expect(isStructureCompatibleWithPeriod('monthly', '2028-02')).toBe(true);
+    expect(isStructureCompatibleWithPeriod('monthly', 'ANNUAL')).toBe(false);
+
+    expect(isStructureCompatibleWithPeriod('one_time', 'ADMISSION')).toBe(true);
+    expect(isStructureCompatibleWithPeriod('one_time', '2026-08')).toBe(false);
+
+    expect(isStructureCompatibleWithPeriod('annual', 'ANNUAL')).toBe(true);
+    expect(isStructureCompatibleWithPeriod('annual', '2026-08')).toBe(false);
+
+    expect(isStructureCompatibleWithPeriod('quarterly', 'TERM-1')).toBe(true);
+    expect(isStructureCompatibleWithPeriod('term', 'Q2')).toBe(true);
+    expect(isStructureCompatibleWithPeriod('quarterly', 'April')).toBe(false);
+
+    expect(normalizePeriodKeyForSession('2026–27', 'April')).toEqual({
+      periodKey: '2026-04',
+      monthLabel: 'April 2026',
+    });
+    expect(normalizePeriodKeyForSession('2026–27', 'February')).toEqual({
+      periodKey: '2027-02',
+      monthLabel: 'February 2027',
+    });
+    expect(normalizePeriodKeyForSession('2028–29', '2029-01')).toEqual({
+      periodKey: '2029-01',
+      monthLabel: 'January 2029',
+    });
   });
 });

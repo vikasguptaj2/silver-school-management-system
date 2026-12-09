@@ -11,7 +11,13 @@ import {
 import { dbQuery, withRlsTransaction, withTransaction, writeAuditLog } from '../../db/pool';
 import { DomainError } from '../../observability/http';
 import { extractSessionStartYear, resolveSessionYearCode } from '../academics/session-year';
-import { provisionAuthProfileIfNeeded } from '../admissions/admissions.service';
+import {
+  provisionAuthProfileIfNeeded,
+  provisionEnrolledStudentAccount,
+} from '../admissions/admissions.service';
+
+class PermanentOutboxError extends Error { }
+type TxClient = Parameters<Parameters<typeof withTransaction>[0]>[0];
 
 // -----------------------------------------------------------------------------
 // CSV Formula-Injection Protection (SEC-12)
@@ -316,16 +322,29 @@ export async function getTimetable(params: {
     )`);
     values.push(params.actor.studentId ?? '00000000-0000-0000-0000-000000000000');
   } else if (params.actor.activeRole === 'guardian') {
+    if (!params.actor.guardianId || params.actor.linkedStudentIds.size === 0) {
+      return { periods: periodsRes.rows, slots: [] };
+    }
+    conditions.push(`EXISTS (
+      SELECT 1
+      FROM public.student_enrollments se
+      JOIN public.student_guardians sg
+        ON sg.student_id = se.student_id
+       AND sg.school_id = se.school_id
+      WHERE se.school_id = ts.school_id
+        AND se.academic_session_id = ts.academic_session_id
+        AND se.section_id = ts.section_id
+        AND se.student_id = ANY($${idx++}::uuid[])
+        AND sg.guardian_id = $${idx++}
+        AND sg.verification_status = 'verified'
+        AND sg.revoked_at IS NULL
+        AND (sg.valid_to IS NULL OR sg.valid_to > now())
+        AND sg.access_scope IN ('full', 'academics_only')
+    )`);
+    values.push(Array.from(params.actor.linkedStudentIds), params.actor.guardianId);
     if (params.sectionId) {
       conditions.push(`ts.section_id = $${idx++}`);
       values.push(params.sectionId);
-    } else {
-      conditions.push(`EXISTS (
-        SELECT 1 FROM public.student_enrollments se
-        WHERE se.school_id = ts.school_id AND se.academic_session_id = ts.academic_session_id
-          AND se.section_id = ts.section_id AND se.student_id = ANY($${idx++}::uuid[])
-      )`);
-      values.push(Array.from(params.actor.linkedStudentIds));
     }
   } else {
     requirePermission(params.actor, 'academics.manage');
@@ -413,6 +432,13 @@ export async function listHomework(params: {
   studentId?: string;
 }) {
   if (params.actor.activeRole === 'teacher') {
+    const values: unknown[] = [
+      params.actor.schoolId,
+      params.actor.teacherId ?? '00000000-0000-0000-0000-000000000000',
+    ];
+    const sessionClause = params.academicSessionId ? 'AND h.academic_session_id = $3' : '';
+    if (params.academicSessionId) values.push(params.academicSessionId);
+
     const res = await dbQuery(
       `SELECT h.*, sub.name AS subject_name, sec.name AS section_name, c.name AS class_name
        FROM public.homework h
@@ -420,9 +446,9 @@ export async function listHomework(params: {
        JOIN public.sections sec ON sec.id = h.section_id
        JOIN public.class_offerings co ON co.id = sec.class_offering_id
        JOIN public.classes c ON c.id = co.class_id
-       WHERE h.school_id = $1 AND h.teacher_id = $2
+       WHERE h.school_id = $1 AND h.teacher_id = $2 ${sessionClause}
        ORDER BY h.due_date DESC`,
-      [params.actor.schoolId, params.actor.teacherId ?? '00000000-0000-0000-0000-000000000000']
+      values
     );
     return res.rows;
   }
@@ -458,6 +484,10 @@ export async function listHomework(params: {
   }
 
   requirePermission(params.actor, 'academics.manage');
+  const adminValues: unknown[] = [params.actor.schoolId];
+  const adminSessionClause = params.academicSessionId ? 'AND h.academic_session_id = $2' : '';
+  if (params.academicSessionId) adminValues.push(params.academicSessionId);
+
   const res = await dbQuery(
     `SELECT h.*, sub.name AS subject_name, sec.name AS section_name, c.name AS class_name
      FROM public.homework h
@@ -465,9 +495,9 @@ export async function listHomework(params: {
      JOIN public.sections sec ON sec.id = h.section_id
      JOIN public.class_offerings co ON co.id = sec.class_offering_id
      JOIN public.classes c ON c.id = co.class_id
-     WHERE h.school_id = $1
+     WHERE h.school_id = $1 ${adminSessionClause}
      ORDER BY h.due_date DESC LIMIT 100`,
-    [params.actor.schoolId]
+    adminValues
   );
   return res.rows;
 }
@@ -604,10 +634,10 @@ export async function issueCertificate(params: {
 export async function getAdminDashboardMetrics(actor: AuthenticatedActor, academicSessionId?: string) {
   requireAdminPortal(actor);
 
-  const sessRes = await dbQuery<{ id: string; name: string }>(
+  const sessRes = await dbQuery<{ id: string; name: string; status: string }>(
     academicSessionId
-      ? `SELECT id, name FROM public.academic_sessions WHERE school_id = $1 AND id = $2 LIMIT 1`
-      : `SELECT id, name FROM public.academic_sessions WHERE school_id = $1 AND is_default = true LIMIT 1`,
+      ? `SELECT id, name, status FROM public.academic_sessions WHERE school_id = $1 AND id = $2 LIMIT 1`
+      : `SELECT id, name, status FROM public.academic_sessions WHERE school_id = $1 AND is_default = true LIMIT 1`,
     academicSessionId ? [actor.schoolId, academicSessionId] : [actor.schoolId]
   );
   const sess = sessRes.rows[0];
@@ -616,6 +646,7 @@ export async function getAdminDashboardMetrics(actor: AuthenticatedActor, academ
       academicSession: null,
       studentsCount: 0,
       teachersCount: 0,
+      assignedTeachersCount: 0,
       pendingAdmissionsCount: 0,
       todayPresentCount: 0,
       feeDuePaise: 0,
@@ -628,38 +659,74 @@ export async function getAdminDashboardMetrics(actor: AuthenticatedActor, academ
   const canReadTeachers = hasPermission(actor, 'teachers.manage');
   const canReadAdmissions = hasPermission(actor, 'admissions.manage');
   const canReadFinance = hasAnyPermission(actor, ['finance.read', 'finance.manage']);
+  const canReadAttendance = hasAnyPermission(actor, ['attendance.read', 'attendance.manage']);
 
-  const [stuCount, teachCount, admPending, feeSummary, reconOpen] = await Promise.all([
+  const isHistoricalSession = sess.status === 'archived' || sess.status === 'closing';
+  const cohortStatuses = isHistoricalSession
+    ? ['active', 'completed', 'retained', 'graduated']
+    : ['active', 'prepared'];
+
+  const [stuCount, teachCount, allocatedTeachCount, admPending, feeSummary, reconOpen, todayPresent] = await Promise.all([
     canReadStudents
       ? dbQuery<{ c: string }>(
-          `SELECT count(*)::text AS c FROM public.student_enrollments WHERE school_id = $1 AND academic_session_id = $2 AND status IN ('active', 'prepared')`,
-          [actor.schoolId, sess.id]
-        )
+        `SELECT count(*)::text AS c
+           FROM public.student_enrollments
+           WHERE school_id = $1
+             AND academic_session_id = $2
+             AND status::text = ANY($3::text[])`,
+        [actor.schoolId, sess.id, cohortStatuses]
+      )
       : Promise.resolve({ rows: [{ c: '0' }] }),
     canReadTeachers
-      ? dbQuery<{ c: string }>(
+      ? isHistoricalSession
+        ? dbQuery<{ c: string }>(
+          `SELECT count(DISTINCT ta.teacher_id)::text AS c
+             FROM public.teacher_allocations ta
+             WHERE ta.school_id = $1 AND ta.academic_session_id = $2`,
+          [actor.schoolId, sess.id]
+        )
+        : dbQuery<{ c: string }>(
           `SELECT count(*)::text AS c FROM public.teachers WHERE school_id = $1 AND status = 'active'`,
           [actor.schoolId]
         )
       : Promise.resolve({ rows: [{ c: '0' }] }),
+    canReadTeachers
+      ? dbQuery<{ c: string }>(
+        `SELECT count(DISTINCT ta.teacher_id)::text AS c
+           FROM public.teacher_allocations ta
+           WHERE ta.school_id = $1 AND ta.academic_session_id = $2`,
+        [actor.schoolId, sess.id]
+      )
+      : Promise.resolve({ rows: [{ c: '0' }] }),
     canReadAdmissions
       ? dbQuery<{ c: string }>(
-          `SELECT count(*)::text AS c FROM public.admissions WHERE school_id = $1 AND academic_session_id = $2 AND status IN ('received', 'under_review', 'correction_requested')`,
-          [actor.schoolId, sess.id]
-        )
+        `SELECT count(*)::text AS c FROM public.admissions WHERE school_id = $1 AND academic_session_id = $2 AND status IN ('received', 'under_review', 'correction_requested')`,
+        [actor.schoolId, sess.id]
+      )
       : Promise.resolve({ rows: [{ c: '0' }] }),
     canReadFinance
       ? dbQuery<{ due_paise: string; paid_paise: string }>(
-          `SELECT COALESCE(SUM(amount_paise - discount_paise), 0)::text AS due_paise, COALESCE(SUM(paid_paise), 0)::text AS paid_paise
+        `SELECT COALESCE(SUM(amount_paise - discount_paise), 0)::text AS due_paise, COALESCE(SUM(paid_paise), 0)::text AS paid_paise
            FROM public.student_fees WHERE school_id = $1 AND academic_session_id = $2`,
-          [actor.schoolId, sess.id]
-        )
+        [actor.schoolId, sess.id]
+      )
       : Promise.resolve({ rows: [{ due_paise: '0', paid_paise: '0' }] }),
     canReadFinance
       ? dbQuery<{ c: string }>(
-          `SELECT count(*)::text AS c FROM public.payment_reconciliations WHERE school_id = $1 AND state = 'open'`,
-          [actor.schoolId]
-        )
+        `SELECT count(*)::text AS c FROM public.payment_reconciliations WHERE school_id = $1 AND state = 'open'`,
+        [actor.schoolId]
+      )
+      : Promise.resolve({ rows: [{ c: '0' }] }),
+    canReadAttendance && sess.status === 'active'
+      ? dbQuery<{ c: string }>(
+        `SELECT count(*)::text AS c
+           FROM public.attendance a
+           WHERE a.school_id = $1
+             AND a.academic_session_id = $2
+             AND a.attendance_date = CURRENT_DATE
+             AND a.status::text IN ('present', 'late', 'half_day')`,
+        [actor.schoolId, sess.id]
+      )
       : Promise.resolve({ rows: [{ c: '0' }] }),
   ]);
 
@@ -667,76 +734,395 @@ export async function getAdminDashboardMetrics(actor: AuthenticatedActor, academ
     academicSession: sess,
     studentsCount: Number(stuCount.rows[0]?.c ?? 0),
     teachersCount: Number(teachCount.rows[0]?.c ?? 0),
+    assignedTeachersCount: Number(allocatedTeachCount.rows[0]?.c ?? 0),
     pendingAdmissionsCount: Number(admPending.rows[0]?.c ?? 0),
+    todayPresentCount: Number(todayPresent.rows[0]?.c ?? 0),
     feeDuePaise: Number(feeSummary.rows[0]?.due_paise ?? 0),
     feeCollectedPaise: Number(feeSummary.rows[0]?.paid_paise ?? 0),
     reconciliationOpenCount: Number(reconOpen.rows[0]?.c ?? 0),
   };
 }
 
-export async function processDueOutboxBatch(limit = 25) {
-  return withTransaction(async (client) => {
+async function dispatchOutboxEvent(
+  client: TxClient,
+  evt: {
+    id: string;
+    school_id: string | null;
+    event_type: string;
+    event_key: string;
+    payload_json: Record<string, unknown>;
+  }
+) {
+  const schoolId = evt.school_id;
+  if (!schoolId) {
+    throw new PermanentOutboxError(`Outbox event ${evt.event_type} (${evt.id}) is missing school_id.`);
+  }
+  const payload = evt.payload_json || {};
+
+  switch (evt.event_type) {
+    case 'exam.published': {
+      const examName = String(payload.examName || 'Examination');
+      const examId = typeof payload.examId === 'string' ? payload.examId : null;
+      if (examId) {
+        await client.query(
+          `INSERT INTO public.notifications (school_id, user_id, title, message, type, link)
+           SELECT DISTINCT $1, recipients.target_user_id, 'Exam Results Published', $2, 'info', '/student/results'
+           FROM (
+             SELECT st.profile_id AS target_user_id
+             FROM public.exams ex
+             JOIN public.exam_subjects es ON es.exam_id = ex.id AND es.school_id = ex.school_id
+             JOIN public.student_enrollments se
+               ON se.school_id = ex.school_id
+              AND se.academic_session_id = ex.academic_session_id
+              AND se.class_offering_id = es.class_offering_id
+             JOIN public.students st ON st.id = se.student_id AND st.school_id = se.school_id
+             WHERE ex.school_id = $1 AND ex.id = $3 AND st.profile_id IS NOT NULL
+             UNION
+             SELECT g.profile_id AS target_user_id
+             FROM public.exams ex
+             JOIN public.exam_subjects es ON es.exam_id = ex.id AND es.school_id = ex.school_id
+             JOIN public.student_enrollments se
+               ON se.school_id = ex.school_id
+              AND se.academic_session_id = ex.academic_session_id
+              AND se.class_offering_id = es.class_offering_id
+             JOIN public.student_guardians sg ON sg.student_id = se.student_id AND sg.school_id = se.school_id
+             JOIN public.guardians g ON g.id = sg.guardian_id AND g.school_id = sg.school_id
+             WHERE ex.school_id = $1 AND ex.id = $3
+               AND sg.verification_status = 'verified'
+               AND sg.revoked_at IS NULL
+               AND (sg.valid_to IS NULL OR sg.valid_to > now())
+               AND sg.access_scope IN ('full', 'academics_only')
+               AND g.profile_id IS NOT NULL
+           ) recipients
+           JOIN public.school_memberships m
+             ON m.school_id = $1 AND m.user_id = recipients.target_user_id AND m.status = 'active'`,
+          [schoolId, `Results for ${examName} are now available.`, examId]
+        );
+      } else {
+        await client.query(
+          `INSERT INTO public.notifications (school_id, user_id, title, message, type, link)
+           SELECT DISTINCT m.school_id, m.user_id, 'Exam Results Published', $2, 'info', '/student/results'
+           FROM public.school_memberships m
+           WHERE m.school_id = $1 AND m.role IN ('student', 'guardian') AND m.status = 'active'`,
+          [schoolId, `Results for ${examName} are now available.`]
+        );
+      }
+      return;
+    }
+
+    case 'payment.posted': {
+      const studentId = typeof payload.studentId === 'string' ? payload.studentId : null;
+      if (!studentId) {
+        throw new PermanentOutboxError('payment.posted payload missing studentId.');
+      }
+      const receiptNo = typeof payload.receiptNumber === 'string' && payload.receiptNumber ? payload.receiptNumber : 'Receipt';
+      const amountPaise = Number(payload.amountPaise ?? 0);
+      const amountLabel = amountPaise > 0 ? ` (₹${(amountPaise / 100).toFixed(2)})` : '';
+      await client.query(
+        `INSERT INTO public.notifications (school_id, user_id, title, message, type, link)
+         SELECT DISTINCT $1, recipients.target_user_id, 'Fee Payment Posted', $2, 'info', '/student/fees'
+         FROM (
+           SELECT st.profile_id AS target_user_id
+           FROM public.students st
+           WHERE st.school_id = $1 AND st.id = $3 AND st.profile_id IS NOT NULL
+           UNION
+           SELECT g.profile_id AS target_user_id
+           FROM public.student_guardians sg
+           JOIN public.guardians g ON g.id = sg.guardian_id AND g.school_id = sg.school_id
+           WHERE sg.school_id = $1 AND sg.student_id = $3
+             AND sg.verification_status = 'verified'
+             AND sg.revoked_at IS NULL
+             AND (sg.valid_to IS NULL OR sg.valid_to > now())
+             AND sg.access_scope IN ('full', 'fees_only')
+             AND g.profile_id IS NOT NULL
+         ) recipients
+         JOIN public.school_memberships m
+           ON m.school_id = $1 AND m.user_id = recipients.target_user_id AND m.status = 'active'`,
+        [schoolId, `Fee payment ${receiptNo}${amountLabel} has been recorded.`, studentId]
+      );
+      return;
+    }
+
+    case 'student.enrolled': {
+      const studentId = typeof payload.studentId === 'string' ? payload.studentId : null;
+      if (!studentId) {
+        throw new PermanentOutboxError('student.enrolled payload missing studentId.');
+      }
+      const admNo = typeof payload.admissionNumber === 'string' ? ` (${payload.admissionNumber})` : '';
+      await client.query(
+        `INSERT INTO public.notifications (school_id, user_id, title, message, type, link)
+         SELECT DISTINCT $1, recipients.target_user_id, 'Enrollment Confirmed', $2, 'info', '/parent'
+         FROM (
+           SELECT st.profile_id AS target_user_id
+           FROM public.students st
+           WHERE st.school_id = $1 AND st.id = $3 AND st.profile_id IS NOT NULL
+           UNION
+           SELECT g.profile_id AS target_user_id
+           FROM public.student_guardians sg
+           JOIN public.guardians g ON g.id = sg.guardian_id AND g.school_id = sg.school_id
+           WHERE sg.school_id = $1 AND sg.student_id = $3
+             AND sg.verification_status = 'verified'
+             AND sg.revoked_at IS NULL
+             AND (sg.valid_to IS NULL OR sg.valid_to > now())
+             AND g.profile_id IS NOT NULL
+         ) recipients
+         JOIN public.school_memberships m
+           ON m.school_id = $1 AND m.user_id = recipients.target_user_id AND m.status = 'active'`,
+        [schoolId, `Student enrollment${admNo} has been confirmed cleanly.`, studentId]
+      );
+      return;
+    }
+
+    case 'admission.received':
+    case 'admission.submitted': {
+      const appNo = typeof payload.applicationNumber === 'string' ? payload.applicationNumber : 'New Inquiry';
+      await client.query(
+        `INSERT INTO public.notifications (school_id, user_id, title, message, type, link)
+         SELECT DISTINCT m.school_id, m.user_id, 'New Admission Application', $2, 'info', '/admin/admissions'
+         FROM public.school_memberships m
+         WHERE m.school_id = $1 AND m.role IN ('owner', 'admin') AND m.status = 'active'`,
+        [schoolId, `Application ${appNo} has been submitted and awaits review.`]
+      );
+      return;
+    }
+
+    case 'promotions.completed': {
+      const count = Number(payload.processedCount ?? payload.itemCount ?? 0);
+      const summaryText = count > 0 ? `Batch promotion completed for ${count} students.` : 'Academic promotion batch completed.';
+      await client.query(
+        `INSERT INTO public.notifications (school_id, user_id, title, message, type, link)
+         SELECT DISTINCT m.school_id, m.user_id, 'Promotions Executed', $2, 'info', '/admin/promotions'
+         FROM public.school_memberships m
+         WHERE m.school_id = $1 AND m.role IN ('owner', 'admin') AND m.status = 'active'`,
+        [schoolId, summaryText]
+      );
+      return;
+    }
+
+    case 'students.bulk_imported': {
+      const imported = Number(payload.importedCount ?? payload.count ?? 0);
+      const msg = imported > 0 ? `${imported} student records imported cleanly.` : 'Student bulk import finished.';
+      await client.query(
+        `INSERT INTO public.notifications (school_id, user_id, title, message, type, link)
+         SELECT DISTINCT m.school_id, m.user_id, 'Student Bulk Import Finished', $2, 'info', '/admin/students'
+         FROM public.school_memberships m
+         WHERE m.school_id = $1 AND m.role IN ('owner', 'admin') AND m.status = 'active'`,
+        [schoolId, msg]
+      );
+      return;
+    }
+
+    case 'student.provision_retry': {
+      const studentId = typeof payload.studentId === 'string' ? payload.studentId : null;
+      if (!studentId) {
+        throw new PermanentOutboxError('student.provision_retry payload missing studentId.');
+      }
+      let schoolCode = typeof payload.schoolCode === 'string' ? payload.schoolCode : '';
+      if (!schoolCode) {
+        const scRes = await client.query<{ code: string }>(`SELECT code FROM public.schools WHERE id = $1 LIMIT 1`, [schoolId]);
+        schoolCode = scRes.rows[0]?.code || 'SDIC';
+      }
+      const admissionId = typeof payload.admissionId === 'string' ? payload.admissionId : null;
+      const result = await provisionEnrolledStudentAccount({
+        schoolId,
+        schoolCode,
+        studentId,
+        admissionId,
+        skipOutboxEnqueue: true,
+      });
+      if (result.provisioningStatus === 'failed') {
+        throw new Error(result.error || 'Student account provisioning failed.');
+      }
+      return;
+    }
+
+    default:
+      throw new PermanentOutboxError(`Unsupported outbox event_type: ${evt.event_type}`);
+  }
+}
+
+export async function processDueOutboxBatch(limit = 25, schoolId?: string) {
+  const claimed = await withTransaction(async (client) => {
     const dueRes = await client.query<{
       id: string;
       school_id: string | null;
       event_type: string;
+      event_key: string;
       payload_json: Record<string, unknown>;
       attempt_count: number;
     }>(
-      `SELECT id, school_id, event_type, payload_json, attempt_count
-       FROM public.outbox_events
-       WHERE status IN ('pending', 'processing')
-         AND next_attempt_at <= now()
-         AND (locked_until IS NULL OR locked_until < now())
-       ORDER BY created_at ASC
-       LIMIT $1
-       FOR UPDATE SKIP LOCKED`,
-      [limit]
+      `WITH due AS (
+         SELECT id
+         FROM public.outbox_events
+         WHERE status IN ('pending', 'processing')
+           AND next_attempt_at <= now()
+           AND (locked_until IS NULL OR locked_until < now())
+           AND ($2::uuid IS NULL OR school_id = $2)
+         ORDER BY created_at ASC
+         LIMIT $1
+         FOR UPDATE SKIP LOCKED
+       )
+       UPDATE public.outbox_events o
+       SET status = 'processing',
+           locked_until = now() + interval '2 minutes'
+       FROM due
+       WHERE o.id = due.id
+       RETURNING o.id, o.school_id, o.event_type, o.event_key, o.payload_json, o.attempt_count`,
+      [limit, schoolId ?? null]
     );
+    return dueRes.rows;
+  });
 
-    let processed = 0;
-    for (const evt of dueRes.rows) {
-      await client.query(`UPDATE public.outbox_events SET status = 'processing', locked_until = now() + interval '2 minutes' WHERE id = $1`, [
-        evt.id,
-      ]);
+  let processed = 0;
+  let retried = 0;
+  let deadLettered = 0;
 
-      try {
-        if (evt.event_type === 'exam.published' && evt.school_id) {
-          // Notify active students & verified guardians in the school
-          await client.query(
-            `INSERT INTO public.notifications (school_id, user_id, title, message, type, link)
-             SELECT DISTINCT m.school_id, m.user_id, 'Exam Results Published', $2, 'info', '/student/results'
-             FROM public.school_memberships m
-             WHERE m.school_id = $1 AND m.role IN ('student', 'guardian') AND m.status = 'active'`,
-            [evt.school_id, `Results for ${String(evt.payload_json.examName || 'Examination')} are now available.`]
-          );
-        }
-
-        await client.query(`UPDATE public.outbox_events SET status = 'processed', processed_at = now(), locked_until = NULL WHERE id = $1`, [
-          evt.id,
-        ]);
-        processed++;
-      } catch (err) {
-        const nextAttempts = evt.attempt_count + 1;
-        const dead = nextAttempts >= 5;
+  for (const evt of claimed) {
+    try {
+      await withTransaction(async (client) => {
+        await dispatchOutboxEvent(client, evt);
         await client.query(
           `UPDATE public.outbox_events
-           SET status = $2, attempt_count = $3, next_attempt_at = now() + ($4 || ' seconds')::interval,
-               last_error = $5, locked_until = NULL
+           SET status = 'processed', processed_at = now(), last_error = NULL, locked_until = NULL
            WHERE id = $1`,
-          [evt.id, dead ? 'dead_letter' : 'pending', nextAttempts, String(Math.pow(2, nextAttempts) * 15), String(err)]
+          [evt.id]
         );
-      }
+      });
+      processed++;
+    } catch (err) {
+      const msg = (err instanceof Error ? err.message : String(err)).slice(0, 1000);
+      const nextAttempts = evt.attempt_count + 1;
+      const dead = err instanceof PermanentOutboxError || nextAttempts >= 5;
+      const backoffSec = Math.min(3600, Math.pow(2, nextAttempts) * 15);
+      await dbQuery(
+        `UPDATE public.outbox_events
+         SET status = $2,
+             attempt_count = $3,
+             next_attempt_at = now() + ($4 || ' seconds')::interval,
+             last_error = $5,
+             locked_until = NULL
+         WHERE id = $1`,
+        [evt.id, dead ? 'dead_letter' : 'pending', nextAttempts, String(backoffSec), msg]
+      );
+      if (dead) deadLettered++;
+      else retried++;
     }
+  }
 
-    await client.query(
-      `INSERT INTO public.job_runs (job_name, status, details_json, finished_at)
-       VALUES ('outbox.worker', 'succeeded', $1::jsonb, now())`,
-      [JSON.stringify({ processed })]
+  const jobStatus =
+    deadLettered > 0 && processed === 0
+      ? 'failed'
+      : retried > 0 || deadLettered > 0
+        ? 'partial'
+        : 'succeeded';
+
+  await dbQuery(
+    `INSERT INTO public.job_runs (job_name, status, details_json, finished_at)
+     VALUES ('outbox.worker', $1, $2::jsonb, now())`,
+    [jobStatus, JSON.stringify({ claimed: claimed.length, processed, retried, deadLettered })]
+  );
+
+  return { claimed: claimed.length, processed, retried, deadLettered };
+}
+
+export async function getOperationsHealthSummary(actor: AuthenticatedActor) {
+  requireAdminPortal(actor);
+
+  const [countsRes, failedOutboxRes, jobsRes, reconRes, provRes] = await Promise.all([
+    dbQuery<{ status: string; c: string }>(
+      `SELECT status, count(*)::text AS c
+       FROM public.outbox_events
+       WHERE school_id = $1
+       GROUP BY status`,
+      [actor.schoolId]
+    ),
+    dbQuery(
+      `SELECT id, event_type, event_key, status, attempt_count, next_attempt_at, last_error, created_at
+       FROM public.outbox_events
+       WHERE school_id = $1
+         AND (status = 'dead_letter' OR (status IN ('pending', 'processing') AND last_error IS NOT NULL))
+       ORDER BY created_at DESC
+       LIMIT 25`,
+      [actor.schoolId]
+    ),
+    dbQuery(
+      `SELECT id, job_name, status, details_json, started_at, finished_at
+       FROM public.job_runs
+       ORDER BY COALESCE(finished_at, started_at) DESC
+       LIMIT 15`
+    ),
+    dbQuery<{ c: string }>(
+      `SELECT count(*)::text AS c
+       FROM public.payment_reconciliations
+       WHERE school_id = $1 AND state = 'open'`,
+      [actor.schoolId]
+    ),
+    dbQuery(
+      `SELECT id, admission_number, first_name, last_name, provisioning_status, provisioning_error, updated_at
+       FROM public.students
+       WHERE school_id = $1 AND provisioning_status IN ('failed', 'pending_retry')
+       ORDER BY updated_at DESC
+       LIMIT 25`,
+      [actor.schoolId]
+    ),
+  ]);
+
+  const outboxCounts = { pending: 0, processing: 0, processed: 0, dead_letter: 0 };
+  for (const row of countsRes.rows) {
+    if (row.status in outboxCounts) {
+      outboxCounts[row.status as keyof typeof outboxCounts] = Number(row.c);
+    }
+  }
+
+  return {
+    outboxCounts,
+    deadLetterEvents: failedOutboxRes.rows,
+    recentJobRuns: jobsRes.rows,
+    openReconciliationsCount: Number(reconRes.rows[0]?.c ?? 0),
+    failedProvisioningStudents: provRes.rows,
+  };
+}
+
+export async function requeueOutboxEvents(params: {
+  actor: AuthenticatedActor;
+  eventId?: string;
+  processNow?: boolean;
+  requestId: string;
+}) {
+  requireAdminPortal(params.actor);
+
+  const requeued = await withTransaction(async (client) => {
+    const res = await client.query<{ id: string; event_type: string }>(
+      params.eventId
+        ? `UPDATE public.outbox_events
+           SET status = 'pending', attempt_count = 0, next_attempt_at = now(), locked_until = NULL
+           WHERE school_id = $1 AND id = $2 AND status IN ('dead_letter', 'pending')
+           RETURNING id, event_type`
+        : `UPDATE public.outbox_events
+           SET status = 'pending', attempt_count = 0, next_attempt_at = now(), locked_until = NULL
+           WHERE school_id = $1 AND status = 'dead_letter'
+           RETURNING id, event_type`,
+      params.eventId ? [params.actor.schoolId, params.eventId] : [params.actor.schoolId]
     );
 
-    return { processed };
+    await writeAuditLog(client, {
+      schoolId: params.actor.schoolId,
+      actorId: params.actor.userId,
+      actorRole: params.actor.activeRole,
+      operation: 'ops.outbox_requeue',
+      resourceType: 'outbox_event',
+      resourceId: params.eventId ?? null,
+      requestId: params.requestId,
+      changes: { requeuedCount: res.rowCount ?? 0 },
+    });
+
+    return res.rowCount ?? 0;
   });
+
+  const batchResult =
+    params.processNow !== false ? await processDueOutboxBatch(25, params.actor.schoolId) : null;
+
+  return { requeuedCount: requeued, batchResult };
 }
 
 // -----------------------------------------------------------------------------

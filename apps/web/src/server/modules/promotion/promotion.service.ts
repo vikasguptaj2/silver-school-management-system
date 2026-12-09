@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { PoolClient } from 'pg';
+import type { PoolClient, QueryResultRow } from 'pg';
 import { ERROR_CODES } from '@sdicusasa/shared';
 import { type AuthenticatedActor } from '../../auth/auth.service';
 import { requirePermission } from '../../auth/guards';
@@ -32,14 +32,14 @@ export interface PromotionDecisionItem {
   reason?: string;
 }
 
-interface SessionMetaRow {
+type SessionMetaRow = {
   id: string;
   name: string;
   status: string;
   start_date: string;
-}
+};
 
-interface SourceCohortRow {
+type SourceCohortRow = {
   id: string;
   student_id: string;
   admission_number: string;
@@ -48,15 +48,16 @@ interface SourceCohortRow {
   status: string;
   version: number;
   class_offering_id: string;
+  section_id: string;
   class_id: string;
   class_name: string;
   stream_id: string | null;
   display_order: number;
   is_terminal: boolean;
   next_class_id: string | null;
-}
+};
 
-interface TargetOfferingMetaRow {
+type TargetOfferingMetaRow = {
   offering_id: string;
   class_id: string;
   class_name: string;
@@ -67,7 +68,7 @@ interface TargetOfferingMetaRow {
   section_capacity: number | null;
   section_status: string;
   occupied_count: number;
-}
+};
 
 function buildPreviewHash(
   sourceSessionId: string,
@@ -309,8 +310,13 @@ export async function getPromotionCohort(
   };
 }
 
+type PromotionQueryRunner = <R extends QueryResultRow = QueryResultRow>(
+  sql: string,
+  values: unknown[]
+) => Promise<{ rows: R[] }>;
+
 async function evaluatePromotionItems(
-  queryFn: <R = Record<string, unknown>>(sql: string, values: unknown[]) => Promise<{ rows: R[] }>,
+  queryFn: PromotionQueryRunner,
   params: {
     schoolId: string;
     sourceSessionId: string;
@@ -370,7 +376,7 @@ async function evaluatePromotionItems(
 
   const srcRes = await queryFn<SourceCohortRow>(
     `SELECT se.id, se.student_id, st.admission_number, st.first_name, st.last_name,
-            se.status, se.version, se.class_offering_id, co.class_id, c.name AS class_name,
+            se.status, se.version, se.class_offering_id, se.section_id, co.class_id, c.name AS class_name,
             co.stream_id, c.display_order, c.is_terminal, c.next_class_id
      FROM public.student_enrollments se
      JOIN public.students st ON st.id = se.student_id
@@ -578,7 +584,7 @@ export async function previewPromotionBatch(params: {
   }
 
   const evalResult = await evaluatePromotionItems(
-    (sql, values) => dbQuery(sql, values),
+    <R extends QueryResultRow>(sql: string, values: unknown[]) => dbQuery<R>(sql, values),
     {
       schoolId: params.actor.schoolId,
       sourceSessionId: params.sourceSessionId,
@@ -639,7 +645,7 @@ export async function executePromotionBatch(params: {
       }
 
       const evalLocked = await evaluatePromotionItems(
-        (sql, values) => client.query(sql, values),
+        <R extends QueryResultRow>(sql: string, values: unknown[]) => client.query<R>(sql, values),
         {
           schoolId: params.actor.schoolId,
           sourceSessionId: params.sourceSessionId,

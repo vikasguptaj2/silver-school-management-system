@@ -162,7 +162,9 @@ export function parseAcademicSession(
           ? new Date(session.startDate)
           : session.startDate;
       if (!isNaN(d.getTime())) {
-        const startYear = d.getFullYear();
+        const calYear = d.getUTCFullYear();
+        const calMonth = d.getUTCMonth() + 1;
+        const startYear = calMonth >= 4 ? calYear : calYear - 1;
         const endYear = startYear + 1;
         return {
           startYear,
@@ -186,6 +188,20 @@ export function parseAcademicSession(
       rawEnd.length === 2
         ? Math.floor(startYear / 100) * 100 + parseInt(rawEnd, 10)
         : parseInt(rawEnd, 10);
+    return {
+      startYear,
+      endYear,
+      sessionName: `${startYear}-${String(endYear).slice(-2)}`,
+    };
+  }
+
+  // Match ISO date strings e.g. "2035-04-01" or "2035-02-15" (April-March cycle)
+  const isoDateMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s].*)?$/);
+  if (isoDateMatch) {
+    const calYear = parseInt(isoDateMatch[1], 10);
+    const calMonth = parseInt(isoDateMatch[2], 10);
+    const startYear = calMonth >= 4 ? calYear : calYear - 1;
+    const endYear = startYear + 1;
     return {
       startYear,
       endYear,

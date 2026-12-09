@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { requireActor, requirePermission } from '@/server/auth/guards';
-import { camelizeRows, dbQuery } from '@/server/db/pool';
+import { dbQuery } from '@/server/db/pool';
 import { getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
 export async function GET(req: NextRequest, context: { params: Promise<{ id: string }> }) {

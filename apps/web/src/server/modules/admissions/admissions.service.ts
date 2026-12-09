@@ -863,6 +863,7 @@ export async function provisionEnrolledStudentAccount(params: {
   schoolCode: string;
   admissionId?: string | null;
   studentId: string;
+  skipOutboxEnqueue?: boolean;
 }): Promise<{
   provisioningStatus: 'ready' | 'failed';
   provisioningMode?: 'recovery_link' | 'existing_linked' | 'local_temp_credential';
@@ -936,24 +937,26 @@ export async function provisionEnrolledStudentAccount(params: {
       ).catch(() => undefined);
     }
 
-    await dbQuery(
-      `INSERT INTO public.outbox_events (school_id, event_type, event_key, payload_json)
-       VALUES ($1, 'student.provision_retry', $2, $3::jsonb)
-       ON CONFLICT (event_key) DO UPDATE SET
-         status = 'pending',
-         attempt_count = 0,
-         next_attempt_at = now(),
-         last_error = EXCLUDED.last_error`,
-      [
-        params.schoolId,
-        `student.provision_retry:${params.studentId}`,
-        JSON.stringify({
-          studentId: params.studentId,
-          admissionId: params.admissionId ?? null,
-          schoolCode: params.schoolCode,
-        }),
-      ]
-    ).catch(() => undefined);
+    if (!params.skipOutboxEnqueue) {
+      await dbQuery(
+        `INSERT INTO public.outbox_events (school_id, event_type, event_key, payload_json)
+         VALUES ($1, 'student.provision_retry', $2, $3::jsonb)
+         ON CONFLICT (event_key) DO UPDATE SET
+           status = 'pending',
+           attempt_count = 0,
+           next_attempt_at = now(),
+           last_error = EXCLUDED.last_error`,
+        [
+          params.schoolId,
+          `student.provision_retry:${params.studentId}`,
+          JSON.stringify({
+            studentId: params.studentId,
+            admissionId: params.admissionId ?? null,
+            schoolCode: params.schoolCode,
+          }),
+        ]
+      ).catch(() => undefined);
+    }
 
     return { provisioningStatus: 'failed', error: msg };
   }

@@ -6,7 +6,7 @@ import { Card } from '../../../components/ui/Card';
 import { Badge } from '../../../components/ui/Badge';
 import { Input } from '../../../components/ui/Input';
 import { api } from '../../../lib/api';
-import { ShieldCheck, RefreshCw } from 'lucide-react';
+import { ShieldCheck, RefreshCw, Activity, AlertTriangle, RotateCcw, Play, UserCheck } from 'lucide-react';
 import { Button } from '../../../components/ui/Button';
 
 interface AuditLogRow {
@@ -22,18 +22,68 @@ interface AuditLogRow {
   createdAt: string;
 }
 
+interface OutboxFailureRow {
+  id: string;
+  eventType: string;
+  eventKey: string;
+  status: string;
+  attemptCount: number;
+  lastError: string | null;
+  createdAt: string;
+}
+
+interface JobRunRow {
+  id: string;
+  jobName: string;
+  status: string;
+  detailsJson?: Record<string, unknown>;
+  finishedAt: string | null;
+  startedAt: string;
+}
+
+interface FailedProvisioningRow {
+  id: string;
+  admissionNumber: string;
+  firstName: string;
+  lastName: string;
+  provisioningStatus: string;
+  provisioningError: string | null;
+}
+
+interface OpsHealthData {
+  outboxCounts: {
+    pending: number;
+    processing: number;
+    processed: number;
+    dead_letter: number;
+  };
+  deadLetterEvents: OutboxFailureRow[];
+  recentJobRuns: JobRunRow[];
+  openReconciliationsCount: number;
+  failedProvisioningStudents: FailedProvisioningRow[];
+}
+
 export default function AdminAuditLogsPage() {
   const [logs, setLogs] = useState<AuditLogRow[]>([]);
+  const [opsHealth, setOpsHealth] = useState<OpsHealthData | null>(null);
   const [search, setSearch] = useState('');
   const [isLoading, setIsLoading] = useState(true);
+  const [isRunningOps, setIsRunningOps] = useState(false);
+  const [opsNotice, setOpsNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const loadLogs = async () => {
+  const loadLogsAndHealth = async () => {
     setIsLoading(true);
     setError(null);
     try {
-      const res = await api.admin.getAuditLogs(150);
-      setLogs((res.data || []) as AuditLogRow[]);
+      const [logsRes, healthRes] = await Promise.all([
+        api.admin.getAuditLogs(150),
+        api.admin.getOpsHealth().catch(() => null),
+      ]);
+      setLogs((logsRes.data || []) as AuditLogRow[]);
+      if (healthRes?.data) {
+        setOpsHealth(healthRes.data as OpsHealthData);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load audit logs.');
     } finally {
@@ -43,10 +93,60 @@ export default function AdminAuditLogsPage() {
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      void loadLogs();
+      void loadLogsAndHealth();
     }, 0);
     return () => clearTimeout(timer);
   }, []);
+
+  const handleRunOutbox = async (action: 'process_due' | 'requeue_dead_letter', eventId?: string) => {
+    setIsRunningOps(true);
+    setError(null);
+    setOpsNotice(null);
+    try {
+      const res = await api.admin.runOpsAction({ action, eventId });
+      const payload = res.data as {
+        batchResult?: { claimed?: number; processed?: number; retried?: number; deadLettered?: number } | null;
+        requeuedCount?: number;
+        opsHealth?: OpsHealthData;
+      };
+      if (payload?.opsHealth) setOpsHealth(payload.opsHealth);
+      const b = payload?.batchResult;
+      if (action === 'process_due' && b) {
+        setOpsNotice(
+          `Outbox batch ran: ${b.processed ?? 0} processed, ${b.retried ?? 0} retried, ${b.deadLettered ?? 0} dead-lettered.`
+        );
+      } else {
+        setOpsNotice(
+          `Requeued ${payload?.requeuedCount ?? 0} dead-letter event(s) and ran ${b?.processed ?? 0} processed.`
+        );
+      }
+      await loadLogsAndHealth();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to execute outbox recovery action.');
+    } finally {
+      setIsRunningOps(false);
+    }
+  };
+
+  const handleRetryStudentProv = async (studentId: string) => {
+    setIsRunningOps(true);
+    setError(null);
+    setOpsNotice(null);
+    try {
+      const res = await api.students.retryProvisioning(studentId);
+      const d = res.data as { provisioningStatus?: string; error?: string };
+      if (d?.provisioningStatus === 'ready') {
+        setOpsNotice('Student login account provisioned successfully.');
+      } else {
+        setError(d?.error || 'Retry provisioning failed.');
+      }
+      await loadLogsAndHealth();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to retry student provisioning.');
+    } finally {
+      setIsRunningOps(false);
+    }
+  };
 
   const filtered = logs.filter((l) => {
     const q = search.trim().toLowerCase();
@@ -63,8 +163,167 @@ export default function AdminAuditLogsPage() {
     <PortalLayout
       role="admin"
       title="Immutable Security & Audit Trail"
-      subtitle="Trace Financial Ledger Mutations, Admissions, Promotions & Access Controls"
+      subtitle="Trace Financial Ledger Mutations, Outbox Workers, Provisioning Queue & Access Controls"
     >
+      {/* Operations & Outbox Health Summary */}
+      {opsHealth && (
+        <Card className="p-5 border-slate-200 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Activity className="w-4 h-4 text-indigo-600" />
+              <h3 className="text-sm font-bold text-slate-900">Operations & Outbox Queue Health</h3>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={isRunningOps}
+                onClick={() => void handleRunOutbox('process_due')}
+                className="text-xs gap-1.5"
+              >
+                <Play className="w-3.5 h-3.5 text-emerald-600" /> Process Due Outbox
+              </Button>
+              {opsHealth.outboxCounts.dead_letter > 0 && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={isRunningOps}
+                  onClick={() => void handleRunOutbox('requeue_dead_letter')}
+                  className="text-xs gap-1.5 border-amber-300 text-amber-800 hover:bg-amber-50"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" /> Requeue All Dead-Letter ({opsHealth.outboxCounts.dead_letter})
+                </Button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+              <span className="text-[10px] font-bold uppercase text-slate-400 block">Pending Outbox</span>
+              <span className="text-base font-black text-slate-900 font-mono">{opsHealth.outboxCounts.pending}</span>
+            </div>
+            <div
+              className={`p-3 rounded-xl border ${
+                opsHealth.outboxCounts.dead_letter > 0
+                  ? 'bg-rose-50 border-rose-200 text-rose-900'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              }`}
+            >
+              <span className="text-[10px] font-bold uppercase block opacity-75">Dead-Letter Events</span>
+              <span className="text-base font-black font-mono">{opsHealth.outboxCounts.dead_letter}</span>
+            </div>
+            <div
+              className={`p-3 rounded-xl border ${
+                opsHealth.openReconciliationsCount > 0
+                  ? 'bg-amber-50 border-amber-200 text-amber-900'
+                  : 'bg-slate-50 border-slate-200 text-slate-900'
+              }`}
+            >
+              <span className="text-[10px] font-bold uppercase block opacity-75">Open Reconciliations</span>
+              <span className="text-base font-black font-mono">{opsHealth.openReconciliationsCount}</span>
+            </div>
+            <div
+              className={`p-3 rounded-xl border ${
+                opsHealth.failedProvisioningStudents.length > 0
+                  ? 'bg-rose-50 border-rose-200 text-rose-900'
+                  : 'bg-slate-50 border-slate-200 text-slate-900'
+              }`}
+            >
+              <span className="text-[10px] font-bold uppercase block opacity-75">Failed Logins</span>
+              <span className="text-base font-black font-mono">{opsHealth.failedProvisioningStudents.length}</span>
+            </div>
+          </div>
+
+          {opsHealth.deadLetterEvents.length > 0 && (
+            <div className="space-y-2">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-rose-700 flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5" /> Failed & Dead-Letter Outbox Events
+              </p>
+              <div className="space-y-2 max-h-48 overflow-y-auto">
+                {opsHealth.deadLetterEvents.map((evt) => (
+                  <div
+                    key={evt.id}
+                    className="p-3 rounded-xl bg-rose-50/70 border border-rose-200 text-xs flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono font-bold text-rose-900">{evt.eventType}</span>{' '}
+                      <Badge variant={evt.status === 'dead_letter' ? 'danger' : 'warning'} className="text-[10px]">
+                        {evt.status} • {evt.attemptCount}x
+                      </Badge>
+                      {evt.lastError && <p className="text-[11px] text-rose-700 mt-0.5 break-all">{evt.lastError}</p>}
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={isRunningOps}
+                      onClick={() => void handleRunOutbox('requeue_dead_letter', evt.id)}
+                      className="text-[11px] py-1 px-2.5 shrink-0"
+                    >
+                      <RotateCcw className="w-3 h-3 mr-1" /> Requeue
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {opsHealth.failedProvisioningStudents.length > 0 && (
+            <div className="space-y-2">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-amber-800 flex items-center gap-1.5">
+                <UserCheck className="w-3.5 h-3.5" /> Students Requiring Login Account Retry
+              </p>
+              <div className="space-y-2 max-h-44 overflow-y-auto">
+                {opsHealth.failedProvisioningStudents.map((stu) => (
+                  <div
+                    key={stu.id}
+                    className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <div>
+                      <strong className="text-slate-900">
+                        {stu.firstName} {stu.lastName} ({stu.admissionNumber})
+                      </strong>
+                      {stu.provisioningError && (
+                        <p className="text-[11px] text-amber-800 mt-0.5">{stu.provisioningError}</p>
+                      )}
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={isRunningOps}
+                      onClick={() => void handleRetryStudentProv(stu.id)}
+                      className="text-[11px] py-1 px-2.5 shrink-0"
+                    >
+                      Retry Provisioning
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {opsHealth.recentJobRuns.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-100 text-[11px] text-slate-500">
+              <span className="font-bold text-slate-700">Recent Worker Runs:</span>
+              {opsHealth.recentJobRuns.slice(0, 4).map((run) => (
+                <Badge
+                  key={run.id}
+                  variant={run.status === 'succeeded' ? 'success' : run.status === 'partial' ? 'warning' : 'danger'}
+                  className="font-mono text-[10px]"
+                >
+                  {run.jobName}: {run.status}
+                </Badge>
+              ))}
+            </div>
+          )}
+        </Card>
+      )}
+
+      {opsNotice && (
+        <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold">
+          {opsNotice}
+        </div>
+      )}
+
       <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
         <div className="w-full sm:w-80">
           <Input
@@ -73,7 +332,7 @@ export default function AdminAuditLogsPage() {
             onChange={(e) => setSearch(e.target.value)}
           />
         </div>
-        <Button size="sm" variant="outline" onClick={() => void loadLogs()} className="gap-1.5">
+        <Button size="sm" variant="outline" onClick={() => void loadLogsAndHealth()} className="gap-1.5">
           <RefreshCw className="w-3.5 h-3.5" /> Refresh Audit Log
         </Button>
       </div>

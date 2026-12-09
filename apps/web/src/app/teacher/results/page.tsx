@@ -389,17 +389,19 @@ export default function TeacherResultsPage() {
               <Button
                 type="button"
                 variant="outline"
+                disabled={isReadOnly}
                 onClick={() => handleSaveMarks(false)}
                 isLoading={isSaving}
                 className="gap-1.5 text-xs"
               >
-                <Save className="w-3.5 h-3.5" /> Save Draft
+                <Save className="w-3.5 h-3.5" /> {isReadOnly ? 'Read-Only' : 'Save Draft'}
               </Button>
               <Button
                 type="button"
+                disabled={isReadOnly}
                 onClick={() => handleSaveMarks(true)}
                 isLoading={isSaving}
-                className="gap-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs"
+                className="gap-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs disabled:opacity-50"
               >
                 <Save className="w-4 h-4" /> Submit for Review
               </Button>

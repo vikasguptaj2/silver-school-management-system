@@ -896,6 +896,13 @@ class ApiClient {
       ),
     getAuditLogs: (limit = 50, signal?: AbortSignal) =>
       this.request<ApiResponse<any[]>>(`/admin/audit-logs?limit=${limit}`, { signal }),
+    getOpsHealth: (signal?: AbortSignal) =>
+      this.request<ApiResponse<any>>('/admin/ops-health', { signal }),
+    runOpsAction: (body: { action: 'process_due' | 'requeue_dead_letter'; eventId?: string }) =>
+      this.request<ApiResponse<any>>('/admin/ops-health', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
   };
 
   reports = {

@@ -25,11 +25,17 @@ async function main() {
     console.log('1/4 Checking PostgreSQL connectivity...');
     await client.query('SELECT 1');
 
+    const migrationsDir = path.join(supabaseDir, 'migrations');
+    const migrationFiles = (await fs.readdir(migrationsDir))
+      .filter((name) => name.endsWith('.sql'))
+      .sort((a, b) => a.localeCompare(b));
+
     const files = [
       { label: 'Local Postgres Auth Compatibility Shim', file: path.join(supabaseDir, 'local_postgres_init.sql') },
-      { label: 'Migration 001 (Core Schema)', file: path.join(supabaseDir, 'migrations', '202612080001_sms2_core_schema.sql') },
-      { label: 'Migration 002 (Finance, UPI & Ops)', file: path.join(supabaseDir, 'migrations', '202612080002_sms2_finance_media_ops.sql') },
-      { label: 'Migration 003 (RLS & Functions)', file: path.join(supabaseDir, 'migrations', '202612080003_sms2_rls_and_functions.sql') },
+      ...migrationFiles.map((name) => ({
+        label: `Migration (${name})`,
+        file: path.join(migrationsDir, name),
+      })),
       { label: 'Synthetic Multi-School Seed', file: path.join(supabaseDir, 'seed.sql') },
     ];
 
