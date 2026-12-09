@@ -47,6 +47,11 @@ import {
   assertStudentProfileAccess,
 } from '../authorization';
 import { signAdmissionUploadToken, verifyAdmissionUploadToken } from '../modules/media/media.service';
+import {
+  clearObsoleteSupabaseAuthCookies,
+  createSupabaseEphemeralAuthClient,
+  findObsoleteSupabaseAuthCookieNames,
+} from '../integrations/supabase';
 import { extractSessionStartYear } from '../modules/academics/session-year';
 import {
   isStructureCompatibleWithPeriod,
@@ -736,5 +741,64 @@ describe('Three Login Options Role Validation, Temp Credentials & Razorpay Defer
     process.env.ENABLE_ONLINE_PAYMENT = 'true';
     resetServerEnvCacheForTests();
     expect(isOnlinePaymentActivated()).toBe(true);
+  });
+
+  it('identifies and scrubs obsolete Supabase SSR auth cookies cleanly without affecting app cookies', () => {
+    const cookieJar = new Map<string, { value: string; maxAge?: number }>([
+      ['sb-wagvcxzrdxquekkqnnog-auth-token.0', { value: 'chunk0' }],
+      ['sb-wagvcxzrdxquekkqnnog-auth-token.1', { value: 'chunk1' }],
+      ['sb-wagvcxzrdxquekkqnnog-auth-token-code-verifier', { value: 'verifier' }],
+      ['supabase-auth-token', { value: 'legacy' }],
+      ['sms_session', { value: 'compact-session' }],
+      ['sdic_theme', { value: 'slate' }],
+    ]);
+
+    expect(findObsoleteSupabaseAuthCookieNames(Array.from(cookieJar.keys()))).toEqual([
+      'sb-wagvcxzrdxquekkqnnog-auth-token.0',
+      'sb-wagvcxzrdxquekkqnnog-auth-token.1',
+      'sb-wagvcxzrdxquekkqnnog-auth-token-code-verifier',
+      'supabase-auth-token',
+    ]);
+
+    const cleared = clearObsoleteSupabaseAuthCookies(
+      {
+        getAll: () => Array.from(cookieJar.entries()).map(([name, v]) => ({ name, value: v.value })),
+        set: (name, value, options) => {
+          cookieJar.set(name, { value, maxAge: options?.maxAge });
+        },
+      },
+      false
+    );
+
+    expect(cleared).toHaveLength(4);
+    for (const name of cleared) {
+      expect(cookieJar.get(name)?.value).toBe('');
+      expect(cookieJar.get(name)?.maxAge).toBe(0);
+    }
+    expect(cookieJar.get('sms_session')?.value).toBe('compact-session');
+    expect(cookieJar.get('sdic_theme')?.value).toBe('slate');
+
+    // Read-only Server Component cookie jars must not throw during cleanup
+    expect(() =>
+      clearObsoleteSupabaseAuthCookies(
+        {
+          getAll: () => [{ name: 'sb-wagvcxzrdxquekkqnnog-auth-token.0', value: 'chunk0' }],
+          set: () => {
+            throw new Error('Cookies can only be modified in a Server Action or Route Handler');
+          },
+        },
+        false
+      )
+    ).not.toThrow();
+  });
+
+  it('creates an ephemeral non-cookie-persisting Supabase client when configured', () => {
+    process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://wagvcxzrdxquekkqnnog.supabase.co';
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_test_key';
+    process.env.SUPABASE_SECRET_KEY = 'sb_secret_test_key';
+    resetServerEnvCacheForTests();
+
+    const client = createSupabaseEphemeralAuthClient();
+    expect(client).not.toBeNull();
   });
 });

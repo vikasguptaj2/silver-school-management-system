@@ -1,8 +1,9 @@
 'use client';
 
-import React, { createContext, useCallback, useContext, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { parseAcademicSession } from '@sdicusasa/shared';
 import { api } from '../lib/api';
+import { AUTH_CONTEXT_CHANGED_EVENT } from './AuthContext';
 
 export interface AcademicSessionOption {
   id: string;
@@ -58,6 +59,24 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       }
     }
   }, []);
+
+  const resetContextOnAuthChange = useCallback(() => {
+    hasLoadedRef.current = false;
+    inFlightRef.current = null;
+    setIsLoadingSessions(false);
+    setSessions([]);
+    persistSelection('');
+  }, [persistSelection]);
+
+  useEffect(() => {
+    const handleAuthChange = () => {
+      resetContextOnAuthChange();
+    };
+    window.addEventListener(AUTH_CONTEXT_CHANGED_EVENT, handleAuthChange);
+    return () => {
+      window.removeEventListener(AUTH_CONTEXT_CHANGED_EVENT, handleAuthChange);
+    };
+  }, [resetContextOnAuthChange]);
 
   const fetchAndSyncSessions = useCallback(async (): Promise<AcademicSessionOption[]> => {
     if (inFlightRef.current) return inFlightRef.current;

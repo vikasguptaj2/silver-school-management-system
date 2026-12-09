@@ -5,7 +5,6 @@ import {
   assertAuthRuntimeConfigured,
   getCookieSecret,
   getServerEnv,
-  isSupabaseAuthConfigured,
 } from '../config/env';
 import {
   dbQuery,
@@ -13,11 +12,38 @@ import {
   withTransaction,
   writeAuditLog,
 } from '../db/pool';
-import { createSupabaseAdminClient, createSupabaseServerClient } from '../integrations/supabase';
+import {
+  clearObsoleteSupabaseAuthCookies,
+  createSupabaseAdminClient,
+  createSupabaseEphemeralAuthClient,
+} from '../integrations/supabase';
 import { DomainError } from '../observability/http';
 
 export const SESSION_COOKIE_NAME = 'sms_session';
 const SESSION_TTL_SECONDS = 60 * 60 * 12; // 12 hours
+
+function shouldUseSecureCookies(): boolean {
+  const env = getServerEnv();
+  return env.APP_ENV === 'production' || env.APP_ENV === 'staging';
+}
+
+function expireSessionCookieSafely(
+  cookieStore: { set: (name: string, value: string, options: Record<string, unknown>) => void },
+  secure: boolean
+): void {
+  try {
+    cookieStore.set(SESSION_COOKIE_NAME, '', {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure,
+      path: '/',
+      maxAge: 0,
+      expires: new Date(0),
+    });
+  } catch {
+    // Ignored when running inside a read-only Server Component context
+  }
+}
 
 export const STAFF_ASSIGNABLE_ROLES = [
   'teacher',
@@ -402,15 +428,28 @@ export async function loginWithIdentifier(params: {
 
   let authenticated = false;
   if (useSupabase) {
-    const supabase = await createSupabaseServerClient();
-    if (supabase) {
-      const { data, error } = await supabase.auth.signInWithPassword({
-        email: record.email,
-        password: params.password,
+    const supabase = createSupabaseEphemeralAuthClient();
+    if (!supabase) {
+      throw new DomainError({
+        code: ERROR_CODES.PROVIDER_UNAVAILABLE,
+        message: 'Supabase authentication provider is unavailable.',
+        httpStatus: 503,
       });
-      if (!error && data.user?.id === record.user_id) {
-        authenticated = true;
-      }
+    }
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: record.email,
+      password: params.password,
+    });
+    if (error && typeof error.status === 'number' && error.status >= 500) {
+      throw new DomainError({
+        code: ERROR_CODES.PROVIDER_UNAVAILABLE,
+        message: 'Identity provider is temporarily unavailable. Please retry shortly.',
+        httpStatus: 503,
+        retryable: true,
+      });
+    }
+    if (!error && data.user?.id === record.user_id) {
+      authenticated = true;
     }
   } else {
     authenticated = Boolean(record.password_ok);
@@ -504,11 +543,12 @@ export async function loginWithIdentifier(params: {
   });
 
   const cookieStore = await cookies();
-  const env = getServerEnv();
+  const isSecureCookie = shouldUseSecureCookies();
+  clearObsoleteSupabaseAuthCookies(cookieStore, isSecureCookie);
   cookieStore.set(SESSION_COOKIE_NAME, cookieToken, {
     httpOnly: true,
     sameSite: 'lax',
-    secure: env.APP_ENV === 'production' || env.APP_ENV === 'staging',
+    secure: isSecureCookie,
     path: '/',
     maxAge: SESSION_TTL_SECONDS,
   });
@@ -523,46 +563,43 @@ export async function loginWithIdentifier(params: {
 export async function getSessionActor(): Promise<AuthenticatedActor | null> {
   assertAuthRuntimeConfigured();
   const cookieStore = await cookies();
+  const isSecureCookie = shouldUseSecureCookies();
+  clearObsoleteSupabaseAuthCookies(cookieStore, isSecureCookie);
+
   const sessionCookie = cookieStore.get(SESSION_COOKIE_NAME)?.value;
-
-  if (sessionCookie) {
-    const parsed = verifySignedSessionToken(sessionCookie);
-    if (!parsed) return null;
-
-    const tokenHash = hashToken(sessionCookie);
-    const sessRes = await dbQuery<{
-      id: string;
-      user_id: string;
-      school_id: string;
-      active_role: string;
-      revoked_at: Date | null;
-      expires_at: Date;
-    }>(
-      `SELECT id, user_id, school_id, active_role, revoked_at, expires_at
-       FROM public.user_sessions
-       WHERE id = $1 AND token_hash = $2
-       LIMIT 1`,
-      [parsed.sid, tokenHash]
-    );
-
-    const sess = sessRes.rows[0];
-    if (!sess || sess.revoked_at !== null || sess.expires_at.getTime() <= Date.now()) {
-      return null;
-    }
-
-    return loadVerifiedActorByUserId(sess.user_id, sess.school_id, sess.active_role, sess.id);
+  if (!sessionCookie) {
+    return null;
   }
 
-  if (isSupabaseAuthConfigured()) {
-    const supabase = await createSupabaseServerClient();
-    if (!supabase) return null;
-    const { data, error } = await supabase.auth.getUser();
-    if (error || !data.user) return null;
-    const school = await resolveDefaultSchool();
-    return loadVerifiedActorByUserId(data.user.id, school.id);
+  const parsed = verifySignedSessionToken(sessionCookie);
+  if (!parsed) {
+    expireSessionCookieSafely(cookieStore, isSecureCookie);
+    return null;
   }
 
-  return null;
+  const tokenHash = hashToken(sessionCookie);
+  const sessRes = await dbQuery<{
+    id: string;
+    user_id: string;
+    school_id: string;
+    active_role: string;
+    revoked_at: Date | null;
+    expires_at: Date;
+  }>(
+    `SELECT id, user_id, school_id, active_role, revoked_at, expires_at
+     FROM public.user_sessions
+     WHERE id = $1 AND token_hash = $2
+     LIMIT 1`,
+    [parsed.sid, tokenHash]
+  );
+
+  const sess = sessRes.rows[0];
+  if (!sess || sess.revoked_at !== null || sess.expires_at.getTime() <= Date.now()) {
+    expireSessionCookieSafely(cookieStore, isSecureCookie);
+    return null;
+  }
+
+  return loadVerifiedActorByUserId(sess.user_id, sess.school_id, sess.active_role, sess.id);
 }
 
 export async function switchSessionRole(actor: AuthenticatedActor, targetRole: string, requestId: string) {
@@ -620,19 +657,9 @@ export async function logoutCurrentSession(requestId: string): Promise<void> {
     }
   }
 
-  if (isSupabaseAuthConfigured()) {
-    const supabase = await createSupabaseServerClient();
-    await supabase?.auth.signOut({ scope: 'local' }).catch(() => undefined);
-  }
-
-  const env = getServerEnv();
-  cookieStore.set(SESSION_COOKIE_NAME, '', {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: env.APP_ENV === 'production' || env.APP_ENV === 'staging',
-    path: '/',
-    maxAge: 0,
-  });
+  const isSecureCookie = shouldUseSecureCookies();
+  expireSessionCookieSafely(cookieStore, isSecureCookie);
+  clearObsoleteSupabaseAuthCookies(cookieStore, isSecureCookie);
 }
 
 export async function changePasswordForActor(params: {
@@ -645,7 +672,7 @@ export async function changePasswordForActor(params: {
   const useSupabase = authMode === 'supabase';
 
   if (useSupabase) {
-    const supabase = await createSupabaseServerClient();
+    const supabase = createSupabaseEphemeralAuthClient();
     const admin = createSupabaseAdminClient();
     if (!supabase || !admin) {
       throw new DomainError({

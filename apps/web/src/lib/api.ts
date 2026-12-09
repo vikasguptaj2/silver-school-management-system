@@ -32,6 +32,84 @@ export function formatApiError(err: unknown, fallback = 'Operation failed. Pleas
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 class ApiClient {
+  private publicCache = new Map<string, { data: unknown; expiresAt: number }>();
+  private publicInFlight = new Map<string, Promise<unknown>>();
+
+  constructor() {
+    if (typeof window !== 'undefined') {
+      window.addEventListener('site-config-updated', () => {
+        this.invalidatePublicCache('/school-settings');
+      });
+    }
+  }
+
+  private invalidatePublicCache(prefix?: string): void {
+    if (!prefix) {
+      this.publicCache.clear();
+      return;
+    }
+    for (const key of this.publicCache.keys()) {
+      if (key.startsWith(prefix)) {
+        this.publicCache.delete(key);
+      }
+    }
+  }
+
+  private async requestCachedPublic<T>(
+    endpoint: string,
+    ttlMs: number,
+    signal?: AbortSignal,
+    bypassCache = false
+  ): Promise<T> {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    const now = Date.now();
+    if (!bypassCache) {
+      const cached = this.publicCache.get(endpoint);
+      if (cached && cached.expiresAt > now) {
+        return cached.data as T;
+      }
+    } else {
+      this.publicCache.delete(endpoint);
+    }
+
+    let pending = this.publicInFlight.get(endpoint) as Promise<T> | undefined;
+    if (!pending) {
+      // Do not tie transient unmount AbortSignals directly to shared public requests
+      // so React StrictMode double-mounts coalesce cleanly into one HTTP request.
+      pending = this.request<T>(endpoint)
+        .then((res) => {
+          this.publicCache.set(endpoint, { data: res, expiresAt: Date.now() + ttlMs });
+          return res;
+        })
+        .finally(() => {
+          this.publicInFlight.delete(endpoint);
+        });
+      this.publicInFlight.set(endpoint, pending);
+    }
+
+    if (!signal) {
+      return pending;
+    }
+
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+      signal.addEventListener('abort', onAbort, { once: true });
+      pending!.then(
+        (val) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(val);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        }
+      );
+    });
+  }
+
   private async request<T>(
     endpoint: string,
     options: RequestInit & { idempotencyKey?: string } = {}
@@ -56,7 +134,12 @@ class ApiClient {
     const data = await res.json().catch(() => ({}));
 
     if (!res.ok) {
-      if (res.status === 401 && typeof window !== 'undefined' && !endpoint.includes('/auth/login')) {
+      if (
+        res.status === 401 &&
+        typeof window !== 'undefined' &&
+        !endpoint.includes('/auth/login') &&
+        !endpoint.includes('/auth/me')
+      ) {
         window.dispatchEvent(new Event('auth-session-expired'));
       }
       const errMsg = data?.error?.message || res.statusText || 'API request failed';
@@ -108,12 +191,21 @@ class ApiClient {
   };
 
   schoolSettings = {
-    get: (signal?: AbortSignal) => this.request<ApiResponse<any>>('/school-settings', { signal }),
-    update: (body: Record<string, unknown>) =>
-      this.request<ApiResponse<any>>('/school-settings', {
+    get: (signal?: AbortSignal, options?: { bypassCache?: boolean }) =>
+      this.requestCachedPublic<ApiResponse<any>>(
+        '/school-settings',
+        30_000,
+        signal,
+        Boolean(options?.bypassCache)
+      ),
+    update: async (body: Record<string, unknown>) => {
+      const res = await this.request<ApiResponse<any>>('/school-settings', {
         method: 'PATCH',
         body: JSON.stringify(body),
-      }),
+      });
+      this.invalidatePublicCache('/school-settings');
+      return res;
+    },
   };
 
   contact = {
@@ -884,8 +976,10 @@ class ApiClient {
   };
 
   notices = {
-    getPublic: (_params?: any, signal?: AbortSignal) => this.request<ApiResponse<any[]>>('/notices/public', { signal }),
-    listPublic: (_params?: any, signal?: AbortSignal) => this.request<ApiResponse<any[]>>('/notices/public', { signal }),
+    getPublic: (_params?: any, signal?: AbortSignal) =>
+      this.requestCachedPublic<ApiResponse<any[]>>('/notices/public', 15_000, signal),
+    listPublic: (_params?: any, signal?: AbortSignal) =>
+      this.requestCachedPublic<ApiResponse<any[]>>('/notices/public', 15_000, signal),
     list: (paramsOrCategory?: string | { category?: string; limit?: number }, signal?: AbortSignal) => {
       const cat = typeof paramsOrCategory === 'string' ? paramsOrCategory : paramsOrCategory?.category;
       return this.request<ApiResponse<any[]>>(
@@ -893,15 +987,21 @@ class ApiClient {
         { signal }
       );
     },
-    create: (body: any) =>
-      this.request<ApiResponse<any>>('/notices', {
+    create: async (body: any) => {
+      const res = await this.request<ApiResponse<any>>('/notices', {
         method: 'POST',
         body: JSON.stringify(body),
-      }),
-    delete: (id: string) =>
-      this.request<ApiResponse<any>>(`/notices/${id}`, {
+      });
+      this.invalidatePublicCache('/notices/public');
+      return res;
+    },
+    delete: async (id: string) => {
+      const res = await this.request<ApiResponse<any>>(`/notices/${id}`, {
         method: 'DELETE',
-      }),
+      });
+      this.invalidatePublicCache('/notices/public');
+      return res;
+    },
   };
 
   events = {

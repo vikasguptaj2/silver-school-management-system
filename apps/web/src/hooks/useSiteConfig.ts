@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
 import { defaultSiteConfig } from '../config/site';
 import { api } from '../lib/api';
 
@@ -13,15 +13,35 @@ export interface PublicAdmissionSessionOption {
   isDefault?: boolean;
 }
 
-export function useSiteConfig() {
-  const [config, setConfig] = useState({
-    ...defaultSiteConfig,
-    availableAdmissionSessions: [] as PublicAdmissionSessionOption[],
-  });
+type SiteConfigSnapshot = typeof defaultSiteConfig & {
+  alternatePhone?: string;
+  availableAdmissionSessions: PublicAdmissionSessionOption[];
+};
 
-  const syncFromServer = useCallback(async (signal?: AbortSignal) => {
+const INITIAL_SNAPSHOT: SiteConfigSnapshot = {
+  ...defaultSiteConfig,
+  alternatePhone: defaultSiteConfig.altPhone,
+  availableAdmissionSessions: [],
+};
+
+let currentSnapshot: SiteConfigSnapshot = INITIAL_SNAPSHOT;
+let hasInitialized = false;
+let inFlightSync: Promise<void> | null = null;
+let eventListenerAttached = false;
+const listeners = new Set<() => void>();
+
+function notifyListeners() {
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+async function syncSiteConfigFromServer(bypassCache = false): Promise<void> {
+  if (inFlightSync && !bypassCache) return inFlightSync;
+
+  inFlightSync = (async () => {
     try {
-      const res = await api.schoolSettings.get(signal);
+      const res = await api.schoolSettings.get(undefined, { bypassCache });
       if (!res.success || !res.data) return;
 
       const serverData = res.data as {
@@ -35,19 +55,22 @@ export function useSiteConfig() {
 
       const settingsObj = serverData.settings || {};
       const phone1 = String(settingsObj.phone || defaultSiteConfig.phone || '').trim();
-      const phone2 = String(settingsObj.altPhone || settingsObj.alternatePhone || defaultSiteConfig.altPhone || '').trim();
+      const phone2 = String(
+        settingsObj.altPhone || settingsObj.alternatePhone || defaultSiteConfig.altPhone || ''
+      ).trim();
 
-      const serverCurriculum = Array.isArray(serverData.curriculum) && serverData.curriculum.length > 0
-        ? serverData.curriculum
-        : defaultSiteConfig.curriculum;
+      const serverCurriculum =
+        Array.isArray(serverData.curriculum) && serverData.curriculum.length > 0
+          ? serverData.curriculum
+          : defaultSiteConfig.curriculum;
 
       const resolvedSessionName =
         serverData.activeAcademicSession?.name ||
         (typeof settingsObj.academicSession === 'string' && settingsObj.academicSession.trim()) ||
         defaultSiteConfig.academicSession;
 
-      setConfig((prev) => ({
-        ...prev,
+      currentSnapshot = {
+        ...currentSnapshot,
         ...settingsObj,
         academicSession: resolvedSessionName,
         phone: phone1,
@@ -57,30 +80,49 @@ export function useSiteConfig() {
         curriculum: serverCurriculum as typeof defaultSiteConfig.curriculum,
         availableAdmissionSessions: Array.isArray(serverData.availableAdmissionSessions)
           ? serverData.availableAdmissionSessions
-          : prev.availableAdmissionSessions,
-      }));
+          : currentSnapshot.availableAdmissionSessions,
+      };
+      notifyListeners();
     } catch {
       // Keep default fallback configuration safely for public presentation
+    } finally {
+      inFlightSync = null;
     }
-  }, []);
+  })();
+
+  return inFlightSync;
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function getSnapshot(): SiteConfigSnapshot {
+  return currentSnapshot;
+}
+
+function getServerSnapshot(): SiteConfigSnapshot {
+  return INITIAL_SNAPSHOT;
+}
+
+export function useSiteConfig() {
+  const config = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 
   useEffect(() => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => {
-      void syncFromServer(controller.signal);
-    }, 0);
-
-    const handleUpdated = () => {
-      void syncFromServer();
-    };
-
-    window.addEventListener('site-config-updated', handleUpdated);
-    return () => {
-      clearTimeout(timer);
-      controller.abort();
-      window.removeEventListener('site-config-updated', handleUpdated);
-    };
-  }, [syncFromServer]);
+    if (typeof window !== 'undefined' && !eventListenerAttached) {
+      eventListenerAttached = true;
+      window.addEventListener('site-config-updated', () => {
+        void syncSiteConfigFromServer(true);
+      });
+    }
+    if (!hasInitialized) {
+      hasInitialized = true;
+      void syncSiteConfigFromServer();
+    }
+  }, []);
 
   return config;
 }
