@@ -2,6 +2,7 @@ import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { requireActor } from '@/server/auth/guards';
 import { camelizeRows } from '@/server/db/pool';
+import { cleanupExpiredDraftsAndOrphanMedia } from '@/server/modules/media/media.service';
 import {
   getOperationsHealthSummary,
   processDueOutboxBatch,
@@ -10,7 +11,7 @@ import {
 import { getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
 const opsActionSchema = z.object({
-  action: z.enum(['process_due', 'requeue_dead_letter']),
+  action: z.enum(['process_due', 'requeue_dead_letter', 'cleanup_media_dry_run', 'cleanup_media']),
   eventId: z.string().uuid().optional(),
 });
 
@@ -42,15 +43,25 @@ export async function POST(req: NextRequest) {
     const actor = await requireActor(req);
     const body = opsActionSchema.parse(await req.json().catch(() => null));
 
-    const result =
-      body.action === 'process_due'
-        ? { batchResult: await processDueOutboxBatch(25, actor.schoolId) }
-        : await requeueOutboxEvents({
-            actor,
-            eventId: body.eventId,
-            processNow: true,
-            requestId,
-          });
+    let result: Record<string, unknown>;
+    if (body.action === 'process_due') {
+      result = { batchResult: await processDueOutboxBatch(25, actor.schoolId) };
+    } else if (body.action === 'cleanup_media_dry_run' || body.action === 'cleanup_media') {
+      await getOperationsHealthSummary(actor);
+      result = {
+        mediaCleanupResult: await cleanupExpiredDraftsAndOrphanMedia({
+          schoolId: actor.schoolId,
+          dryRun: body.action === 'cleanup_media_dry_run',
+        }),
+      };
+    } else {
+      result = await requeueOutboxEvents({
+        actor,
+        eventId: body.eventId,
+        processNow: true,
+        requestId,
+      });
+    }
 
     const summary = await getOperationsHealthSummary(actor);
     return jsonOk(

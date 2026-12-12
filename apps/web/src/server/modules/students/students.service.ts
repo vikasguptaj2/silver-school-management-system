@@ -1007,3 +1007,189 @@ export async function retryStudentProvisioning(params: {
 
   return res;
 }
+
+export async function listStudentDocuments(
+  actor: AuthenticatedActor,
+  studentId: string,
+  options?: { academicSessionId?: string }
+) {
+  await assertStudentProfileAccess(actor, studentId);
+
+  const scope = actor.activeRole === 'guardian' ? actor.linkedStudentScopes.get(studentId) : null;
+  const rows = await withRlsTransaction(
+    { userId: actor.userId, role: 'authenticated' },
+    async (client) => {
+      const res = await client.query<{
+        id: string;
+        student_id: string;
+        academic_session_id: string | null;
+        session_name: string | null;
+        source_admission_id: string | null;
+        source_application_number: string | null;
+        media_asset_id: string;
+        document_type: string;
+        title: string;
+        version_number: number;
+        verification_status: string;
+        is_visible_to_student: boolean;
+        is_visible_to_guardian: boolean;
+        status: string;
+        created_at: Date;
+        resource_type: string;
+        format: string | null;
+        bytes: number | null;
+        file_name: string | null;
+        asset_folder: string | null;
+      }>(
+        `SELECT sd.id, sd.student_id, sd.academic_session_id, sess.name AS session_name,
+                sd.source_admission_id, adm.application_number AS source_application_number,
+                sd.media_asset_id, sd.document_type, sd.title, sd.version_number,
+                sd.verification_status, sd.is_visible_to_student, sd.is_visible_to_guardian,
+                sd.status, sd.created_at,
+                ma.resource_type, ma.format, ma.bytes, ma.asset_folder,
+                COALESCE(ma.metadata->>'originalFileName', sd.document_type || '.' || COALESCE(ma.format, 'bin')) AS file_name
+         FROM public.student_documents sd
+         JOIN public.media_assets ma ON ma.id = sd.media_asset_id
+         LEFT JOIN public.academic_sessions sess ON sess.id = sd.academic_session_id
+         LEFT JOIN public.admissions adm ON adm.id = sd.source_admission_id
+         WHERE sd.school_id = $1
+           AND sd.student_id = $2
+           AND sd.status = 'active'
+           AND ($3::uuid IS NULL OR sd.academic_session_id = $3)
+         ORDER BY COALESCE(sess.start_date, sd.created_at::date) DESC, sd.created_at DESC`,
+        [actor.schoolId, studentId, options?.academicSessionId ?? null]
+      );
+      return res.rows;
+    }
+  );
+
+  // Enforce strict role/guardian scope filtering so partial guardian scopes or teachers never view private ID docs
+  return rows.filter((doc) => {
+    if (actor.activeRole === 'student') {
+      return doc.is_visible_to_student;
+    }
+    if (actor.activeRole === 'guardian') {
+      if (!doc.is_visible_to_guardian) return false;
+      if (scope === 'full') return true;
+      if (scope === 'academics_only') {
+        return ['report_card', 'certificate', 'student_photo', 'previous_marksheet'].includes(doc.document_type);
+      }
+      return ['certificate'].includes(doc.document_type);
+    }
+    if (actor.activeRole === 'teacher') {
+      return ['student_photo', 'report_card'].includes(doc.document_type);
+    }
+    return true;
+  });
+}
+
+export async function attachStudentVaultDocument(params: {
+  actor: AuthenticatedActor;
+  studentId: string;
+  mediaAssetId: string;
+  documentType: string;
+  title: string;
+  academicSessionId?: string | null;
+  isVisibleToStudent?: boolean;
+  isVisibleToGuardian?: boolean;
+  requestId: string;
+}) {
+  requirePermission(params.actor, 'students.manage');
+
+  return withTransaction(async (client) => {
+    const stuRes = await client.query<{ id: string }>(
+      `SELECT id FROM public.students WHERE id = $1 AND school_id = $2 LIMIT 1`,
+      [params.studentId, params.actor.schoolId]
+    );
+    if (stuRes.rowCount === 0) {
+      throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Student not found.', httpStatus: 404 });
+    }
+
+    const assetRes = await client.query<{
+      id: string;
+      status: string;
+      owner_type: string | null;
+      owner_id: string | null;
+    }>(
+      `SELECT id, status, owner_type, owner_id
+       FROM public.media_assets
+       WHERE id = $1 AND school_id = $2 AND status = 'verified'
+       FOR UPDATE
+       LIMIT 1`,
+      [params.mediaAssetId, params.actor.schoolId]
+    );
+    const asset = assetRes.rows[0];
+    if (!asset) {
+      throw new DomainError({
+        code: ERROR_CODES.UPLOAD_REJECTED,
+        message: 'Verified media asset not found.',
+        httpStatus: 422,
+      });
+    }
+    if (asset.owner_type === 'student' && asset.owner_id && asset.owner_id !== params.studentId) {
+      throw new DomainError({
+        code: ERROR_CODES.ACCESS_DENIED,
+        message: 'Media asset is already bound to another student record.',
+        httpStatus: 403,
+      });
+    }
+
+    const docType = params.documentType.trim().toLowerCase();
+    const verRes = await client.query<{ next_ver: number }>(
+      `SELECT COALESCE(MAX(version_number), 0) + 1 AS next_ver
+       FROM public.student_documents
+       WHERE school_id = $1 AND student_id = $2 AND document_type = $3`,
+      [params.actor.schoolId, params.studentId, docType]
+    );
+    const versionNumber = verRes.rows[0]?.next_ver ?? 1;
+
+    const inserted = await client.query(
+      `INSERT INTO public.student_documents (
+         school_id, student_id, academic_session_id, media_asset_id,
+         document_type, title, version_number, verification_status,
+         is_visible_to_student, is_visible_to_guardian,
+         verified_by, verified_at, created_by
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'verified', $8, $9, $10, now(), $10)
+       RETURNING *`,
+      [
+        params.actor.schoolId,
+        params.studentId,
+        params.academicSessionId ?? null,
+        asset.id,
+        docType,
+        params.title.trim(),
+        versionNumber,
+        params.isVisibleToStudent ?? true,
+        params.isVisibleToGuardian ?? true,
+        params.actor.userId,
+      ]
+    );
+
+    await client.query(
+      `UPDATE public.media_assets
+       SET owner_type = 'student', owner_id = $2, document_type = COALESCE(document_type, $3), updated_at = now()
+       WHERE id = $1`,
+      [asset.id, params.studentId, docType]
+    );
+
+    if (docType === 'student_photo') {
+      await client.query(
+        `UPDATE public.students SET profile_photo_asset_id = $2, updated_at = now() WHERE id = $1`,
+        [params.studentId, asset.id]
+      );
+    }
+
+    await writeAuditLog(client, {
+      schoolId: params.actor.schoolId,
+      actorId: params.actor.userId,
+      actorRole: params.actor.activeRole,
+      operation: 'student.document_attach',
+      resourceType: 'student_document',
+      resourceId: inserted.rows[0]!.id,
+      requestId: params.requestId,
+      changes: { studentId: params.studentId, documentType: docType, versionNumber },
+    });
+
+    return inserted.rows[0];
+  });
+}

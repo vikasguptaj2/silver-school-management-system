@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server';
 import { ERROR_CODES } from '@sdicusasa/shared';
 import { getServerEnv } from '@/server/config/env';
+import { cleanupExpiredDraftsAndOrphanMedia } from '@/server/modules/media/media.service';
 import { processDueOutboxBatch } from '@/server/modules/operations/ops.service';
 import { DomainError, getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
@@ -17,7 +18,8 @@ export async function POST(req: NextRequest) {
       });
     }
     const result = await processDueOutboxBatch(25);
-    return jsonOk(result, requestId);
+    const mediaCleanup = await cleanupExpiredDraftsAndOrphanMedia({ dryRun: false, batchLimit: 50 });
+    return jsonOk({ ...result, mediaCleanup }, requestId);
   } catch (err) {
     return toErrorResponse(err, requestId, { operation: 'cron.outbox' });
   }

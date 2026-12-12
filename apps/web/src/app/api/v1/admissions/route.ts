@@ -5,8 +5,12 @@ import { camelizeRows } from '@/server/db/pool';
 import { listAdmissions, submitPublicAdmission } from '@/server/modules/admissions/admissions.service';
 import { enforceSameOriginCsrf, getClientIp, getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
+import { admissionDocAttachmentInputSchema } from '@sdicusasa/shared';
+
 const submitSchema = z.object({
   schoolCode: z.string().trim().max(32).optional(),
+  draftId: z.string().uuid().optional(),
+  draftToken: z.string().trim().min(10).max(500).optional(),
   academicSession: z.string().trim().max(32).optional(),
   applyingForClass: z.string().trim().min(1).max(64),
   stream: z.string().trim().max(64).optional(),
@@ -35,6 +39,7 @@ const submitSchema = z.object({
   previousBoard: z.string().trim().max(100).optional(),
   transferCertificateNumber: z.string().trim().max(100).optional(),
   notes: z.string().trim().max(2000).optional(),
+  documents: z.array(admissionDocAttachmentInputSchema).max(15).optional(),
   documentAssetIds: z.array(z.string().uuid()).max(10).optional(),
   documentUploadTokens: z.record(z.string().uuid(), z.string().min(16).max(512)).optional(),
 });

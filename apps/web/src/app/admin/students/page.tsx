@@ -16,7 +16,7 @@ import {
 import { api, formatApiError } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
 import { useAcademicSession } from '../../../hooks/useAcademicSession';
-import { Plus, UserCheck, Eye, AlertCircle, KeyRound, Power, CheckCircle } from 'lucide-react';
+import { Plus, UserCheck, Eye, AlertCircle, KeyRound, Power, CheckCircle, FileText, Download, ExternalLink, UploadCloud } from 'lucide-react';
 
 interface ClassSectionOption {
   id: string;
@@ -77,6 +77,21 @@ interface BulkImportPreview {
   failedRows?: number;
 }
 
+interface StudentVaultDocumentItem {
+  id: string;
+  academicSessionId?: string | null;
+  sessionName?: string | null;
+  sourceApplicationNumber?: string | null;
+  mediaAssetId: string;
+  documentType: string;
+  title: string;
+  versionNumber: number;
+  verificationStatus: string;
+  fileName?: string | null;
+  resourceType?: string;
+  format?: string | null;
+}
+
 export default function AdminStudentsPage() {
   const {
     sessions,
@@ -125,6 +140,11 @@ export default function AdminStudentsPage() {
     password: '',
   });
   const [studentDetail, setStudentDetail] = useState<{ enrollments: StudentEnrollmentHistory[]; guardians: StudentGuardianItem[] } | null>(null);
+  const [studentVaultDocs, setStudentVaultDocs] = useState<StudentVaultDocumentItem[]>([]);
+  const [vaultUploading, setVaultUploading] = useState(false);
+  const [vaultDocType, setVaultDocType] = useState('student_document');
+  const [vaultDocTitle, setVaultDocTitle] = useState('');
+  const [vaultError, setVaultError] = useState<string | null>(null);
   const [guardianForm, setGuardianForm] = useState({
     fullName: '',
     phone: '',
@@ -287,15 +307,101 @@ export default function AdminStudentsPage() {
   const handleOpenStudentOverview = async (stu: AdminStudentItem) => {
     setSelectedStudent(stu);
     setStudentDetail(null);
+    setStudentVaultDocs([]);
+    setVaultError(null);
     try {
-      const res = await api.students.getHistory(stu.id);
-      if (res.data) {
+      const [histRes, docsRes] = await Promise.allSettled([
+        api.students.getHistory(stu.id),
+        api.students.getDocuments(stu.id),
+      ]);
+      if (histRes.status === 'fulfilled' && histRes.value.data) {
         setStudentDetail({
-          enrollments: res.data.enrollments || [],
-          guardians: res.data.guardians || [],
+          enrollments: histRes.value.data.enrollments || [],
+          guardians: histRes.value.data.guardians || [],
         });
       }
+      if (docsRes.status === 'fulfilled' && Array.isArray(docsRes.value.data)) {
+        setStudentVaultDocs(docsRes.value.data as StudentVaultDocumentItem[]);
+      }
     } catch {}
+  };
+
+  const handleOpenStudentVaultDoc = async (mediaAssetId: string, download = false) => {
+    try {
+      const res = await api.media.getAccessUrl(mediaAssetId, { download });
+      if (res.data?.url) {
+        window.open(res.data.url, '_blank', 'noreferrer');
+      }
+    } catch (err: unknown) {
+      setVaultError(err instanceof Error ? err.message : 'Unable to open student document.');
+    }
+  };
+
+  const handleUploadStudentVaultDoc = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !selectedStudent) return;
+    setVaultUploading(true);
+    setVaultError(null);
+    try {
+      const purpose = vaultDocType === 'student_photo' ? 'student_photo' : 'student_document';
+      const signRes = await api.media.signUpload({
+        purpose,
+        fileName: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        bytes: file.size,
+        documentType: vaultDocType,
+        ownerType: 'student',
+        ownerId: selectedStudent.id,
+        academicSessionId: selectedSessionId || undefined,
+      });
+      if (!signRes.data) throw new Error('Unable to authorize vault upload.');
+      const { assetId, uploadUrl, formFields, apiKey, signature, timestamp, folder, publicId, type, uploadType } = signRes.data;
+      const fd = new FormData();
+      fd.append('file', file);
+      if (formFields && typeof formFields === 'object') {
+        for (const [k, v] of Object.entries(formFields)) fd.append(k, String(v));
+      } else {
+        fd.append('api_key', apiKey);
+        fd.append('timestamp', String(timestamp));
+        fd.append('signature', signature);
+        fd.append('folder', folder);
+        fd.append('public_id', publicId);
+        fd.append('type', type || uploadType || 'authenticated');
+      }
+      const upRes = await fetch(uploadUrl, { method: 'POST', body: fd });
+      const json = await upRes.json();
+      if (!json.secure_url || !json.public_id) {
+        throw new Error(json.error?.message || 'Cloud upload failed');
+      }
+      await api.media.finalize({
+        assetId,
+        publicId: json.public_id,
+        resourceType: json.resource_type || (file.type === 'application/pdf' ? 'raw' : 'image'),
+        format: json.format || (file.type === 'application/pdf' ? 'pdf' : file.name.split('.').pop() || 'jpg'),
+        bytes: Number(json.bytes || file.size),
+        width: json.width,
+        height: json.height,
+        secureUrl: json.secure_url,
+        cloudinaryAssetId: json.asset_id,
+        providerVersion: json.version,
+        uploadToken: signRes.data.uploadToken,
+      });
+      await api.students.attachDocument(selectedStudent.id, {
+        mediaAssetId: assetId,
+        documentType: vaultDocType,
+        title: vaultDocTitle.trim() || file.name,
+        academicSessionId: selectedSessionId || null,
+      });
+      setVaultDocTitle('');
+      const refreshed = await api.students.getDocuments(selectedStudent.id);
+      if (Array.isArray(refreshed.data)) setStudentVaultDocs(refreshed.data as StudentVaultDocumentItem[]);
+      showToast('Document added to permanent student vault.');
+    } catch (err: unknown) {
+      setVaultError(err instanceof Error ? err.message : 'Failed to upload document into vault.');
+    } finally {
+      setVaultUploading(false);
+      e.target.value = '';
+    }
   };
 
   const handleInviteGuardian = async (e: React.FormEvent) => {
@@ -1063,6 +1169,84 @@ export default function AdminStudentsPage() {
                       <Button type="submit" size="sm" variant="outline" className="text-[11px]">Link Parent Account</Button>
                     </div>
                   </form>
+                </div>
+
+                <div className="pt-2 border-t border-slate-100 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                      Permanent Document Vault ({studentVaultDocs.length})
+                    </span>
+                  </div>
+                  {vaultError && <p className="text-[11px] text-rose-600 font-medium">{vaultError}</p>}
+                  {studentVaultDocs.length === 0 ? (
+                    <p className="text-[11px] text-slate-400 italic">No archived documents linked yet.</p>
+                  ) : (
+                    <div className="space-y-1 max-h-36 overflow-y-auto">
+                      {studentVaultDocs.map((vdoc) => (
+                        <div key={vdoc.id} className="px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-100 flex items-center justify-between gap-2 text-[11px]">
+                          <div className="min-w-0">
+                            <span className="font-semibold text-slate-800 block truncate">
+                              <FileText className="w-3 h-3 inline mr-1 text-indigo-600" />
+                              {vdoc.title} <span className="font-mono text-[10px] text-slate-500">v{vdoc.versionNumber}</span>
+                            </span>
+                            <span className="text-[10px] text-slate-400">
+                              {vdoc.sessionName || 'Permanent'}
+                              {vdoc.sourceApplicationNumber ? ` • From ${vdoc.sourceApplicationNumber}` : ''}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenStudentVaultDoc(vdoc.mediaAssetId, false)}
+                              className="text-indigo-600 font-semibold hover:underline cursor-pointer inline-flex items-center gap-0.5"
+                            >
+                              View <ExternalLink className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenStudentVaultDoc(vdoc.mediaAssetId, true)}
+                              className="text-slate-600 font-semibold hover:underline cursor-pointer inline-flex items-center gap-0.5"
+                            >
+                              <Download className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 pt-1">
+                    <select
+                      value={vaultDocType}
+                      onChange={(e) => setVaultDocType(e.target.value)}
+                      className="px-2 py-1 rounded border border-slate-200 text-[11px] bg-white"
+                      aria-label="Document category"
+                    >
+                      <option value="student_document">General Document</option>
+                      <option value="student_photo">Student Photo</option>
+                      <option value="birth_certificate">Birth Certificate</option>
+                      <option value="transfer_certificate">Transfer Certificate</option>
+                      <option value="report_card">Report Card</option>
+                      <option value="certificate">Certificate</option>
+                    </select>
+                    <input
+                      type="text"
+                      placeholder="Document title (e.g. Class 5 TC)"
+                      value={vaultDocTitle}
+                      onChange={(e) => setVaultDocTitle(e.target.value)}
+                      className="px-2 py-1 rounded border border-slate-200 text-[11px]"
+                    />
+                    <label className={`px-2 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 font-semibold text-[11px] flex items-center justify-center gap-1 cursor-pointer hover:bg-indigo-100 ${vaultUploading ? 'opacity-50 pointer-events-none' : ''}`}>
+                      <UploadCloud className="w-3 h-3" />
+                      <span>{vaultUploading ? 'Uploading...' : 'Add to Vault'}</span>
+                      <input
+                        type="file"
+                        accept="image/*,.pdf"
+                        onChange={(e) => void handleUploadStudentVaultDoc(e)}
+                        className="sr-only"
+                        disabled={vaultUploading}
+                      />
+                    </label>
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap gap-1.5 pt-1">

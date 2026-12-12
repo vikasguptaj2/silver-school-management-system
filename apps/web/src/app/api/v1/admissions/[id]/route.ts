@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { requireActor } from '@/server/auth/guards';
-import { camelizeRow } from '@/server/db/pool';
+import { camelizeDeepRow, camelizeRow } from '@/server/db/pool';
 import { getAdmissionDetailForAdmin, updateAdmissionReviewStatus } from '@/server/modules/admissions/admissions.service';
 import { getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
@@ -17,7 +17,7 @@ export async function GET(req: NextRequest, context: { params: Promise<{ id: str
     const actor = await requireActor(req, { verifyCsrf: false });
     const { id } = await context.params;
     const detail = await getAdmissionDetailForAdmin(actor, id);
-    return jsonOk(camelizeRow(detail as Record<string, unknown>), requestId);
+    return jsonOk(camelizeDeepRow(detail as Record<string, unknown>), requestId);
   } catch (err) {
     return toErrorResponse(err, requestId, { operation: 'admissions.detail' });
   }

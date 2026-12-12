@@ -37,7 +37,28 @@ import {
   GraduationCap,
   FolderUp,
   FileCheck2,
+  ExternalLink,
+  RefreshCw,
 } from 'lucide-react';
+
+interface DocumentRequirementOption {
+  documentType: string;
+  displayLabel: string;
+  description?: string | null;
+  isRequired: boolean;
+  maxBytes?: number;
+}
+
+interface LookupDocumentItem {
+  id: string;
+  mediaAssetId: string;
+  documentType: string;
+  verificationStatus: string;
+  reviewerRemarks?: string | null;
+  remarks?: string | null;
+  currentVersionNumber?: number;
+  fileName?: string | null;
+}
 
 interface AdmissionLookupResult {
   applicationNumber: string;
@@ -45,7 +66,27 @@ interface AdmissionLookupResult {
   studentFirstName: string;
   studentLastName: string;
   status: string;
+  adminRemarks?: string | null;
+  documents?: LookupDocumentItem[];
+  documentRequirements?: DocumentRequirementOption[];
 }
+
+interface DraftDocumentItem extends AdmissionDocument {
+  assetId?: string;
+  uploadToken?: string;
+}
+
+interface ServerDraftPointer {
+  draftId: string;
+  draftToken: string;
+  applicationNumber: string;
+  academicSession: string;
+  expiresAt?: string;
+  currentStep?: number;
+}
+
+const DRAFT_REF_STORAGE_KEY = 'sdicusasa_admission_draft_ref';
+const LEGACY_PII_DRAFT_KEY = 'sdicusasa_admission_draft';
 
 const STEPS = [
   { id: 1, name: 'Student Details', icon: User },
@@ -112,6 +153,14 @@ export default function AdmissionPage() {
   const siteConfig = useSiteConfig();
   const [currentStep, setCurrentStep] = useState(1);
   const [formData, setFormData] = useState(INITIAL_FORM_DATA);
+  const [documentRequirements, setDocumentRequirements] = useState<DocumentRequirementOption[]>(
+    DOCUMENT_TYPES.map((d) => ({
+      documentType: d.type,
+      displayLabel: d.label.replace(/\s*\*$/, ''),
+      isRequired: d.required,
+    }))
+  );
+  const [serverDraft, setServerDraft] = useState<ServerDraftPointer | null>(null);
   const [stepErrors, setStepErrors] = useState<Record<string, string>>({});
   const [uploadErrors, setUploadErrors] = useState<Record<string, string>>({});
   const [isUploading, setIsUploading] = useState<string | null>(null);
@@ -120,28 +169,90 @@ export default function AdmissionPage() {
   const [submittedApp, setSubmittedApp] = useState<{ applicationNumber: string; trackingToken?: string } | null>(null);
   const [copied, setCopied] = useState(false);
 
-  // Public Status Lookup State
+  // Public Status Lookup & Correction Upload State
   const [showLookup, setShowLookup] = useState(false);
   const [lookupAppNo, setLookupAppNo] = useState('');
   const [lookupToken, setLookupToken] = useState('');
   const [lookupLoading, setLookupLoading] = useState(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [lookupResult, setLookupResult] = useState<AdmissionLookupResult | null>(null);
+  const [correctionUploadingType, setCorrectionUploadingType] = useState<string | null>(null);
+  const [correctionMessage, setCorrectionMessage] = useState<string | null>(null);
 
-  // Load saved draft on mount
+  // Load school-configured document requirements & resume secure server draft (no PII in localStorage)
   useEffect(() => {
-    const timer = setTimeout(() => {
-      try {
-        const saved = localStorage.getItem('sdicusasa_admission_draft');
-        if (saved) {
-          const parsed = JSON.parse(saved) as Partial<typeof INITIAL_FORM_DATA>;
-          setFormData((prev) => ({ ...prev, ...parsed }));
+    let active = true;
+    try {
+      localStorage.removeItem(LEGACY_PII_DRAFT_KEY);
+    } catch {
+      // Ignore storage access errors
+    }
+
+    api.admissions
+      .getRequirements('admission')
+      .then((res) => {
+        if (active && Array.isArray(res.data) && res.data.length > 0) {
+          setDocumentRequirements(res.data as DocumentRequirementOption[]);
         }
-      } catch {
-        // Ignore malformed local draft
+      })
+      .catch(() => undefined);
+
+    try {
+      const savedPtrRaw = localStorage.getItem(DRAFT_REF_STORAGE_KEY);
+      if (savedPtrRaw) {
+        const ptr = JSON.parse(savedPtrRaw) as ServerDraftPointer;
+        if (ptr?.draftId && ptr?.draftToken) {
+          api.admissions
+            .getDraft(ptr.draftId, ptr.draftToken)
+            .then((res) => {
+              if (!active || !res.data) return;
+              const d = res.data as {
+                draftId: string;
+                applicationNumber: string;
+                academicSession: string;
+                expiresAt?: string;
+                currentStep?: number;
+                formSnapshot?: Partial<typeof INITIAL_FORM_DATA>;
+                documents?: DraftDocumentItem[];
+              };
+              setServerDraft({
+                draftId: d.draftId,
+                draftToken: ptr.draftToken,
+                applicationNumber: d.applicationNumber,
+                academicSession: d.academicSession,
+                expiresAt: d.expiresAt,
+                currentStep: d.currentStep,
+              });
+              if (d.formSnapshot && Object.keys(d.formSnapshot).length > 0) {
+                setFormData((prev) => ({
+                  ...prev,
+                  ...d.formSnapshot,
+                  academicSession: d.academicSession || prev.academicSession,
+                  documents: Array.isArray(d.documents) ? d.documents : prev.documents,
+                }));
+              } else if (Array.isArray(d.documents) && d.documents.length > 0) {
+                setFormData((prev) => ({
+                  ...prev,
+                  academicSession: d.academicSession || prev.academicSession,
+                  documents: d.documents || [],
+                }));
+              }
+              if (d.currentStep && d.currentStep >= 1 && d.currentStep <= 6) {
+                setCurrentStep(d.currentStep);
+              }
+            })
+            .catch(() => {
+              localStorage.removeItem(DRAFT_REF_STORAGE_KEY);
+            });
+        }
       }
-    }, 0);
-    return () => clearTimeout(timer);
+    } catch {
+      localStorage.removeItem(DRAFT_REF_STORAGE_KEY);
+    }
+
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -150,20 +261,75 @@ export default function AdmissionPage() {
       validNames.includes(formData.academicSession)
         ? formData.academicSession
         : siteConfig.academicSession;
-    if (preferred && preferred !== formData.academicSession && validNames.length > 0) {
+    if (!serverDraft && preferred && preferred !== formData.academicSession && validNames.length > 0) {
       const timer = setTimeout(() => {
         setFormData((prev) => ({ ...prev, academicSession: preferred }));
       }, 0);
       return () => clearTimeout(timer);
     }
-  }, [siteConfig.academicSession, siteConfig.availableAdmissionSessions, formData.academicSession]);
+  }, [siteConfig.academicSession, siteConfig.availableAdmissionSessions, formData.academicSession, serverDraft]);
 
-  // Save draft on change
+  // Persist ONLY minimal non-PII draft reference pointer in localStorage and sync snapshot safely to server
   useEffect(() => {
-    if (!submittedApp) {
-      localStorage.setItem('sdicusasa_admission_draft', JSON.stringify(formData));
+    if (submittedApp || !serverDraft) return;
+    try {
+      localStorage.setItem(
+        DRAFT_REF_STORAGE_KEY,
+        JSON.stringify({
+          draftId: serverDraft.draftId,
+          draftToken: serverDraft.draftToken,
+          applicationNumber: serverDraft.applicationNumber,
+          academicSession: serverDraft.academicSession,
+          currentStep,
+        })
+      );
+    } catch {
+      // Ignore storage quota errors
     }
-  }, [formData, submittedApp]);
+
+    const syncTimer = setTimeout(() => {
+      const snapshot = {
+        ...formData,
+        aadhaarNumber: '',
+        documents: undefined,
+      };
+      void api.admissions
+        .updateDraft(serverDraft.draftId, serverDraft.draftToken, {
+          currentStep,
+          formSnapshot: snapshot as unknown as Record<string, unknown>,
+        })
+        .catch(() => undefined);
+    }, 600);
+
+    return () => clearTimeout(syncTimer);
+  }, [formData, currentStep, serverDraft, submittedApp]);
+
+  const ensureActiveServerDraft = async (): Promise<ServerDraftPointer> => {
+    if (serverDraft?.draftId && serverDraft?.draftToken) {
+      return serverDraft;
+    }
+    const res = await api.admissions.createDraft({
+      academicSession: formData.academicSession,
+    });
+    if (!res.data?.draftId || !res.data?.draftToken) {
+      throw new Error('Could not reserve application reference draft on server.');
+    }
+    const nextPtr: ServerDraftPointer = {
+      draftId: res.data.draftId,
+      draftToken: res.data.draftToken,
+      applicationNumber: res.data.applicationNumber,
+      academicSession: res.data.academicSession || formData.academicSession,
+      expiresAt: res.data.expiresAt,
+      currentStep,
+    };
+    setServerDraft(nextPtr);
+    try {
+      localStorage.setItem(DRAFT_REF_STORAGE_KEY, JSON.stringify(nextPtr));
+    } catch {
+      // Ignore storage errors
+    }
+    return nextPtr;
+  };
 
   const isSeniorClass = formData.applyingForClass === 'Class 11' || formData.applyingForClass === 'Class 12';
 
@@ -199,13 +365,12 @@ export default function AdmissionPage() {
     }
 
     if (step === 5) {
-      const hasPhoto = formData.documents.some((d) => d.documentType === 'student_photo');
-      const hasBirthCert = formData.documents.some((d) => d.documentType === 'birth_certificate');
-      if (!hasBirthCert) {
-        errors.birth_certificate = 'Birth Certificate is required for admission verification.';
-      }
-      if (!hasPhoto) {
-        errors.student_photo = 'Student Passport Photograph is required.';
+      for (const reqRule of documentRequirements) {
+        if (!reqRule.isRequired) continue;
+        const present = formData.documents.some((d) => d.documentType === reqRule.documentType);
+        if (!present) {
+          errors[reqRule.documentType] = `${reqRule.displayLabel} is required for admission verification.`;
+        }
       }
     }
 
@@ -215,6 +380,9 @@ export default function AdmissionPage() {
 
   const handleNext = () => {
     if (validateCurrentStep(currentStep)) {
+      if (currentStep === 1 && !serverDraft) {
+        void ensureActiveServerDraft().catch(() => undefined);
+      }
       setCurrentStep((prev) => Math.min(prev + 1, 6));
       window.scrollTo({ top: 150, behavior: 'smooth' });
     }
@@ -225,13 +393,45 @@ export default function AdmissionPage() {
     window.scrollTo({ top: 150, behavior: 'smooth' });
   };
 
-  // Direct Cloudinary Upload via Server Signature
+  const buildCloudinaryFormData = (file: File, signedData: {
+    apiKey: string;
+    signature: string;
+    timestamp: number;
+    folder: string;
+    publicId: string;
+    type?: string;
+    uploadType?: string;
+    formFields?: Record<string, string>;
+  }) => {
+    const uploadData = new FormData();
+    uploadData.append('file', file);
+    if (signedData.formFields && typeof signedData.formFields === 'object') {
+      for (const [k, v] of Object.entries(signedData.formFields)) {
+        uploadData.append(k, String(v));
+      }
+    } else {
+      uploadData.append('api_key', signedData.apiKey);
+      uploadData.append('timestamp', String(signedData.timestamp));
+      uploadData.append('signature', signedData.signature);
+      uploadData.append('folder', signedData.folder);
+      uploadData.append('public_id', signedData.publicId);
+      uploadData.append('type', signedData.type || signedData.uploadType || 'authenticated');
+    }
+    return uploadData;
+  };
+
+  // Direct Cloudinary Upload via Server-Bound Draft Signature
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>, docType: string) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (file.size > 5 * 1024 * 1024) {
-      setUploadErrors((prev) => ({ ...prev, [docType]: 'File size exceeds the 5MB limit.' }));
+    const reqRule = documentRequirements.find((r) => r.documentType === docType);
+    const maxBytes = reqRule?.maxBytes ?? 5 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      setUploadErrors((prev) => ({
+        ...prev,
+        [docType]: `File size exceeds the ${(maxBytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, '')}MB limit.`,
+      }));
       return;
     }
 
@@ -239,26 +439,24 @@ export default function AdmissionPage() {
     setUploadErrors((prev) => ({ ...prev, [docType]: '' }));
 
     try {
-      // 1. Request purpose-scoped signed upload parameters from SMS 2.0 Media Service
+      const draft = await ensureActiveServerDraft();
+
+      // 1. Request draft-scoped, category-bound signed upload parameters
       const paramsRes = await api.media.signUpload({
         purpose: 'admission_document',
         fileName: file.name,
         mimeType: file.type || 'application/octet-stream',
         bytes: file.size,
+        documentType: docType,
+        draftId: draft.draftId,
+        draftToken: draft.draftToken,
       });
       if (!paramsRes.data) {
         throw new Error('Could not retrieve upload signature from server');
       }
-      const { assetId, apiKey, folder, publicId, signature, timestamp, type, uploadUrl, uploadToken } = paramsRes.data;
+      const { assetId, uploadUrl, uploadToken } = paramsRes.data;
 
-      const uploadData = new FormData();
-      uploadData.append('file', file);
-      uploadData.append('api_key', apiKey);
-      uploadData.append('timestamp', String(timestamp));
-      uploadData.append('signature', signature);
-      uploadData.append('folder', folder);
-      uploadData.append('public_id', publicId);
-      uploadData.append('type', type);
+      const uploadData = buildCloudinaryFormData(file, paramsRes.data);
 
       const uploadRes = await fetch(uploadUrl, {
         method: 'POST',
@@ -270,24 +468,26 @@ export default function AdmissionPage() {
         await api.media.finalize({
           assetId,
           publicId: json.public_id,
-          resourceType: json.resource_type || 'image',
-          format: json.format || file.name.split('.').pop() || 'pdf',
+          resourceType: json.resource_type || (file.type === 'application/pdf' ? 'raw' : 'image'),
+          format: json.format || (file.type === 'application/pdf' ? 'pdf' : file.name.split('.').pop() || 'jpg'),
           bytes: Number(json.bytes || file.size),
           width: json.width,
           height: json.height,
           secureUrl: json.secure_url,
+          cloudinaryAssetId: json.asset_id,
+          providerVersion: json.version,
           uploadToken,
         });
 
-        const newDoc: AdmissionDocument & { assetId?: string; uploadToken?: string } = {
+        const newDoc: DraftDocumentItem = {
           assetId,
           uploadToken,
           documentType: docType,
           fileName: file.name,
           publicId: json.public_id,
           secureUrl: json.secure_url,
-          resourceType: json.resource_type || 'image',
-          format: json.format,
+          resourceType: json.resource_type || (file.type === 'application/pdf' ? 'raw' : 'image'),
+          format: json.format || (file.type === 'application/pdf' ? 'pdf' : undefined),
           size: json.bytes || file.size,
           uploadedAt: new Date().toISOString(),
         };
@@ -309,6 +509,25 @@ export default function AdmissionPage() {
       setUploadErrors((prev) => ({ ...prev, [docType]: msg }));
     } finally {
       setIsUploading(null);
+      e.target.value = '';
+    }
+  };
+
+  const handlePreviewDraftDoc = async (doc: DraftDocumentItem) => {
+    if (!doc.assetId || !serverDraft) return;
+    try {
+      const res = await api.media.getAccessUrl(doc.assetId, {
+        draftId: serverDraft.draftId,
+        draftToken: serverDraft.draftToken,
+      });
+      if (res.data?.url) {
+        window.open(res.data.url, '_blank', 'noreferrer');
+      }
+    } catch (err: unknown) {
+      setUploadErrors((prev) => ({
+        ...prev,
+        [doc.documentType]: err instanceof Error ? err.message : 'Unable to preview uploaded document.',
+      }));
     }
   };
 
@@ -324,29 +543,31 @@ export default function AdmissionPage() {
     setSubmissionError(null);
 
     try {
-      const documentAssetIds = formData.documents
-        .map((d) => (d as AdmissionDocument & { assetId?: string }).assetId)
-        .filter((id): id is string => Boolean(id));
-      const documentUploadTokens: Record<string, string> = {};
-      for (const doc of formData.documents as Array<AdmissionDocument & { assetId?: string; uploadToken?: string }>) {
-        if (doc.assetId && doc.uploadToken) {
-          documentUploadTokens[doc.assetId] = doc.uploadToken;
-        }
-      }
+      const draft = await ensureActiveServerDraft();
+      const attachedDocs = (formData.documents as DraftDocumentItem[])
+        .filter((d) => Boolean(d.assetId && d.uploadToken))
+        .map((d) => ({
+          mediaAssetId: d.assetId!,
+          documentType: d.documentType,
+          uploadToken: d.uploadToken!,
+        }));
 
       const payload = {
         ...formData,
+        draftId: draft.draftId,
+        draftToken: draft.draftToken,
         phone: formData.phone.replace(/\D/g, ''),
         alternatePhone: formData.alternatePhone ? formData.alternatePhone.replace(/\D/g, '') : undefined,
         stream: isSeniorClass ? formData.stream : undefined,
-        documentAssetIds,
-        ...(Object.keys(documentUploadTokens).length > 0 ? { documentUploadTokens } : {}),
+        documents: attachedDocs,
       };
 
       const res = await api.admissions.submit(payload);
       if (res.success && res.data) {
         setSubmittedApp(res.data);
-        localStorage.removeItem('sdicusasa_admission_draft');
+        setServerDraft(null);
+        localStorage.removeItem(DRAFT_REF_STORAGE_KEY);
+        localStorage.removeItem(LEGACY_PII_DRAFT_KEY);
         window.scrollTo({ top: 100, behavior: 'smooth' });
       }
     } catch (err: unknown) {
@@ -371,21 +592,95 @@ export default function AdmissionPage() {
     setTimeout(() => setCopied(false), 2000);
   };
 
-  const handleLookupStatus = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleLookupStatus = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     setLookupError(null);
-    setLookupResult(null);
+    setCorrectionMessage(null);
     setLookupLoading(true);
     try {
       const res = await api.admissions.lookupStatus({
         applicationNumber: lookupAppNo.trim(),
         trackingToken: lookupToken.trim(),
       });
-      setLookupResult(res.data || null);
+      setLookupResult((res.data as AdmissionLookupResult) || null);
     } catch (err: unknown) {
+      setLookupResult(null);
       setLookupError(err instanceof Error ? err.message : 'Unable to find matching application status.');
     } finally {
       setLookupLoading(false);
+    }
+  };
+
+  const handlePreviewSubmittedDoc = async (doc: LookupDocumentItem) => {
+    if (!lookupResult) return;
+    try {
+      const res = await api.media.getAccessUrl(doc.mediaAssetId, {
+        applicationNumber: lookupResult.applicationNumber,
+        trackingToken: lookupToken.trim(),
+      });
+      if (res.data?.url) {
+        window.open(res.data.url, '_blank', 'noreferrer');
+      }
+    } catch (err: unknown) {
+      setLookupError(err instanceof Error ? err.message : 'Unable to open document preview.');
+    }
+  };
+
+  const handleCorrectionUpload = async (e: React.ChangeEvent<HTMLInputElement>, docType: string) => {
+    const file = e.target.files?.[0];
+    if (!file || !lookupResult) return;
+    setCorrectionUploadingType(docType);
+    setLookupError(null);
+    setCorrectionMessage(null);
+
+    try {
+      const signRes = await api.media.signUpload({
+        purpose: 'admission_document',
+        fileName: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        bytes: file.size,
+        documentType: docType,
+        applicationNumber: lookupResult.applicationNumber,
+        trackingToken: lookupToken.trim(),
+      });
+      if (!signRes.data) {
+        throw new Error('Could not authorize replacement document upload.');
+      }
+      const { assetId, uploadUrl, uploadToken } = signRes.data;
+      const uploadData = buildCloudinaryFormData(file, signRes.data);
+      const upRes = await fetch(uploadUrl, { method: 'POST', body: uploadData });
+      const json = await upRes.json();
+      if (!json.secure_url || !json.public_id) {
+        throw new Error(json.error?.message || 'Replacement upload failed');
+      }
+
+      await api.media.finalize({
+        assetId,
+        publicId: json.public_id,
+        resourceType: json.resource_type || (file.type === 'application/pdf' ? 'raw' : 'image'),
+        format: json.format || (file.type === 'application/pdf' ? 'pdf' : file.name.split('.').pop() || 'jpg'),
+        bytes: Number(json.bytes || file.size),
+        width: json.width,
+        height: json.height,
+        secureUrl: json.secure_url,
+        cloudinaryAssetId: json.asset_id,
+        providerVersion: json.version,
+        uploadToken,
+      });
+
+      await api.admissions.resubmitCorrectionDocs({
+        applicationNumber: lookupResult.applicationNumber,
+        trackingToken: lookupToken.trim(),
+        documents: [{ mediaAssetId: assetId, documentType: docType, uploadToken }],
+      });
+
+      setCorrectionMessage(`Uploaded corrected ${docType.replace('_', ' ')} successfully. Status updated for re-verification.`);
+      await handleLookupStatus();
+    } catch (err: unknown) {
+      setLookupError(err instanceof Error ? err.message : 'Failed to upload corrected document.');
+    } finally {
+      setCorrectionUploadingType(null);
+      e.target.value = '';
     }
   };
 
@@ -397,13 +692,20 @@ export default function AdmissionPage() {
         <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
           {/* Header */}
           <div className="text-center mb-8 space-y-2">
-            <Badge variant="warning">Admissions Open (2026–27)</Badge>
+            <Badge variant="warning">
+              Admissions Open ({serverDraft?.academicSession || formData.academicSession || siteConfig.academicSession})
+            </Badge>
             <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight">
               Online Admission Application
             </h1>
             <p className="text-slate-600 text-xs sm:text-sm max-w-xl mx-auto">
               Classes 1 through 12 (U.P. Board). Complete the step-by-step registration below.
             </p>
+            {serverDraft && !submittedApp && (
+              <p className="text-[11px] font-mono text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-full px-3 py-0.5 inline-block">
+                Draft Reference: <strong>{serverDraft.applicationNumber}</strong> ({serverDraft.academicSession})
+              </p>
+            )}
             <div className="pt-1">
               <button
                 type="button"
@@ -422,7 +724,7 @@ export default function AdmissionPage() {
                 <Input
                   label="Application Number"
                   required
-                  placeholder="e.g. APP-2026-00001"
+                  placeholder={`e.g. APP-${new Date().getFullYear()}-00001`}
                   value={lookupAppNo}
                   onChange={(e) => setLookupAppNo(e.target.value)}
                 />
@@ -438,14 +740,82 @@ export default function AdmissionPage() {
                 </Button>
               </form>
               {lookupError && <p className="text-xs text-rose-600 font-medium">{lookupError}</p>}
+              {correctionMessage && <p className="text-xs text-emerald-700 font-semibold">{correctionMessage}</p>}
               {lookupResult && (
-                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <strong className="text-slate-900">{lookupResult.applicationNumber}</strong> — {lookupResult.applyingForClass} ({lookupResult.studentFirstName} {lookupResult.studentLastName})
+                <div className="space-y-3">
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <strong className="text-slate-900">{lookupResult.applicationNumber}</strong> — {lookupResult.applyingForClass} ({lookupResult.studentFirstName} {lookupResult.studentLastName})
+                      {lookupResult.adminRemarks && (
+                        <p className="text-[11px] text-slate-600 mt-0.5">Desk Remarks: {lookupResult.adminRemarks}</p>
+                      )}
+                    </div>
+                    <Badge variant={lookupResult.status === 'enrolled' ? 'success' : lookupResult.status === 'rejected' ? 'danger' : lookupResult.status === 'correction_requested' ? 'warning' : 'info'}>
+                      {String(lookupResult.status).replace('_', ' ').toUpperCase()}
+                    </Badge>
                   </div>
-                  <Badge variant={lookupResult.status === 'enrolled' ? 'success' : lookupResult.status === 'rejected' ? 'danger' : 'info'}>
-                    {String(lookupResult.status).replace('_', ' ').toUpperCase()}
-                  </Badge>
+
+                  {lookupResult.documents && lookupResult.documents.length > 0 && (
+                    <div className="space-y-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 block">
+                        Submitted Verification Documents
+                      </span>
+                      <div className="grid grid-cols-1 gap-2">
+                        {lookupResult.documents.map((doc) => {
+                          const needsAttention = doc.verificationStatus === 'rejected' || doc.verificationStatus === 'correction_requested';
+                          const allowReplace = ['received', 'under_review', 'correction_requested'].includes(lookupResult.status);
+                          const uploadingCorrection = correctionUploadingType === doc.documentType;
+                          return (
+                            <div
+                              key={doc.id}
+                              className={`p-3 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                                needsAttention ? 'border-amber-300 bg-amber-50/50' : 'border-slate-200 bg-white'
+                              }`}
+                            >
+                              <div className="space-y-0.5">
+                                <div className="flex items-center gap-2">
+                                  <strong className="text-slate-900 capitalize">{doc.documentType.replace('_', ' ')}</strong>
+                                  <span className="text-[10px] font-mono text-slate-500">v{doc.currentVersionNumber || 1}</span>
+                                  <Badge variant={doc.verificationStatus === 'verified' ? 'success' : needsAttention ? 'danger' : 'warning'}>
+                                    {doc.verificationStatus.replace('_', ' ')}
+                                  </Badge>
+                                </div>
+                                <p className="text-[11px] text-slate-500">{doc.fileName}</p>
+                                {(doc.reviewerRemarks || doc.remarks) && (
+                                  <p className="text-[11px] text-rose-700 font-medium">
+                                    Remarks: {doc.reviewerRemarks || doc.remarks}
+                                  </p>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => void handlePreviewSubmittedDoc(doc)}
+                                  className="px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 font-semibold hover:bg-indigo-100 inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  Preview <ExternalLink className="w-3 h-3" />
+                                </button>
+                                {allowReplace && (
+                                  <label className={`px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold hover:bg-slate-50 inline-flex items-center gap-1 cursor-pointer ${uploadingCorrection ? 'opacity-50 pointer-events-none' : ''}`}>
+                                    <RefreshCw className="w-3 h-3 text-indigo-600" />
+                                    <span>{uploadingCorrection ? 'Uploading...' : 'Replace'}</span>
+                                    <input
+                                      type="file"
+                                      accept="image/*,.pdf"
+                                      onChange={(ev) => void handleCorrectionUpload(ev, doc.documentType)}
+                                      className="sr-only"
+                                      disabled={uploadingCorrection}
+                                    />
+                                  </label>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </Card>
@@ -983,15 +1353,17 @@ export default function AdmissionPage() {
                       </div>
 
                       <div className="space-y-3">
-                        {DOCUMENT_TYPES.map((doc) => {
-                          const existing = formData.documents.find((d) => d.documentType === doc.type);
-                          const uploading = isUploading === doc.type;
-                          const uploadErr = uploadErrors[doc.type];
-                          const validationErr = stepErrors[doc.type];
+                        {documentRequirements.map((doc) => {
+                          const existing = (formData.documents as DraftDocumentItem[]).find(
+                            (d) => d.documentType === doc.documentType
+                          );
+                          const uploading = isUploading === doc.documentType;
+                          const uploadErr = uploadErrors[doc.documentType];
+                          const validationErr = stepErrors[doc.documentType];
 
                           return (
                             <div
-                              key={doc.type}
+                              key={doc.documentType}
                               className={`p-4 rounded-xl border flex flex-col gap-2 transition-all ${
                                 uploadErr || validationErr
                                   ? 'border-rose-300 bg-rose-50/40'
@@ -1004,11 +1376,15 @@ export default function AdmissionPage() {
                                     <FileText className="w-5 h-5" />
                                   </div>
                                   <div>
-                                    <p className="text-xs font-bold text-slate-800">{doc.label}</p>
+                                    <p className="text-xs font-bold text-slate-800">
+                                      {doc.displayLabel}{doc.isRequired ? ' *' : ''}
+                                    </p>
                                     {existing ? (
                                       <p className="text-[11px] text-emerald-600 font-medium">Uploaded: {existing.fileName}</p>
                                     ) : (
-                                      <p className="text-[11px] text-slate-400">Not uploaded yet</p>
+                                      <p className="text-[11px] text-slate-400">
+                                        {doc.description || 'Not uploaded yet'}
+                                      </p>
                                     )}
                                   </div>
                                 </div>
@@ -1016,17 +1392,27 @@ export default function AdmissionPage() {
                                 <div className="flex items-center gap-2 w-full sm:w-auto">
                                   {existing ? (
                                     <>
-                                      <a
-                                        href={existing.secureUrl}
-                                        target="_blank"
-                                        rel="noreferrer"
-                                        className="text-xs text-indigo-600 hover:underline font-semibold px-2 py-1"
-                                      >
-                                        Preview
-                                      </a>
                                       <button
                                         type="button"
-                                        onClick={() => handleRemoveDoc(doc.type)}
+                                        onClick={() => void handlePreviewDraftDoc(existing)}
+                                        className="text-xs text-indigo-600 hover:underline font-semibold px-2 py-1 cursor-pointer"
+                                      >
+                                        Preview
+                                      </button>
+                                      <label className={`relative inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer ${uploading ? 'opacity-50 pointer-events-none' : ''}`}>
+                                        <RefreshCw className="w-3 h-3 text-indigo-600" />
+                                        <span>{uploading ? 'Replacing...' : 'Replace'}</span>
+                                        <input
+                                          type="file"
+                                          accept="image/*,.pdf"
+                                          onChange={(e) => handleFileUpload(e, doc.documentType)}
+                                          className="sr-only"
+                                          disabled={uploading}
+                                        />
+                                      </label>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRemoveDoc(doc.documentType)}
                                         className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 cursor-pointer"
                                         title="Remove file"
                                       >
@@ -1040,7 +1426,7 @@ export default function AdmissionPage() {
                                       <input
                                         type="file"
                                         accept="image/*,.pdf"
-                                        onChange={(e) => handleFileUpload(e, doc.type)}
+                                        onChange={(e) => handleFileUpload(e, doc.documentType)}
                                         className="sr-only"
                                         disabled={uploading}
                                       />

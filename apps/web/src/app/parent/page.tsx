@@ -414,6 +414,11 @@ export default function ParentPortalPage() {
                 </Link>
               </>
             )}
+            <Link href={childContextQuery ? `/student/documents${childContextQuery}` : '/student/documents'}>
+              <Button size="sm" variant="outline" className="text-xs">
+                Document Vault
+              </Button>
+            </Link>
             <Link href="/student/notices">
               <Button size="sm" variant="outline" className="text-xs">
                 School Circulars

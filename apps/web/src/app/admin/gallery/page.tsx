@@ -150,17 +150,23 @@ export default function AdminGalleryPage() {
       if (!signRes.data) {
         throw new Error('Could not retrieve upload signature from server.');
       }
-      const { assetId, signature, timestamp, apiKey, cloudName, folder, publicId, type, uploadUrl } = signRes.data;
+      const { assetId, signature, timestamp, apiKey, cloudName, folder, publicId, type, uploadType, formFields, uploadUrl } = signRes.data;
 
-      // 2. Direct upload to Cloudinary matching signed parameters cleanly
+      // 2. Direct upload to Cloudinary matching signed parameters (fixed or dynamic mode)
       const formData = new FormData();
       formData.append('file', file);
-      formData.append('api_key', apiKey);
-      formData.append('timestamp', String(timestamp));
-      formData.append('signature', signature);
-      formData.append('folder', folder);
-      formData.append('public_id', publicId);
-      formData.append('type', type);
+      if (formFields && typeof formFields === 'object') {
+        for (const [k, v] of Object.entries(formFields)) {
+          formData.append(k, String(v));
+        }
+      } else {
+        formData.append('api_key', apiKey);
+        formData.append('timestamp', String(timestamp));
+        formData.append('signature', signature);
+        formData.append('folder', folder);
+        formData.append('public_id', publicId);
+        formData.append('type', type || uploadType);
+      }
 
       const uploadRes = await fetch(
         uploadUrl || `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`,
@@ -182,6 +188,8 @@ export default function AdminGalleryPage() {
           width: uploadData.width,
           height: uploadData.height,
           secureUrl: uploadData.secure_url,
+          cloudinaryAssetId: uploadData.asset_id,
+          providerVersion: uploadData.version,
         });
         setPhotoUrl(uploadData.secure_url);
         setPhotoPublicId(assetId);

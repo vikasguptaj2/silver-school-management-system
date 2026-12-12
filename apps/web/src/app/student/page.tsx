@@ -9,7 +9,7 @@ import { Badge } from '../../components/ui/Badge';
 import { useAuth } from '../../hooks/useAuth';
 import { api } from '../../lib/api';
 import { formatDate, formatCurrency } from '../../lib/utils';
-import { CalendarCheck, Award, CreditCard, AlertCircle, Layers, Users } from 'lucide-react';
+import { CalendarCheck, Award, CreditCard, AlertCircle, Layers, Users, FileText } from 'lucide-react';
 
 interface StudentProfileSummary {
   id: string;
@@ -347,7 +347,7 @@ export default function StudentDashboardPage() {
             <p className="text-xs text-slate-500 mb-4">View your official attendance history, term report cards, and fee receipts.</p>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <Link href={targetStudentId ? `/student/attendance?studentId=${targetStudentId}` : '/student/attendance'} className="p-4 rounded-xl bg-slate-50 border border-slate-200 hover:border-indigo-300 transition-all block">
               <CalendarCheck className="w-5 h-5 text-emerald-600 mb-2" />
               <strong className="block text-xs text-slate-900 font-bold">Attendance Register</strong>
@@ -364,6 +364,12 @@ export default function StudentDashboardPage() {
               <CreditCard className="w-5 h-5 text-sky-600 mb-2" />
               <strong className="block text-xs text-slate-900 font-bold">Fees & Razorpay UPI</strong>
               <span className="text-[11px] text-slate-500">Pay dues & view receipts</span>
+            </Link>
+
+            <Link href={targetStudentId ? `/student/documents?studentId=${targetStudentId}` : '/student/documents'} className="p-4 rounded-xl bg-slate-50 border border-slate-200 hover:border-indigo-300 transition-all block">
+              <FileText className="w-5 h-5 text-violet-600 mb-2" />
+              <strong className="block text-xs text-slate-900 font-bold">Document Vault</strong>
+              <span className="text-[11px] text-slate-500">Verified permanent records</span>
             </Link>
           </div>
         </Card>

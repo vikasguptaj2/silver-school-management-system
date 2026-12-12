@@ -192,22 +192,26 @@ export function assertStudentFinanceAccess(
 export async function assertStudentDocumentAccess(
   actor: AuthenticatedActor,
   studentId: string,
-  purpose: MediaPurpose
+  purpose: MediaPurpose,
+  visibility?: { studentVisible?: boolean; guardianVisible?: boolean }
 ): Promise<void> {
-  if (purpose === 'admission_document') {
-    if (hasPermission(actor, 'admissions.manage')) return;
-    if (actor.activeRole === 'student' && actor.studentId === studentId) return;
+  if (purpose === 'admission_document' || purpose === 'student_document') {
+    if (hasAnyPermission(actor, ['admissions.manage', 'students.read', 'students.manage'])) return;
+    if (actor.activeRole === 'student' && actor.studentId === studentId && visibility?.studentVisible !== false) {
+      return;
+    }
     if (
       actor.activeRole === 'guardian' &&
       actor.linkedStudentIds.has(studentId) &&
-      actor.linkedStudentScopes.get(studentId) === 'full'
+      actor.linkedStudentScopes.get(studentId) === 'full' &&
+      visibility?.guardianVisible !== false
     ) {
       return;
     }
   } else if (purpose === 'report_card') {
     if (hasPermission(actor, 'exams.manage')) return;
-    if (actor.activeRole === 'student' && actor.studentId === studentId) return;
-    if (actor.activeRole === 'guardian' && actor.linkedStudentIds.has(studentId)) {
+    if (actor.activeRole === 'student' && actor.studentId === studentId && visibility?.studentVisible !== false) return;
+    if (actor.activeRole === 'guardian' && actor.linkedStudentIds.has(studentId) && visibility?.guardianVisible !== false) {
       const scope = actor.linkedStudentScopes.get(studentId);
       if (scope === 'full' || scope === 'academics_only') return;
     }
@@ -223,8 +227,14 @@ export async function assertStudentDocumentAccess(
   } else {
     // student_photo / certificate / general owner-bound student asset
     if (hasAnyPermission(actor, ['students.manage', 'students.read'])) return;
-    if (actor.activeRole === 'student' && actor.studentId === studentId) return;
-    if (actor.activeRole === 'guardian' && actor.linkedStudentIds.has(studentId)) return;
+    if (actor.activeRole === 'student' && actor.studentId === studentId && visibility?.studentVisible !== false) return;
+    if (
+      actor.activeRole === 'guardian' &&
+      actor.linkedStudentIds.has(studentId) &&
+      visibility?.guardianVisible !== false
+    ) {
+      return;
+    }
     if (purpose === 'student_photo' && (await isTeacherAssignedToStudent(actor, studentId))) return;
   }
 

@@ -271,6 +271,28 @@ async function main() {
     }
     console.log('  PASS: Multi-year lifecycle rollover RPC & archived-session lock verified');
 
+    // 13. Document management tables RLS and anon isolation (Migration 202612130001)
+    const rlsRes = await client.query(
+      `SELECT relname, relrowsecurity
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'public'
+         AND c.relname IN (
+           'document_requirements', 'admission_drafts',
+           'admission_document_versions', 'student_documents'
+         )`
+    );
+    assert(rlsRes.rows.length === 4, 'Document management tables missing from schema');
+    assert(rlsRes.rows.every((r) => r.relrowsecurity === true), 'RLS not enabled on all document management tables');
+
+    await runAs(client, 'anon', null, async (c) => {
+      const draftsErr = await c.query(`SELECT id FROM public.admission_drafts`).catch(() => ({ rows: [] }));
+      assert(draftsErr.rows.length === 0, 'Anon read admission_drafts!');
+      const vaultErr = await c.query(`SELECT id FROM public.student_documents`).catch(() => ({ rows: [] }));
+      assert(vaultErr.rows.length === 0, 'Anon read student_documents!');
+    });
+    console.log('  PASS: Document management RLS & draft/vault anon isolation verified');
+
     console.log('\nAll PostgreSQL SMS 2.0 security & integrity checks passed!');
   } finally {
     client.release();

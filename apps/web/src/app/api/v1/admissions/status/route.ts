@@ -1,5 +1,6 @@
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
+import { camelizeDeepRow } from '@/server/db/pool';
 import { lookupAdmissionStatus } from '@/server/modules/admissions/admissions.service';
 import { enforceSameOriginCsrf, getClientIp, getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
@@ -18,7 +19,7 @@ export async function POST(req: NextRequest) {
       ...body,
       clientIp: getClientIp(req),
     });
-    return jsonOk(result, requestId);
+    return jsonOk(camelizeDeepRow(result as Record<string, unknown>), requestId);
   } catch (err) {
     return toErrorResponse(err, requestId, { operation: 'admissions.lookup_status' });
   }

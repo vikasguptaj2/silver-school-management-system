@@ -12,15 +12,23 @@ declare global {
 
 function loadOptionalSslCa(caInput?: string): string | undefined {
   const candidates: string[] = [];
+  const pushCandidate = (value: string) => {
+    candidates.push(value);
+    if (!path.isAbsolute(value)) {
+      candidates.push(path.resolve(/*turbopackIgnore: true*/ process.cwd(), value));
+      candidates.push(path.resolve(/*turbopackIgnore: true*/ process.cwd(), '../..', value));
+    }
+  };
+
   if (caInput && caInput.trim()) {
     const trimmed = caInput.trim();
     if (trimmed.includes('-----BEGIN CERTIFICATE-----')) {
       return trimmed.replace(/\\n/g, '\n');
     }
-    candidates.push(trimmed);
+    pushCandidate(trimmed);
   }
   if (process.env.PGSSLROOTCERT?.trim()) {
-    candidates.push(process.env.PGSSLROOTCERT.trim());
+    pushCandidate(process.env.PGSSLROOTCERT.trim());
   }
   candidates.push(
     path.resolve(process.cwd(), 'supabase/certs/supabase-ca.crt'),
@@ -38,6 +46,22 @@ function loadOptionalSslCa(caInput?: string): string | undefined {
     }
   }
   return undefined;
+}
+
+export function sanitizeDatabaseConnectionStringForSsl(
+  connectionString: string,
+  sslMode?: 'disable' | 'require' | 'verify-ca' | 'verify-full'
+): string {
+  if (!sslMode || sslMode === 'disable') return connectionString;
+  try {
+    const parsed = new URL(connectionString);
+    if (parsed.searchParams.has('sslmode')) {
+      parsed.searchParams.delete('sslmode');
+    }
+    return parsed.toString();
+  } catch {
+    return connectionString;
+  }
 }
 
 export function resolvePgSslOption(
@@ -60,8 +84,18 @@ export function resolvePgSslOption(
   }
 
   const ca = loadOptionalSslCa(options?.caInput);
+  if ((options?.sslMode === 'verify-full' || options?.sslMode === 'verify-ca') && !ca) {
+    throw new Error(
+      `TLS verification (${options.sslMode}) failed: Supabase Root CA certificate not found. Place prod-ca-2021.crt at supabase/certs/supabase-ca.crt or configure DATABASE_SSL_CA.`
+    );
+  }
+
   // Enforce certificate verification by default for all remote PostgreSQL connections.
   return ca ? { rejectUnauthorized: true, ca } : { rejectUnauthorized: true };
+}
+
+export function hasConfiguredSslCa(caInput?: string): boolean {
+  return Boolean(loadOptionalSslCa(caInput));
 }
 
 export function resolvePoolMaxConnections(configuredMax?: number, nodeEnv?: string): number {
@@ -87,8 +121,9 @@ export function getPool(): Pool {
     sslMode: env.DATABASE_SSL_MODE,
     appEnv: env.APP_ENV,
   });
+  const connectionString = sanitizeDatabaseConnectionStringForSsl(env.DATABASE_URL, env.DATABASE_SSL_MODE);
   const pool = new Pool({
-    connectionString: env.DATABASE_URL,
+    connectionString,
     ...(ssl !== undefined ? { ssl } : {}),
     max: resolvePoolMaxConnections(env.DATABASE_POOL_MAX, env.NODE_ENV),
     idleTimeoutMillis: 30_000,
@@ -112,6 +147,21 @@ export function camelizeRow<T extends Record<string, unknown>>(row: T): Record<s
 
 export function camelizeRows<T extends Record<string, unknown>>(rows: T[]): Record<string, unknown>[] {
   return rows.map((r) => camelizeRow(r));
+}
+
+function camelizeDeepValue(val: unknown): unknown {
+  if (val === null || val === undefined || typeof val !== 'object') return val;
+  if (val instanceof Date) return val;
+  if (Array.isArray(val)) return val.map((item) => camelizeDeepValue(item));
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    out[camelizeKey(k)] = camelizeDeepValue(v);
+  }
+  return out;
+}
+
+export function camelizeDeepRow<T extends Record<string, unknown>>(row: T): Record<string, unknown> {
+  return camelizeDeepValue(row) as Record<string, unknown>;
 }
 
 export async function dbQuery<T extends QueryResultRow = QueryResultRow>(

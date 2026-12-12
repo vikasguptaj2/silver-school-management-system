@@ -2,7 +2,11 @@ import crypto from 'node:crypto';
 import { ERROR_CODES } from '@sdicusasa/shared';
 import { type AuthenticatedActor, generateStrongTempPassword, hashToken, resolveDefaultSchool } from '../../auth/auth.service';
 import { requirePermission } from '../../auth/guards';
-import { assertAuthRuntimeConfigured, isSupabaseAuthConfigured } from '../../config/env';
+import {
+  assertAuthRuntimeConfigured,
+  getServerEnv,
+  isSupabaseAuthConfigured,
+} from '../../config/env';
 import {
   claimIdempotencyKey,
   completeIdempotencyKey,
@@ -12,15 +16,524 @@ import {
   withTransaction,
   writeAuditLog,
 } from '../../db/pool';
+import { buildAdmissionFolderPath } from '../../integrations/cloudinary';
 import { createSupabaseAdminClient } from '../../integrations/supabase';
 import { DomainError } from '../../observability/http';
+import { buildZipArchive } from '../../utils/zip';
 import { extractSessionStartYear, resolveSessionYearCode } from '../academics/session-year';
-import { verifyAdmissionUploadToken } from '../media/media.service';
+import {
+  fetchAuthorizedMediaBufferForActor,
+  hashDraftToken,
+  signAdmissionUploadToken,
+  verifyAdmissionUploadToken,
+  verifyDraftTokenMatch,
+} from '../media/media.service';
 import { generateInitialEnrollmentFeesTx } from '../finance/finance.service';
 import { assertSectionCapacityAvailable } from '../promotion/promotion.service';
 
+export interface DocumentRequirementRule {
+  id?: string;
+  documentType: string;
+  displayLabel: string;
+  description: string | null;
+  isRequired: boolean;
+  isActive: boolean;
+  minClassOrder: number | null;
+  maxClassOrder: number | null;
+  allowedMimeTypes: string[];
+  maxBytes: number;
+  displayOrder: number;
+}
+
+const FALLBACK_ADMISSION_REQUIREMENTS: DocumentRequirementRule[] = [
+  {
+    documentType: 'birth_certificate',
+    displayLabel: 'Birth Certificate',
+    description: 'Official municipality or hospital birth certificate',
+    isRequired: true,
+    isActive: true,
+    minClassOrder: null,
+    maxClassOrder: null,
+    allowedMimeTypes: ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'],
+    maxBytes: 5 * 1024 * 1024,
+    displayOrder: 10,
+  },
+  {
+    documentType: 'student_photo',
+    displayLabel: 'Student Passport Photograph',
+    description: 'Recent clear colour photograph of the applicant',
+    isRequired: true,
+    isActive: true,
+    minClassOrder: null,
+    maxClassOrder: null,
+    allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp'],
+    maxBytes: 3 * 1024 * 1024,
+    displayOrder: 20,
+  },
+  {
+    documentType: 'previous_marksheet',
+    displayLabel: 'Previous Class Marksheet',
+    description: 'Latest report card or marksheet if applicable',
+    isRequired: false,
+    isActive: true,
+    minClassOrder: null,
+    maxClassOrder: null,
+    allowedMimeTypes: ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'],
+    maxBytes: 5 * 1024 * 1024,
+    displayOrder: 30,
+  },
+  {
+    documentType: 'transfer_certificate',
+    displayLabel: 'Transfer Certificate (TC)',
+    description: 'Original TC from previous recognized school',
+    isRequired: false,
+    isActive: true,
+    minClassOrder: null,
+    maxClassOrder: null,
+    allowedMimeTypes: ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'],
+    maxBytes: 5 * 1024 * 1024,
+    displayOrder: 40,
+  },
+  {
+    documentType: 'aadhaar_card',
+    displayLabel: 'Student / Parent Aadhaar Card',
+    description: 'Identity verification document',
+    isRequired: false,
+    isActive: true,
+    minClassOrder: null,
+    maxClassOrder: null,
+    allowedMimeTypes: ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'],
+    maxBytes: 5 * 1024 * 1024,
+    displayOrder: 50,
+  },
+  {
+    documentType: 'supporting_document',
+    displayLabel: 'Other Supporting Document',
+    description: 'Additional school-approved verification record',
+    isRequired: false,
+    isActive: true,
+    minClassOrder: null,
+    maxClassOrder: null,
+    allowedMimeTypes: ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'],
+    maxBytes: 5 * 1024 * 1024,
+    displayOrder: 60,
+  },
+];
+
+async function querySchoolDocumentRequirements(
+  schoolId: string,
+  scope: 'admission' | 'student_vault' = 'admission',
+  queryRunner?: { query: typeof dbQuery }
+): Promise<DocumentRequirementRule[]> {
+  const exec = queryRunner ? queryRunner.query.bind(queryRunner) : dbQuery;
+  const res = await exec<{
+    id: string;
+    document_type: string;
+    display_label: string;
+    description: string | null;
+    is_required: boolean;
+    is_active: boolean;
+    min_class_order: number | null;
+    max_class_order: number | null;
+    allowed_mime_types: string[] | null;
+    max_bytes: number | string;
+    display_order: number;
+  }>(
+    `SELECT id, document_type, display_label, description, is_required, is_active,
+            min_class_order, max_class_order, allowed_mime_types, max_bytes, display_order
+     FROM public.document_requirements
+     WHERE school_id = $1 AND scope = $2
+     ORDER BY display_order ASC, document_type ASC`,
+    [schoolId, scope]
+  );
+
+  if (res.rows.length === 0 && scope === 'admission') {
+    return FALLBACK_ADMISSION_REQUIREMENTS;
+  }
+
+  return res.rows.map((r) => ({
+    id: r.id,
+    documentType: r.document_type,
+    displayLabel: r.display_label,
+    description: r.description,
+    isRequired: Boolean(r.is_required),
+    isActive: Boolean(r.is_active),
+    minClassOrder: r.min_class_order,
+    maxClassOrder: r.max_class_order,
+    allowedMimeTypes: Array.isArray(r.allowed_mime_types)
+      ? r.allowed_mime_types
+      : ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'],
+    maxBytes: Number(r.max_bytes || 5 * 1024 * 1024),
+    displayOrder: Number(r.display_order || 100),
+  }));
+}
+
+function getRequiredDocumentRulesForClass(
+  rules: DocumentRequirementRule[],
+  classOrder: number | null
+): DocumentRequirementRule[] {
+  return rules.filter((r) => {
+    if (!r.isActive || !r.isRequired) return false;
+    if (classOrder !== null) {
+      if (r.minClassOrder !== null && classOrder < r.minClassOrder) return false;
+      if (r.maxClassOrder !== null && classOrder > r.maxClassOrder) return false;
+    }
+    return true;
+  });
+}
+
+export async function listDocumentRequirements(params: {
+  schoolCode?: string;
+  schoolId?: string;
+  scope?: 'admission' | 'student_vault';
+  includeInactive?: boolean;
+}) {
+  const schoolId = params.schoolId || (await resolveDefaultSchool(params.schoolCode)).id;
+  const all = await querySchoolDocumentRequirements(schoolId, params.scope ?? 'admission');
+  return params.includeInactive ? all : all.filter((r) => r.isActive);
+}
+
+export async function updateDocumentRequirements(params: {
+  actor: AuthenticatedActor;
+  scope: 'admission' | 'student_vault';
+  requirements: Array<{
+    documentType: string;
+    displayLabel: string;
+    description?: string | null;
+    isRequired: boolean;
+    isActive: boolean;
+    maxBytes?: number;
+    displayOrder?: number;
+  }>;
+  requestId: string;
+}) {
+  requirePermission(params.actor, 'admissions.manage');
+  return withTransaction(async (client) => {
+    for (const [index, item] of params.requirements.entries()) {
+      await client.query(
+        `INSERT INTO public.document_requirements (
+           school_id, scope, document_type, display_label, description,
+           is_required, is_active, max_bytes, display_order, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+         ON CONFLICT (school_id, scope, document_type)
+         DO UPDATE SET
+           display_label = EXCLUDED.display_label,
+           description = EXCLUDED.description,
+           is_required = EXCLUDED.is_required,
+           is_active = EXCLUDED.is_active,
+           max_bytes = EXCLUDED.max_bytes,
+           display_order = EXCLUDED.display_order,
+           updated_at = now()`,
+        [
+          params.actor.schoolId,
+          params.scope,
+          item.documentType.trim().toLowerCase(),
+          item.displayLabel.trim(),
+          item.description?.trim() || null,
+          item.isRequired,
+          item.isActive,
+          item.maxBytes ?? 5 * 1024 * 1024,
+          item.displayOrder ?? (index + 1) * 10,
+        ]
+      );
+    }
+
+    await writeAuditLog(client, {
+      schoolId: params.actor.schoolId,
+      actorId: params.actor.userId,
+      actorRole: params.actor.activeRole,
+      operation: 'document_requirements.update',
+      resourceType: 'document_requirements',
+      resourceId: params.scope,
+      requestId: params.requestId,
+      changes: { count: params.requirements.length, scope: params.scope },
+    });
+
+    return querySchoolDocumentRequirements(params.actor.schoolId, params.scope, client);
+  });
+}
+
+export async function createAdmissionDraft(params: {
+  schoolCode?: string;
+  academicSessionId?: string;
+  academicSession?: string;
+  clientIp: string;
+  requestId: string;
+}) {
+  const school = await resolveDefaultSchool(params.schoolCode);
+  await enforceRateLimit(`admission:draft:${school.id}:${params.clientIp}`, 20, 900);
+
+  const ttlDays = getServerEnv().ADMISSION_DRAFT_TTL_DAYS;
+  const rawToken = crypto.randomBytes(24).toString('base64url');
+  const tokenHash = hashDraftToken(rawToken);
+  const expiresAt = new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000);
+
+  return withTransaction(async (client) => {
+    const sessRes = await client.query<{ id: string; name: string }>(
+      params.academicSessionId
+        ? `SELECT id, name FROM public.academic_sessions WHERE school_id = $1 AND id = $2 AND status IN ('active', 'draft') LIMIT 1`
+        : params.academicSession
+          ? `SELECT id, name FROM public.academic_sessions WHERE school_id = $1 AND name = $2 AND status IN ('active', 'draft') LIMIT 1`
+          : `SELECT id, name FROM public.academic_sessions WHERE school_id = $1 AND is_default = true LIMIT 1`,
+      params.academicSessionId
+        ? [school.id, params.academicSessionId]
+        : params.academicSession
+          ? [school.id, params.academicSession]
+          : [school.id]
+    );
+    const session = sessRes.rows[0];
+    if (!session) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: 'Target academic session is not accepting draft applications.',
+        httpStatus: 400,
+      });
+    }
+
+    const appYear = extractSessionStartYear(session.name);
+    const appNoRes = await client.query<{ app_no: string }>(
+      `SELECT public.app_next_sequence_number($1, 'admission', $2) AS app_no`,
+      [school.id, `APP-${appYear}-`]
+    );
+    const applicationNumber = appNoRes.rows[0]!.app_no;
+    const folderPath = buildAdmissionFolderPath({
+      schoolCode: school.code,
+      academicSession: session.name,
+      applicationReference: applicationNumber,
+    });
+
+    const insertRes = await client.query<{ id: string; expires_at: Date }>(
+      `INSERT INTO public.admission_drafts (
+         school_id, academic_session_id, application_number, draft_token_hash,
+         folder_path, form_snapshot_json, current_step, status, expires_at
+       ) VALUES ($1, $2, $3, $4, $5, '{}'::jsonb, 1, 'active', $6)
+       RETURNING id, expires_at`,
+      [school.id, session.id, applicationNumber, tokenHash, folderPath, expiresAt]
+    );
+
+    const reqs = await querySchoolDocumentRequirements(school.id, 'admission', client);
+    return {
+      draftId: insertRes.rows[0]!.id,
+      draftToken: rawToken,
+      applicationNumber,
+      academicSessionId: session.id,
+      academicSession: session.name,
+      folderPath,
+      expiresAt: insertRes.rows[0]!.expires_at,
+      currentStep: 1,
+      formSnapshot: {},
+      documents: [],
+      documentRequirements: reqs.filter((r) => r.isActive),
+    };
+  });
+}
+
+async function loadDraftUploadedDocuments(params: {
+  schoolId: string;
+  draftId: string;
+  academicSessionId: string;
+}) {
+  const docsRes = await dbQuery<{
+    id: string;
+    public_id: string;
+    document_type: string | null;
+    resource_type: string;
+    format: string | null;
+    bytes: number | null;
+    created_at: Date;
+    file_name: string | null;
+  }>(
+    `SELECT id, public_id, document_type, resource_type, format, bytes, created_at,
+            metadata->>'originalFileName' AS file_name
+     FROM public.media_assets
+     WHERE school_id = $1
+       AND application_draft_id = $2
+       AND status = 'verified'
+     ORDER BY created_at ASC`,
+    [params.schoolId, params.draftId]
+  );
+
+  // Keep latest upload per specific category alongside any multiple supporting_document uploads
+  const byKey = new Map<string, (typeof docsRes.rows)[number]>();
+  for (const row of docsRes.rows) {
+    const docType = row.document_type || 'supporting_document';
+    const mapKey = docType === 'supporting_document' ? `supporting:${row.id}` : docType;
+    byKey.set(mapKey, row);
+  }
+
+  return Array.from(byKey.values()).map((row) => {
+    const documentType = row.document_type || 'supporting_document';
+    const uploadToken = signAdmissionUploadToken({
+      assetId: row.id,
+      schoolId: params.schoolId,
+      publicId: row.public_id,
+      documentType,
+      draftId: params.draftId,
+      academicSessionId: params.academicSessionId,
+      ttlSeconds: 3600,
+    });
+    return {
+      mediaAssetId: row.id,
+      documentType,
+      fileName: row.file_name || `${documentType}.${row.format || 'bin'}`,
+      resourceType: row.resource_type,
+      format: row.format,
+      bytes: row.bytes ? Number(row.bytes) : null,
+      uploadedAt: row.created_at,
+      uploadToken,
+    };
+  });
+}
+
+export async function getAdmissionDraft(params: {
+  draftId: string;
+  draftToken: string;
+  schoolCode?: string;
+}) {
+  const school = await resolveDefaultSchool(params.schoolCode);
+  const res = await dbQuery<{
+    id: string;
+    school_id: string;
+    academic_session_id: string;
+    session_name: string;
+    application_number: string;
+    draft_token_hash: string;
+    folder_path: string;
+    form_snapshot_json: Record<string, unknown>;
+    current_step: number;
+    status: string;
+    submitted_admission_id: string | null;
+    expires_at: Date;
+  }>(
+    `SELECT d.id, d.school_id, d.academic_session_id, s.name AS session_name,
+            d.application_number, d.draft_token_hash, d.folder_path,
+            d.form_snapshot_json, d.current_step, d.status, d.submitted_admission_id, d.expires_at
+     FROM public.admission_drafts d
+     JOIN public.academic_sessions s ON s.id = d.academic_session_id
+     WHERE d.id = $1 AND d.school_id = $2
+     LIMIT 1`,
+    [params.draftId, school.id]
+  );
+
+  const draft = res.rows[0];
+  if (!draft || !verifyDraftTokenMatch(params.draftToken, draft.draft_token_hash)) {
+    throw new DomainError({
+      code: ERROR_CODES.ACCESS_DENIED,
+      message: 'Draft authorization is invalid or could not be verified.',
+      httpStatus: 403,
+    });
+  }
+
+  if (draft.status !== 'active' || new Date(draft.expires_at).getTime() <= Date.now()) {
+    if (draft.status === 'active') {
+      await dbQuery(`UPDATE public.admission_drafts SET status = 'expired', updated_at = now() WHERE id = $1`, [
+        draft.id,
+      ]).catch(() => undefined);
+    }
+    throw new DomainError({
+      code: ERROR_CODES.SESSION_EXPIRED,
+      message: 'This admission draft has expired or was already submitted.',
+      httpStatus: 401,
+    });
+  }
+
+  const [documents, reqs] = await Promise.all([
+    loadDraftUploadedDocuments({
+      schoolId: school.id,
+      draftId: draft.id,
+      academicSessionId: draft.academic_session_id,
+    }),
+    querySchoolDocumentRequirements(school.id, 'admission'),
+  ]);
+
+  return {
+    draftId: draft.id,
+    applicationNumber: draft.application_number,
+    academicSessionId: draft.academic_session_id,
+    academicSession: draft.session_name,
+    folderPath: draft.folder_path,
+    currentStep: draft.current_step,
+    expiresAt: draft.expires_at,
+    formSnapshot: draft.form_snapshot_json || {},
+    documents,
+    documentRequirements: reqs.filter((r) => r.isActive),
+  };
+}
+
+export async function updateAdmissionDraft(params: {
+  draftId: string;
+  draftToken: string;
+  schoolCode?: string;
+  currentStep?: number;
+  formSnapshot?: Record<string, unknown>;
+}) {
+  const school = await resolveDefaultSchool(params.schoolCode);
+  return withTransaction(async (client) => {
+    const res = await client.query<{
+      id: string;
+      draft_token_hash: string;
+      status: string;
+      expires_at: Date;
+      form_snapshot_json: Record<string, unknown>;
+      current_step: number;
+    }>(
+      `SELECT id, draft_token_hash, status, expires_at, form_snapshot_json, current_step
+       FROM public.admission_drafts
+       WHERE id = $1 AND school_id = $2
+       FOR UPDATE`,
+      [params.draftId, school.id]
+    );
+    const draft = res.rows[0];
+    if (!draft || !verifyDraftTokenMatch(params.draftToken, draft.draft_token_hash)) {
+      throw new DomainError({
+        code: ERROR_CODES.ACCESS_DENIED,
+        message: 'Draft authorization is invalid.',
+        httpStatus: 403,
+      });
+    }
+    if (draft.status !== 'active' || new Date(draft.expires_at).getTime() <= Date.now()) {
+      throw new DomainError({
+        code: ERROR_CODES.SESSION_EXPIRED,
+        message: 'Admission draft has expired or was already submitted.',
+        httpStatus: 401,
+      });
+    }
+
+    const sanitizedSnapshot = {
+      ...(draft.form_snapshot_json || {}),
+      ...(params.formSnapshot || {}),
+    };
+    delete sanitizedSnapshot.aadhaarNumber;
+
+    const upd = await client.query<{ current_step: number; last_activity_at: Date }>(
+      `UPDATE public.admission_drafts
+       SET current_step = COALESCE($2, current_step),
+           form_snapshot_json = $3::jsonb,
+           last_activity_at = now(),
+           updated_at = now()
+       WHERE id = $1
+       RETURNING current_step, last_activity_at`,
+      [draft.id, params.currentStep ?? null, JSON.stringify(sanitizedSnapshot)]
+    );
+
+    return {
+      draftId: draft.id,
+      currentStep: upd.rows[0]!.current_step,
+      lastActivityAt: upd.rows[0]!.last_activity_at,
+    };
+  });
+}
+
+export interface AdmissionDocSubmissionItem {
+  mediaAssetId: string;
+  documentType: string;
+  uploadToken: string;
+}
+
 export interface SubmitAdmissionParams {
   schoolCode?: string;
+  draftId?: string;
+  draftToken?: string;
   academicSession?: string;
   applyingForClass: string;
   stream?: string;
@@ -49,6 +562,7 @@ export interface SubmitAdmissionParams {
   previousBoard?: string;
   transferCertificateNumber?: string;
   notes?: string;
+  documents?: AdmissionDocSubmissionItem[];
   documentAssetIds?: string[];
   documentUploadTokens?: Record<string, string>;
   clientIp: string;
@@ -62,13 +576,109 @@ export async function submitPublicAdmission(params: SubmitAdmissionParams) {
   const trackingToken = crypto.randomBytes(24).toString('base64url');
   const tokenHash = hashToken(trackingToken);
 
+  // Normalize submitted document descriptors without silently flattening document types
+  const normalizedDocs: Array<{ mediaAssetId: string; documentType?: string; uploadToken?: string }> = [];
+  const seenAssetIds = new Set<string>();
+  if (Array.isArray(params.documents) && params.documents.length > 0) {
+    for (const item of params.documents) {
+      if (seenAssetIds.has(item.mediaAssetId)) continue;
+      seenAssetIds.add(item.mediaAssetId);
+      normalizedDocs.push({
+        mediaAssetId: item.mediaAssetId,
+        documentType: item.documentType.trim().toLowerCase(),
+        uploadToken: item.uploadToken,
+      });
+    }
+  } else if (Array.isArray(params.documentAssetIds) && params.documentAssetIds.length > 0) {
+    for (const assetId of params.documentAssetIds) {
+      if (seenAssetIds.has(assetId)) continue;
+      seenAssetIds.add(assetId);
+      normalizedDocs.push({
+        mediaAssetId: assetId,
+        uploadToken: params.documentUploadTokens?.[assetId],
+      });
+    }
+  }
+
   const result = await withTransaction(async (client) => {
-    const sessRes = await client.query<{ id: string; name: string }>(
-      params.academicSession
-        ? `SELECT id, name FROM public.academic_sessions WHERE school_id = $1 AND name = $2 AND status IN ('active', 'draft') LIMIT 1`
-        : `SELECT id, name FROM public.academic_sessions WHERE school_id = $1 AND is_default = true LIMIT 1`,
-      params.academicSession ? [school.id, params.academicSession] : [school.id]
-    );
+    let lockedDraft: {
+      id: string;
+      academic_session_id: string;
+      session_name: string;
+      application_number: string;
+      folder_path: string;
+    } | null = null;
+
+    if (params.draftId) {
+      const draftRes = await client.query<{
+        id: string;
+        academic_session_id: string;
+        session_name: string;
+        application_number: string;
+        draft_token_hash: string;
+        folder_path: string;
+        status: string;
+        submitted_admission_id: string | null;
+        expires_at: Date;
+      }>(
+        `SELECT d.id, d.academic_session_id, s.name AS session_name, d.application_number,
+                d.draft_token_hash, d.folder_path, d.status, d.submitted_admission_id, d.expires_at
+         FROM public.admission_drafts d
+         JOIN public.academic_sessions s ON s.id = d.academic_session_id
+         WHERE d.id = $1 AND d.school_id = $2
+         FOR UPDATE OF d`,
+        [params.draftId, school.id]
+      );
+      const draft = draftRes.rows[0];
+      if (!draft || !verifyDraftTokenMatch(params.draftToken, draft.draft_token_hash)) {
+        throw new DomainError({
+          code: ERROR_CODES.ACCESS_DENIED,
+          message: 'Application draft authorization token is missing or invalid.',
+          httpStatus: 403,
+        });
+      }
+      if (draft.status !== 'active' || draft.submitted_admission_id) {
+        throw new DomainError({
+          code: ERROR_CODES.VERSION_CONFLICT,
+          message: 'This application draft has already been submitted or closed.',
+          httpStatus: 409,
+        });
+      }
+      if (new Date(draft.expires_at).getTime() <= Date.now()) {
+        await client.query(`UPDATE public.admission_drafts SET status = 'expired', updated_at = now() WHERE id = $1`, [
+          draft.id,
+        ]);
+        throw new DomainError({
+          code: ERROR_CODES.SESSION_EXPIRED,
+          message: 'Your admission draft has expired. Please start a fresh draft.',
+          httpStatus: 401,
+        });
+      }
+      lockedDraft = {
+        id: draft.id,
+        academic_session_id: draft.academic_session_id,
+        session_name: draft.session_name,
+        application_number: draft.application_number,
+        folder_path: draft.folder_path,
+      };
+    }
+
+    if (normalizedDocs.length > 0 && !lockedDraft) {
+      throw new DomainError({
+        code: ERROR_CODES.ACCESS_DENIED,
+        message: 'Uploaded documents require an authorized server application draft.',
+        httpStatus: 403,
+      });
+    }
+
+    const sessRes = lockedDraft
+      ? { rows: [{ id: lockedDraft.academic_session_id, name: lockedDraft.session_name }] }
+      : await client.query<{ id: string; name: string }>(
+          params.academicSession
+            ? `SELECT id, name FROM public.academic_sessions WHERE school_id = $1 AND name = $2 AND status IN ('active', 'draft') LIMIT 1`
+            : `SELECT id, name FROM public.academic_sessions WHERE school_id = $1 AND is_default = true LIMIT 1`,
+          params.academicSession ? [school.id, params.academicSession] : [school.id]
+        );
     const session = sessRes.rows[0];
     if (!session) {
       throw new DomainError({
@@ -78,8 +688,8 @@ export async function submitPublicAdmission(params: SubmitAdmissionParams) {
       });
     }
 
-    const offRes = await client.query<{ id: string }>(
-      `SELECT co.id
+    const offRes = await client.query<{ id: string; class_order: number | null }>(
+      `SELECT co.id, c.display_order AS class_order
        FROM public.class_offerings co
        JOIN public.classes c ON c.id = co.class_id
        LEFT JOIN public.streams st ON st.id = co.stream_id
@@ -96,17 +706,124 @@ export async function submitPublicAdmission(params: SubmitAdmissionParams) {
        LIMIT 1`,
       [school.id, session.id, params.applyingForClass, params.stream ?? null]
     );
+    const targetClassOrder = offRes.rows[0]?.class_order ?? null;
 
-    const appYear = extractSessionStartYear(session.name);
-    const appNoRes = await client.query<{ app_no: string }>(
-      `SELECT public.app_next_sequence_number($1, 'admission', $2) AS app_no`,
-      [school.id, `APP-${appYear}-`]
-    );
-    const applicationNumber = appNoRes.rows[0]!.app_no;
+    // Validate all attached assets & tokens first before creating permanent admission record
+    const rules = await querySchoolDocumentRequirements(school.id, 'admission', client);
+    const ruleByType = new Map(rules.map((r) => [r.documentType, r]));
+    const requiredRules = getRequiredDocumentRulesForClass(rules, targetClassOrder);
+
+    const verifiedAttachments: Array<{
+      assetId: string;
+      documentType: string;
+      isRequired: boolean;
+    }> = [];
+    const attachedTypes = new Set<string>();
+
+    for (const docInput of normalizedDocs) {
+      const assetCheck = await client.query<{
+        id: string;
+        school_id: string;
+        public_id: string;
+        document_type: string | null;
+        application_draft_id: string | null;
+      }>(
+        `SELECT m.id, m.school_id, m.public_id, m.document_type, m.application_draft_id
+         FROM public.media_assets m
+         WHERE m.id = $1
+           AND m.school_id = $2
+           AND m.purpose = 'admission_document'
+           AND m.status = 'verified'
+           AND NOT EXISTS (
+             SELECT 1 FROM public.admission_documents ad WHERE ad.media_asset_id = m.id
+           )
+         FOR UPDATE OF m
+         LIMIT 1`,
+        [docInput.mediaAssetId, school.id]
+      );
+      const verifiedAsset = assetCheck.rows[0];
+      if (!verifiedAsset) {
+        throw new DomainError({
+          code: ERROR_CODES.UPLOAD_REJECTED,
+          message: 'One or more admission documents could not be verified or were already attached.',
+          httpStatus: 422,
+        });
+      }
+
+      if (lockedDraft && verifiedAsset.application_draft_id !== lockedDraft.id) {
+        throw new DomainError({
+          code: ERROR_CODES.ACCESS_DENIED,
+          message: 'Cross-application document attachment rejected: asset does not belong to this draft.',
+          httpStatus: 403,
+        });
+      }
+
+      const resolvedDocType = (docInput.documentType || verifiedAsset.document_type || '').trim().toLowerCase();
+      if (!resolvedDocType) {
+        throw new DomainError({
+          code: ERROR_CODES.VALIDATION_FAILED,
+          message: 'Document type metadata is required for every attached admission file.',
+          httpStatus: 422,
+        });
+      }
+      if (verifiedAsset.document_type && verifiedAsset.document_type !== resolvedDocType) {
+        throw new DomainError({
+          code: ERROR_CODES.UPLOAD_REJECTED,
+          message: `Document type mismatch (${resolvedDocType} vs signed ${verifiedAsset.document_type}).`,
+          httpStatus: 422,
+        });
+      }
+
+      // Never allow attachment when the signed upload authorization token is omitted or mismatched
+      verifyAdmissionUploadToken(docInput.uploadToken, {
+        assetId: verifiedAsset.id,
+        schoolId: verifiedAsset.school_id,
+        publicId: verifiedAsset.public_id,
+        documentType: resolvedDocType,
+        draftId: verifiedAsset.application_draft_id ?? lockedDraft?.id ?? null,
+        academicSessionId: session.id,
+      });
+
+      attachedTypes.add(resolvedDocType);
+      const matchedRule = ruleByType.get(resolvedDocType);
+      verifiedAttachments.push({
+        assetId: verifiedAsset.id,
+        documentType: resolvedDocType,
+        isRequired: matchedRule ? matchedRule.isRequired : false,
+      });
+    }
+
+    const missingRequired = requiredRules.filter((r) => !attachedTypes.has(r.documentType));
+    if (missingRequired.length > 0) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: `Missing required admission document(s): ${missingRequired.map((r) => r.displayLabel).join(', ')}.`,
+        httpStatus: 422,
+      });
+    }
+
+    let applicationNumber = lockedDraft?.application_number;
+    if (!applicationNumber) {
+      const appYear = extractSessionStartYear(session.name);
+      const appNoRes = await client.query<{ app_no: string }>(
+        `SELECT public.app_next_sequence_number($1, 'admission', $2) AS app_no`,
+        [school.id, `APP-${appYear}-`]
+      );
+      applicationNumber = appNoRes.rows[0]!.app_no;
+    }
+
+    const folderPath =
+      lockedDraft?.folder_path ||
+      buildAdmissionFolderPath({
+        schoolCode: school.code,
+        academicSession: session.name,
+        applicationReference: applicationNumber,
+      });
 
     const admRes = await client.query<{ id: string; created_at: Date }>(
       `INSERT INTO public.admissions (
-         school_id, application_number, status_lookup_token_hash, academic_session_id, class_offering_id,
+         school_id, application_number, draft_id, folder_path, status_lookup_token_hash,
+         academic_session_id, class_offering_id,
          applying_for_class, stream, student_first_name, student_middle_name, student_last_name,
          date_of_birth, gender, nationality, blood_group, parent_name, parent_relationship,
          email, phone, alternate_phone, occupation, emergency_contact,
@@ -114,13 +831,15 @@ export async function submitPublicAdmission(params: SubmitAdmissionParams) {
          previous_school, previous_class, previous_class_marks, previous_board,
          transfer_certificate_number, notes, status
        ) VALUES (
-         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-         $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
-         $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, 'received'
+         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+         $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
+         $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, 'received'
        ) RETURNING id, created_at`,
       [
         school.id,
         applicationNumber,
+        lockedDraft?.id ?? null,
+        folderPath,
         tokenHash,
         session.id,
         offRes.rows[0]?.id ?? null,
@@ -155,49 +874,37 @@ export async function submitPublicAdmission(params: SubmitAdmissionParams) {
     );
     const admissionId = admRes.rows[0]!.id;
 
-    // Attach only verified, unlinked uploaded admission documents (MEDIA-04)
-    if (params.documentAssetIds && params.documentAssetIds.length > 0) {
-      const seenAssetIds = new Set<string>();
-      for (const assetId of params.documentAssetIds) {
-        if (seenAssetIds.has(assetId)) continue;
-        seenAssetIds.add(assetId);
+    for (const docItem of verifiedAttachments) {
+      const insertedDoc = await client.query<{ id: string }>(
+        `INSERT INTO public.admission_documents (
+           school_id, admission_id, media_asset_id, document_type, verification_status,
+           current_version_number, is_required
+         ) VALUES ($1, $2, $3, $4, 'pending', 1, $5)
+         RETURNING id`,
+        [school.id, admissionId, docItem.assetId, docItem.documentType, docItem.isRequired]
+      );
+      await client.query(
+        `INSERT INTO public.admission_document_versions (
+           school_id, admission_document_id, version_number, media_asset_id,
+           document_type, verification_status, uploaded_by_context, is_active
+         ) VALUES ($1, $2, 1, $3, $4, 'pending', 'applicant', true)`,
+        [school.id, insertedDoc.rows[0]!.id, docItem.assetId, docItem.documentType]
+      );
+      await client.query(
+        `UPDATE public.media_assets
+         SET owner_type = 'admission', owner_id = $2, updated_at = now()
+         WHERE id = $1`,
+        [docItem.assetId, admissionId]
+      );
+    }
 
-        const assetCheck = await client.query<{ id: string; school_id: string; public_id: string }>(
-          `SELECT m.id, m.school_id, m.public_id
-           FROM public.media_assets m
-           WHERE m.id = $1
-             AND m.school_id = $2
-             AND m.purpose = 'admission_document'
-             AND m.status = 'verified'
-             AND NOT EXISTS (
-               SELECT 1 FROM public.admission_documents ad WHERE ad.media_asset_id = m.id
-             )
-           FOR UPDATE OF m
-           LIMIT 1`,
-          [assetId, school.id]
-        );
-        const verifiedAsset = assetCheck.rows[0];
-        if (!verifiedAsset) {
-          throw new DomainError({
-            code: ERROR_CODES.UPLOAD_REJECTED,
-            message: 'One or more admission documents could not be verified or were already attached.',
-            httpStatus: 422,
-          });
-        }
-        const docToken = params.documentUploadTokens?.[assetId];
-        if (docToken) {
-          verifyAdmissionUploadToken(docToken, {
-            assetId: verifiedAsset.id,
-            schoolId: verifiedAsset.school_id,
-            publicId: verifiedAsset.public_id,
-          });
-        }
-        await client.query(
-          `INSERT INTO public.admission_documents (school_id, admission_id, media_asset_id, document_type)
-           VALUES ($1, $2, $3, 'supporting_document')`,
-          [school.id, admissionId, assetId]
-        );
-      }
+    if (lockedDraft) {
+      await client.query(
+        `UPDATE public.admission_drafts
+         SET status = 'submitted', submitted_admission_id = $2, updated_at = now()
+         WHERE id = $1`,
+        [lockedDraft.id, admissionId]
+      );
     }
 
     await client.query(
@@ -212,7 +919,11 @@ export async function submitPublicAdmission(params: SubmitAdmissionParams) {
       resourceType: 'admission',
       resourceId: admissionId,
       requestId: params.requestId,
-      changes: { applicationNumber },
+      changes: {
+        applicationNumber,
+        draftId: lockedDraft?.id ?? null,
+        documentTypes: verifiedAttachments.map((d) => d.documentType),
+      },
     });
 
     await enqueueOutboxEvent(client, {
@@ -225,6 +936,7 @@ export async function submitPublicAdmission(params: SubmitAdmissionParams) {
     return {
       id: admissionId,
       applicationNumber,
+      folderPath,
       trackingToken,
       status: 'received',
       createdAt: admRes.rows[0]!.created_at,
@@ -245,13 +957,18 @@ export async function lookupAdmissionStatus(params: {
 
   const tokenHash = hashToken(params.trackingToken.trim());
   const res = await dbQuery<{
+    id: string;
     application_number: string;
     applying_for_class: string;
+    student_first_name: string;
+    student_last_name: string;
     status: string;
     admin_remarks: string | null;
     updated_at: Date;
+    academic_session_id: string;
   }>(
-    `SELECT application_number, applying_for_class, status, admin_remarks, updated_at
+    `SELECT id, application_number, applying_for_class, student_first_name, student_last_name,
+            status, admin_remarks, updated_at, academic_session_id
      FROM public.admissions
      WHERE school_id = $1 AND application_number = $2 AND status_lookup_token_hash = $3
      LIMIT 1`,
@@ -267,7 +984,251 @@ export async function lookupAdmissionStatus(params: {
     });
   }
 
-  return row;
+  const docsRes = await dbQuery<{
+    id: string;
+    media_asset_id: string;
+    document_type: string;
+    verification_status: string;
+    reviewer_remarks: string | null;
+    remarks: string | null;
+    current_version_number: number;
+    is_required: boolean;
+    format: string | null;
+    file_name: string | null;
+  }>(
+    `SELECT ad.id, ad.media_asset_id, ad.document_type, ad.verification_status,
+            ad.reviewer_remarks, ad.remarks, ad.current_version_number, ad.is_required,
+            ma.format, COALESCE(ma.metadata->>'originalFileName', ad.document_type || '.' || COALESCE(ma.format, 'bin')) AS file_name
+     FROM public.admission_documents ad
+     JOIN public.media_assets ma ON ma.id = ad.media_asset_id
+     WHERE ad.school_id = $1 AND ad.admission_id = $2
+     ORDER BY ad.created_at ASC`,
+    [school.id, row.id]
+  );
+
+  const rules = await querySchoolDocumentRequirements(school.id, 'admission');
+
+  return {
+    application_number: row.application_number,
+    applying_for_class: row.applying_for_class,
+    student_first_name: row.student_first_name,
+    student_last_name: row.student_last_name,
+    status: row.status,
+    admin_remarks: row.admin_remarks,
+    updated_at: row.updated_at,
+    documents: docsRes.rows,
+    document_requirements: rules.filter((r) => r.isActive),
+  };
+}
+
+export async function resubmitAdmissionDocuments(params: {
+  schoolCode?: string;
+  applicationNumber: string;
+  trackingToken: string;
+  documents: AdmissionDocSubmissionItem[];
+  applicantRemarks?: string;
+  clientIp: string;
+  requestId: string;
+}) {
+  const school = await resolveDefaultSchool(params.schoolCode);
+  await enforceRateLimit(`admission:resubmit:${school.id}:${params.clientIp}`, 12, 900);
+
+  const tokenHash = hashToken(params.trackingToken.trim());
+
+  return withTransaction(async (client) => {
+    const admRes = await client.query<{
+      id: string;
+      application_number: string;
+      academic_session_id: string;
+      draft_id: string | null;
+      status: string;
+    }>(
+      `SELECT id, application_number, academic_session_id, draft_id, status
+       FROM public.admissions
+       WHERE school_id = $1 AND application_number = $2 AND status_lookup_token_hash = $3
+       FOR UPDATE`,
+      [school.id, params.applicationNumber.trim(), tokenHash]
+    );
+    const adm = admRes.rows[0];
+    if (!adm) {
+      throw new DomainError({
+        code: ERROR_CODES.ACCESS_DENIED,
+        message: 'Application reference or tracking token could not be verified.',
+        httpStatus: 403,
+      });
+    }
+    if (!['received', 'under_review', 'correction_requested'].includes(adm.status)) {
+      throw new DomainError({
+        code: ERROR_CODES.VERSION_CONFLICT,
+        message: `Document updates are disabled because this application is '${adm.status}'.`,
+        httpStatus: 409,
+      });
+    }
+
+    const updatedDocTypes: string[] = [];
+    for (const item of params.documents) {
+      const normalizedType = item.documentType.trim().toLowerCase();
+      const assetCheck = await client.query<{
+        id: string;
+        school_id: string;
+        public_id: string;
+        document_type: string | null;
+        owner_type: string | null;
+        owner_id: string | null;
+        application_draft_id: string | null;
+      }>(
+        `SELECT m.id, m.school_id, m.public_id, m.document_type, m.owner_type, m.owner_id, m.application_draft_id
+         FROM public.media_assets m
+         WHERE m.id = $1
+           AND m.school_id = $2
+           AND m.purpose = 'admission_document'
+           AND m.status = 'verified'
+           AND NOT EXISTS (SELECT 1 FROM public.admission_documents ad WHERE ad.media_asset_id = m.id)
+           AND NOT EXISTS (SELECT 1 FROM public.admission_document_versions adv WHERE adv.media_asset_id = m.id)
+         FOR UPDATE OF m
+         LIMIT 1`,
+        [item.mediaAssetId, school.id]
+      );
+      const asset = assetCheck.rows[0];
+      if (!asset) {
+        throw new DomainError({
+          code: ERROR_CODES.UPLOAD_REJECTED,
+          message: 'Replacement document could not be verified or was already attached.',
+          httpStatus: 422,
+        });
+      }
+      if (
+        (asset.owner_type === 'admission' && asset.owner_id !== adm.id) ||
+        (asset.owner_type === 'admission_draft' && asset.owner_id !== adm.draft_id)
+      ) {
+        throw new DomainError({
+          code: ERROR_CODES.ACCESS_DENIED,
+          message: 'Cross-application replacement rejected.',
+          httpStatus: 403,
+        });
+      }
+      if (asset.document_type && asset.document_type !== normalizedType) {
+        throw new DomainError({
+          code: ERROR_CODES.UPLOAD_REJECTED,
+          message: `Document category mismatch (${normalizedType} vs ${asset.document_type}).`,
+          httpStatus: 422,
+        });
+      }
+
+      verifyAdmissionUploadToken(item.uploadToken, {
+        assetId: asset.id,
+        schoolId: school.id,
+        publicId: asset.public_id,
+        documentType: normalizedType,
+        draftId: asset.application_draft_id ?? adm.draft_id ?? null,
+        academicSessionId: adm.academic_session_id,
+      });
+
+      const existingDocRes =
+        normalizedType === 'supporting_document'
+          ? { rows: [] }
+          : await client.query<{ id: string; current_version_number: number }>(
+              `SELECT id, current_version_number
+               FROM public.admission_documents
+               WHERE admission_id = $1 AND school_id = $2 AND document_type = $3
+               FOR UPDATE
+               LIMIT 1`,
+              [adm.id, school.id, normalizedType]
+            );
+
+      const existingDoc = existingDocRes.rows[0];
+      if (existingDoc) {
+        const nextVersion = existingDoc.current_version_number + 1;
+        const newVerRes = await client.query<{ id: string }>(
+          `INSERT INTO public.admission_document_versions (
+             school_id, admission_document_id, version_number, media_asset_id,
+             document_type, verification_status, uploaded_by_context, is_active
+           ) VALUES ($1, $2, $3, $4, $5, 'pending', 'applicant_correction', true)
+           RETURNING id`,
+          [school.id, existingDoc.id, nextVersion, asset.id, normalizedType]
+        );
+        await client.query(
+          `UPDATE public.admission_document_versions
+           SET is_active = false,
+               replaced_by_version_id = $2,
+               verification_status = CASE WHEN verification_status = 'pending' THEN 'superseded' ELSE verification_status END
+           WHERE admission_document_id = $1 AND id <> $2 AND is_active = true`,
+          [existingDoc.id, newVerRes.rows[0]!.id]
+        );
+        await client.query(
+          `UPDATE public.admission_documents
+           SET media_asset_id = $2,
+               current_version_number = $3,
+               verification_status = 'pending',
+               verified_by = NULL,
+               verified_at = NULL,
+               reviewer_remarks = NULL,
+               remarks = NULL,
+               replaced_at = now(),
+               updated_at = now()
+           WHERE id = $1`,
+          [existingDoc.id, asset.id, nextVersion]
+        );
+      } else {
+        const docIns = await client.query<{ id: string }>(
+          `INSERT INTO public.admission_documents (
+             school_id, admission_id, media_asset_id, document_type, verification_status, current_version_number
+           ) VALUES ($1, $2, $3, $4, 'pending', 1)
+           RETURNING id`,
+          [school.id, adm.id, asset.id, normalizedType]
+        );
+        await client.query(
+          `INSERT INTO public.admission_document_versions (
+             school_id, admission_document_id, version_number, media_asset_id,
+             document_type, verification_status, uploaded_by_context, is_active
+           ) VALUES ($1, $2, 1, $3, $4, 'pending', 'applicant_correction', true)`,
+          [school.id, docIns.rows[0]!.id, asset.id, normalizedType]
+        );
+      }
+
+      await client.query(
+        `UPDATE public.media_assets
+         SET owner_type = 'admission', owner_id = $2, updated_at = now()
+         WHERE id = $1`,
+        [asset.id, adm.id]
+      );
+      updatedDocTypes.push(normalizedType);
+    }
+
+    if (adm.status === 'correction_requested' || adm.status === 'received') {
+      await client.query(
+        `UPDATE public.admissions
+         SET status = 'under_review', version = version + 1, updated_at = now()
+         WHERE id = $1`,
+        [adm.id]
+      );
+      await client.query(
+        `INSERT INTO public.admission_status_history (school_id, admission_id, from_status, to_status, reason)
+         VALUES ($1, $2, $3, 'under_review', $4)`,
+        [
+          school.id,
+          adm.id,
+          adm.status,
+          params.applicantRemarks?.trim() || `Applicant uploaded corrected document(s): ${updatedDocTypes.join(', ')}`,
+        ]
+      );
+    }
+
+    await writeAuditLog(client, {
+      schoolId: school.id,
+      operation: 'admission.documents_resubmitted',
+      resourceType: 'admission',
+      resourceId: adm.id,
+      requestId: params.requestId,
+      changes: { documentTypes: updatedDocTypes },
+    });
+
+    return {
+      applicationNumber: adm.application_number,
+      status: 'under_review',
+      updatedDocumentTypes: updatedDocTypes,
+    };
+  });
 }
 
 export async function listAdmissions(
@@ -303,7 +1264,9 @@ export async function listAdmissions(
 
   const rowsRes = await dbQuery(
     `SELECT a.*, s.name AS academic_session_name,
-       (SELECT count(*)::int FROM public.admission_documents d WHERE d.admission_id = a.id) AS document_count
+       (SELECT count(*)::int FROM public.admission_documents d WHERE d.admission_id = a.id) AS document_count,
+       (SELECT count(*)::int FROM public.admission_documents d WHERE d.admission_id = a.id AND d.verification_status = 'verified') AS verified_document_count,
+       (SELECT count(*)::int FROM public.admission_documents d WHERE d.admission_id = a.id AND d.verification_status IN ('rejected', 'correction_requested')) AS attention_document_count
      FROM public.admissions a
      JOIN public.academic_sessions s ON s.id = a.academic_session_id
      WHERE ${whereSql}
@@ -388,16 +1351,88 @@ export async function getAdmissionDetailForAdmin(actor: AuthenticatedActor, admi
     throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Admission application not found.', httpStatus: 404 });
   }
 
-  const docsRes = await dbQuery(
+  const docsRes = await dbQuery<{
+    id: string;
+    media_asset_id: string;
+    document_type: string;
+    verification_status: string;
+    current_version_number: number;
+    is_required: boolean;
+    verified_by: string | null;
+    verified_by_name: string | null;
+    verified_at: Date | null;
+    reviewer_remarks: string | null;
+    remarks: string | null;
+    replaced_at: Date | null;
+    resource_type: string;
+    format: string | null;
+    bytes: number | null;
+    cloudinary_asset_id: string | null;
+    asset_folder: string | null;
+    public_id: string;
+    file_name: string;
+  }>(
     `SELECT ad.id, ad.media_asset_id, ad.document_type, ad.verification_status,
-            ma.resource_type, ma.format, ma.bytes,
-            COALESCE(ma.metadata->>'originalFileName', ad.document_type || '.' || ma.format) AS file_name
+            COALESCE(ad.current_version_number, 1) AS current_version_number,
+            COALESCE(ad.is_required, false) AS is_required,
+            ad.verified_by, p.full_name AS verified_by_name, ad.verified_at,
+            COALESCE(ad.reviewer_remarks, ad.remarks) AS reviewer_remarks,
+            ad.remarks, ad.replaced_at,
+            ma.resource_type, ma.format, ma.bytes, ma.cloudinary_asset_id, ma.asset_folder, ma.public_id,
+            COALESCE(ma.metadata->>'originalFileName', ad.document_type || '.' || COALESCE(ma.format, 'bin')) AS file_name
      FROM public.admission_documents ad
      JOIN public.media_assets ma ON ma.id = ad.media_asset_id AND ma.school_id = ad.school_id
+     LEFT JOIN public.profiles p ON p.id = ad.verified_by
      WHERE ad.admission_id = $1 AND ad.school_id = $2
      ORDER BY ad.created_at ASC`,
     [admissionId, actor.schoolId]
   );
+
+  const versionsRes = await dbQuery<{
+    id: string;
+    admission_document_id: string;
+    version_number: number;
+    media_asset_id: string;
+    document_type: string;
+    verification_status: string;
+    uploaded_by_context: string;
+    reviewer_id: string | null;
+    reviewer_name: string | null;
+    reviewed_at: Date | null;
+    review_remarks: string | null;
+    is_active: boolean;
+    created_at: Date;
+    resource_type: string;
+    format: string | null;
+    bytes: number | null;
+    file_name: string;
+  }>(
+    `SELECT adv.id, adv.admission_document_id, adv.version_number, adv.media_asset_id,
+            adv.document_type, adv.verification_status, adv.uploaded_by_context,
+            adv.reviewer_id, p.full_name AS reviewer_name, adv.reviewed_at, adv.review_remarks,
+            adv.is_active, adv.created_at,
+            ma.resource_type, ma.format, ma.bytes,
+            COALESCE(ma.metadata->>'originalFileName', adv.document_type || '.' || COALESCE(ma.format, 'bin')) AS file_name
+     FROM public.admission_document_versions adv
+     JOIN public.admission_documents ad ON ad.id = adv.admission_document_id
+     JOIN public.media_assets ma ON ma.id = adv.media_asset_id
+     LEFT JOIN public.profiles p ON p.id = adv.reviewer_id
+     WHERE ad.admission_id = $1 AND ad.school_id = $2
+     ORDER BY adv.version_number DESC, adv.created_at DESC`,
+    [admissionId, actor.schoolId]
+  );
+
+  const versionsByDocId = new Map<string, typeof versionsRes.rows>();
+  for (const ver of versionsRes.rows) {
+    const arr = versionsByDocId.get(ver.admission_document_id) || [];
+    arr.push(ver);
+    versionsByDocId.set(ver.admission_document_id, arr);
+  }
+
+  const enrichedDocs = docsRes.rows.map((doc) => ({
+    ...doc,
+    versions: versionsByDocId.get(doc.id) || [],
+  }));
 
   const histRes = await dbQuery(
     `SELECT id, from_status, to_status, reason, created_at
@@ -407,10 +1442,273 @@ export async function getAdmissionDetailForAdmin(actor: AuthenticatedActor, admi
     [admissionId, actor.schoolId]
   );
 
+  const admRow = admRes.rows[0] as {
+    academic_session_id: string;
+    class_offering_id: string | null;
+    applying_for_class: string;
+  };
+  let classOrder: number | null = null;
+  if (admRow.class_offering_id) {
+    const clsOrderRes = await dbQuery<{ display_order: number | null }>(
+      `SELECT c.display_order
+       FROM public.class_offerings co
+       JOIN public.classes c ON c.id = co.class_id
+       WHERE co.id = $1 LIMIT 1`,
+      [admRow.class_offering_id]
+    );
+    classOrder = clsOrderRes.rows[0]?.display_order ?? null;
+  }
+
+  const rules = await querySchoolDocumentRequirements(actor.schoolId, 'admission');
+  const requiredRules = getRequiredDocumentRulesForClass(rules, classOrder);
+  const missingRequired: string[] = [];
+  const unverifiedRequired: string[] = [];
+  const rejectedOrCorrection: string[] = [];
+
+  for (const reqRule of requiredRules) {
+    const matched = enrichedDocs.find((d) => d.document_type === reqRule.documentType);
+    if (!matched) {
+      missingRequired.push(reqRule.displayLabel);
+    } else if (matched.verification_status !== 'verified') {
+      unverifiedRequired.push(reqRule.displayLabel);
+    }
+  }
+  for (const doc of enrichedDocs) {
+    if (doc.verification_status === 'rejected' || doc.verification_status === 'correction_requested') {
+      rejectedOrCorrection.push(doc.document_type);
+    }
+  }
+
   return {
     ...admRes.rows[0],
-    documents: docsRes.rows,
+    documents: enrichedDocs,
+    document_requirements: rules.filter((r) => r.isActive),
+    approval_readiness: {
+      ready: missingRequired.length === 0 && unverifiedRequired.length === 0 && rejectedOrCorrection.length === 0,
+      missing_required_labels: missingRequired,
+      unverified_required_labels: unverifiedRequired,
+      rejected_or_correction_types: rejectedOrCorrection,
+    },
     status_history: histRes.rows,
+  };
+}
+
+export async function reviewAdmissionDocument(params: {
+  actor: AuthenticatedActor;
+  admissionId: string;
+  documentId: string;
+  status: 'pending' | 'verified' | 'rejected' | 'correction_requested';
+  remarks?: string;
+  requestId: string;
+}) {
+  requirePermission(params.actor, 'admissions.manage');
+  if (
+    (params.status === 'rejected' || params.status === 'correction_requested') &&
+    (!params.remarks || params.remarks.trim().length < 3)
+  ) {
+    throw new DomainError({
+      code: ERROR_CODES.VALIDATION_FAILED,
+      message: 'Review remarks (minimum 3 characters) are mandatory when rejecting or requesting correction.',
+      httpStatus: 400,
+    });
+  }
+
+  return withTransaction(async (client) => {
+    const docRes = await client.query<{
+      id: string;
+      admission_id: string;
+      document_type: string;
+      verification_status: string;
+      admission_status: string;
+      media_asset_id: string;
+    }>(
+      `SELECT ad.id, ad.admission_id, ad.document_type, ad.verification_status,
+              a.status AS admission_status, ad.media_asset_id
+       FROM public.admission_documents ad
+       JOIN public.admissions a ON a.id = ad.admission_id AND a.school_id = ad.school_id
+       WHERE ad.id = $1 AND ad.admission_id = $2 AND ad.school_id = $3
+       FOR UPDATE OF ad`,
+      [params.documentId, params.admissionId, params.actor.schoolId]
+    );
+    const doc = docRes.rows[0];
+    if (!doc) {
+      throw new DomainError({
+        code: ERROR_CODES.RESOURCE_NOT_FOUND,
+        message: 'Admission document not found.',
+        httpStatus: 404,
+      });
+    }
+    if (doc.admission_status === 'cancelled') {
+      throw new DomainError({
+        code: ERROR_CODES.VERSION_CONFLICT,
+        message: 'Cannot review documents for a cancelled admission.',
+        httpStatus: 409,
+      });
+    }
+
+    const cleanRemarks = params.remarks?.trim() || null;
+    await client.query(
+      `UPDATE public.admission_documents
+       SET verification_status = $2,
+           reviewer_remarks = $3,
+           remarks = $3,
+           verified_by = $4,
+           verified_at = now(),
+           updated_at = now()
+       WHERE id = $1`,
+      [doc.id, params.status, cleanRemarks, params.actor.userId]
+    );
+
+    await client.query(
+      `UPDATE public.admission_document_versions
+       SET verification_status = $2,
+           review_remarks = $3,
+           reviewer_id = $4,
+           reviewed_at = now()
+       WHERE admission_document_id = $1 AND is_active = true`,
+      [doc.id, params.status, cleanRemarks, params.actor.userId]
+    );
+
+    // If reviewer requests correction on a non-enrolled application, move admission into correction_requested cleanly
+    if (
+      params.status === 'correction_requested' &&
+      (doc.admission_status === 'received' || doc.admission_status === 'under_review')
+    ) {
+      await client.query(
+        `UPDATE public.admissions
+         SET status = 'correction_requested',
+             admin_remarks = COALESCE($2, admin_remarks),
+             reviewed_by = $3,
+             reviewed_at = now(),
+             version = version + 1,
+             updated_at = now()
+         WHERE id = $1`,
+        [doc.admission_id, cleanRemarks, params.actor.userId]
+      );
+      await client.query(
+        `INSERT INTO public.admission_status_history (school_id, admission_id, from_status, to_status, reason, actor_id)
+         VALUES ($1, $2, $3, 'correction_requested', $4, $5)`,
+        [
+          params.actor.schoolId,
+          doc.admission_id,
+          doc.admission_status,
+          `Document ${doc.document_type}: ${cleanRemarks || 'Correction requested'}`,
+          params.actor.userId,
+        ]
+      );
+    }
+
+    await writeAuditLog(client, {
+      schoolId: params.actor.schoolId,
+      actorId: params.actor.userId,
+      actorRole: params.actor.activeRole,
+      operation: `admission.document_${params.status}`,
+      resourceType: 'admission_document',
+      resourceId: doc.id,
+      requestId: params.requestId,
+      reason: cleanRemarks ?? undefined,
+      changes: {
+        admissionId: doc.admission_id,
+        documentType: doc.document_type,
+        fromStatus: doc.verification_status,
+        toStatus: params.status,
+      },
+    });
+
+    return {
+      documentId: doc.id,
+      admissionId: doc.admission_id,
+      verificationStatus: params.status,
+      reviewerRemarks: cleanRemarks,
+      verifiedAt: new Date().toISOString(),
+    };
+  });
+}
+
+export async function buildAdmissionZipExport(params: {
+  actor: AuthenticatedActor;
+  admissionId: string;
+  requestId: string;
+}) {
+  requirePermission(params.actor, 'admissions.manage');
+  const admRes = await dbQuery<{ id: string; application_number: string }>(
+    `SELECT id, application_number
+     FROM public.admissions
+     WHERE id = $1 AND school_id = $2
+     LIMIT 1`,
+    [params.admissionId, params.actor.schoolId]
+  );
+  const adm = admRes.rows[0];
+  if (!adm) {
+    throw new DomainError({
+      code: ERROR_CODES.RESOURCE_NOT_FOUND,
+      message: 'Admission application not found.',
+      httpStatus: 404,
+    });
+  }
+
+  const docsRes = await dbQuery<{
+    id: string;
+    media_asset_id: string;
+    document_type: string;
+    current_version_number: number;
+    verification_status: string;
+  }>(
+    `SELECT id, media_asset_id, document_type, COALESCE(current_version_number, 1) AS current_version_number, verification_status
+     FROM public.admission_documents
+     WHERE admission_id = $1 AND school_id = $2
+     ORDER BY created_at ASC`,
+    [adm.id, params.actor.schoolId]
+  );
+
+  if (docsRes.rows.length === 0) {
+    throw new DomainError({
+      code: ERROR_CODES.VALIDATION_FAILED,
+      message: 'No uploaded documents exist on this application to export.',
+      httpStatus: 400,
+    });
+  }
+
+  const entries: Array<{ name: string; data: Buffer }> = [];
+  for (const [idx, doc] of docsRes.rows.entries()) {
+    const file = await fetchAuthorizedMediaBufferForActor({
+      actor: params.actor,
+      assetId: doc.media_asset_id,
+      schoolId: params.actor.schoolId,
+    });
+    if (!file) continue;
+    const ext = file.format || 'bin';
+    const entryName = `${adm.application_number}/${String(idx + 1).padStart(2, '0')}_${doc.document_type}_v${doc.current_version_number}.${ext}`;
+    entries.push({ name: entryName, data: file.buffer });
+  }
+
+  if (entries.length === 0) {
+    throw new DomainError({
+      code: ERROR_CODES.RESOURCE_NOT_FOUND,
+      message: 'No verified document files could be retrieved for export.',
+      httpStatus: 404,
+    });
+  }
+
+  const zipBuffer = buildZipArchive(entries);
+
+  await dbQuery(
+    `INSERT INTO public.audit_logs (school_id, actor_id, actor_role, operation, resource_type, resource_id, request_id, changes_json)
+     VALUES ($1, $2, $3, 'admission.export_zip', 'admission', $4, $5, $6::jsonb)`,
+    [
+      params.actor.schoolId,
+      params.actor.userId,
+      params.actor.activeRole,
+      adm.id,
+      params.requestId,
+      JSON.stringify({ fileCount: entries.length, applicationNumber: adm.application_number }),
+    ]
+  ).catch(() => undefined);
+
+  return {
+    applicationNumber: adm.application_number,
+    fileName: `${adm.application_number}-documents.zip`,
+    buffer: zipBuffer,
   };
 }
 
@@ -676,6 +1974,60 @@ export async function approveAndEnrollAdmission(params: {
       });
     }
 
+    // Phase 5 Approval Readiness Gate: block approval if mandatory documents are missing, unverified, or rejected
+    const clsOrderRes = await client.query<{ display_order: number | null }>(
+      `SELECT c.display_order
+       FROM public.class_offerings co
+       JOIN public.classes c ON c.id = co.class_id
+       WHERE co.id = $1 LIMIT 1`,
+      [offeringId]
+    );
+    const classOrder = clsOrderRes.rows[0]?.display_order ?? null;
+    const reqRules = await querySchoolDocumentRequirements(params.actor.schoolId, 'admission', client);
+    const requiredRules = getRequiredDocumentRulesForClass(reqRules, classOrder);
+
+    const attachedDocsRes = await client.query<{
+      id: string;
+      document_type: string;
+      verification_status: string;
+      media_asset_id: string;
+    }>(
+      `SELECT id, document_type, verification_status, media_asset_id
+       FROM public.admission_documents
+       WHERE admission_id = $1 AND school_id = $2
+       FOR UPDATE`,
+      [adm.id, params.actor.schoolId]
+    );
+    const attachedDocs = attachedDocsRes.rows;
+
+    const missingLabels: string[] = [];
+    const unverifiedLabels: string[] = [];
+    for (const rule of requiredRules) {
+      const match = attachedDocs.find((d) => d.document_type === rule.documentType);
+      if (!match) {
+        missingLabels.push(rule.displayLabel);
+      } else if (match.verification_status !== 'verified') {
+        unverifiedLabels.push(rule.displayLabel);
+      }
+    }
+    const rejectedAttached = attachedDocs.filter(
+      (d) => d.verification_status === 'rejected' || d.verification_status === 'correction_requested'
+    );
+
+    if (missingLabels.length > 0 || unverifiedLabels.length > 0 || rejectedAttached.length > 0) {
+      const reasons: string[] = [];
+      if (missingLabels.length > 0) reasons.push(`Missing required: ${missingLabels.join(', ')}`);
+      if (unverifiedLabels.length > 0) reasons.push(`Pending verification: ${unverifiedLabels.join(', ')}`);
+      if (rejectedAttached.length > 0) {
+        reasons.push(`Rejected/needs correction: ${rejectedAttached.map((d) => d.document_type).join(', ')}`);
+      }
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: `Cannot approve and enroll admission until document checklist passes (${reasons.join(' • ')}).`,
+        httpStatus: 422,
+      });
+    }
+
     if (!targetSectionId) {
       const secRes = await client.query<{ id: string }>(
         `SELECT id FROM public.sections
@@ -811,12 +2163,57 @@ export async function approveAndEnrollAdmission(params: {
       studentId,
     });
 
-    // 5. Bind uploaded admission documents to the newly enrolled student owner
+    // 5. Link verified admission documents directly into Permanent Student Document Vault without re-uploading assets
     await client.query(
       `UPDATE public.media_assets ma
        SET owner_type = 'student', owner_id = $3, updated_at = now()
        FROM public.admission_documents ad
        WHERE ad.admission_id = $1 AND ad.school_id = $2 AND ad.media_asset_id = ma.id`,
+      [adm.id, params.actor.schoolId, studentId]
+    );
+
+    await client.query(
+      `INSERT INTO public.student_documents (
+         school_id, student_id, academic_session_id, source_admission_id,
+         source_admission_document_id, media_asset_id, document_type, title,
+         version_number, verification_status, verified_by, verified_at, created_by
+       )
+       SELECT ad.school_id,
+              $3,
+              $4,
+              ad.admission_id,
+              ad.id,
+              ad.media_asset_id,
+              ad.document_type,
+              COALESCE(req.display_label, initcap(replace(ad.document_type, '_', ' '))),
+              COALESCE(ad.current_version_number, 1),
+              CASE WHEN ad.verification_status IN ('verified', 'rejected') THEN ad.verification_status ELSE 'pending' END,
+              ad.verified_by,
+              ad.verified_at,
+              $5
+       FROM public.admission_documents ad
+       LEFT JOIN public.document_requirements req
+         ON req.school_id = ad.school_id AND req.scope = 'admission' AND req.document_type = ad.document_type
+       WHERE ad.admission_id = $1 AND ad.school_id = $2
+         AND ad.verification_status <> 'rejected'
+       ON CONFLICT (school_id, student_id, media_asset_id) DO NOTHING`,
+      [adm.id, params.actor.schoolId, studentId, adm.academic_session_id, params.actor.userId]
+    );
+
+    await client.query(
+      `UPDATE public.students s
+       SET profile_photo_asset_id = COALESCE(
+         s.profile_photo_asset_id,
+         (
+           SELECT ad.media_asset_id
+           FROM public.admission_documents ad
+           WHERE ad.admission_id = $1 AND ad.school_id = $2
+             AND ad.document_type = 'student_photo' AND ad.verification_status = 'verified'
+           LIMIT 1
+         )
+       ),
+       updated_at = now()
+       WHERE s.id = $3 AND s.school_id = $2`,
       [adm.id, params.actor.schoolId, studentId]
     );
 

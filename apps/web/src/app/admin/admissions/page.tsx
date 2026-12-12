@@ -25,13 +25,66 @@ import {
   AlertCircle,
   ExternalLink,
   Check,
+  Download,
+  X,
+  History,
+  Settings,
+  ShieldAlert,
 } from 'lucide-react';
 
+interface AdmissionDocumentVersionItem {
+  id: string;
+  versionNumber: number;
+  mediaAssetId: string;
+  documentType: string;
+  verificationStatus: string;
+  uploadedByContext: string;
+  reviewerName?: string | null;
+  reviewedAt?: string | null;
+  reviewRemarks?: string | null;
+  isActive: boolean;
+  createdAt: string;
+  resourceType?: string;
+  format?: string | null;
+  bytes?: number | null;
+  fileName?: string;
+}
+
 interface AdmissionDocumentItem {
+  id?: string;
   documentType?: string;
   fileName?: string;
   mediaAssetId?: string;
   secureUrl?: string;
+  verificationStatus?: string;
+  currentVersionNumber?: number;
+  isRequired?: boolean;
+  verifiedByName?: string | null;
+  verifiedAt?: string | null;
+  reviewerRemarks?: string | null;
+  remarks?: string | null;
+  resourceType?: string;
+  format?: string | null;
+  bytes?: number | null;
+  versions?: AdmissionDocumentVersionItem[];
+}
+
+interface DocumentRequirementConfig {
+  id?: string;
+  documentType: string;
+  displayLabel: string;
+  description?: string | null;
+  isRequired: boolean;
+  isActive: boolean;
+  maxBytes?: number;
+  displayOrder?: number;
+}
+
+interface ApprovalReadinessState {
+  ready: boolean;
+  missingRequiredLabels?: string[];
+  unverifiedRequiredLabels?: string[];
+  rejectedOrCorrectionTypes?: string[];
 }
 
 interface ClassSectionOption {
@@ -78,7 +131,14 @@ interface AdminAdmissionItem {
   adminRemarks?: string | null;
   provisioningStatus?: string | null;
   provisioningError?: string | null;
+  documentCount?: number;
+  verifiedDocumentCount?: number;
+  attentionDocumentCount?: number;
+  academicSessionName?: string;
+  folderPath?: string | null;
   documents?: AdmissionDocumentItem[];
+  documentRequirements?: DocumentRequirementConfig[];
+  approvalReadiness?: ApprovalReadinessState;
 }
 
 export default function AdminAdmissionsPage() {
@@ -98,6 +158,21 @@ export default function AdminAdmissionsPage() {
   const [statusError, setStatusError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [issuedCredential, setIssuedCredential] = useState<IssuedCredentialNotice | null>(null);
+
+  // Document checklist, preview, remarks & rules configuration state
+  const [docFilter, setDocFilter] = useState<'all' | 'pending' | 'verified' | 'attention'>('all');
+  const [docRemarks, setDocRemarks] = useState<Record<string, string>>({});
+  const [docActionLoading, setDocActionLoading] = useState<string | null>(null);
+  const [expandedVersionDocId, setExpandedVersionDocId] = useState<string | null>(null);
+  const [previewAsset, setPreviewAsset] = useState<{
+    url: string;
+    fileName: string;
+    resourceType: string;
+    format?: string | null;
+  } | null>(null);
+  const [isRulesModalOpen, setIsRulesModalOpen] = useState(false);
+  const [rulesList, setRulesList] = useState<DocumentRequirementConfig[]>([]);
+  const [rulesSaving, setRulesSaving] = useState(false);
 
   const loadAdmissions = useCallback(async () => {
     setIsLoading(true);
@@ -135,6 +210,10 @@ export default function AdminAdmissionsPage() {
     setSelectedSectionId('');
     setSectionsForClass([]);
     setStatusError(null);
+    setDocFilter('all');
+    setPreviewAsset(null);
+    setExpandedVersionDocId(null);
+    setDocRemarks({});
     try {
       const [detailRes, structRes] = await Promise.allSettled([
         api.admissions.get(adm.id),
@@ -165,18 +244,96 @@ export default function AdminAdmissionsPage() {
     }
   };
 
-  const handleOpenDoc = async (doc: AdmissionDocumentItem) => {
+  const handleOpenDoc = async (
+    doc: { mediaAssetId?: string; secureUrl?: string; fileName?: string; resourceType?: string; format?: string | null },
+    options?: { download?: boolean; inlinePreview?: boolean }
+  ) => {
     if (!doc.mediaAssetId) {
       if (doc.secureUrl) window.open(doc.secureUrl, '_blank', 'noreferrer');
       return;
     }
     try {
-      const res = await api.media.getAccessUrl(doc.mediaAssetId);
+      const res = await api.media.getAccessUrl(doc.mediaAssetId, { download: options?.download });
       if (res.data?.url) {
-        window.open(res.data.url, '_blank', 'noreferrer');
+        if (options?.inlinePreview && !options?.download) {
+          setPreviewAsset({
+            url: res.data.url,
+            fileName: res.data.fileName || doc.fileName || 'Document',
+            resourceType: res.data.resourceType || doc.resourceType || 'image',
+            format: res.data.format || doc.format,
+          });
+        } else {
+          window.open(res.data.url, '_blank', 'noreferrer');
+        }
       }
     } catch (err: unknown) {
       setStatusError(err instanceof Error ? err.message : 'Unable to generate secure document preview URL.');
+    }
+  };
+
+  const handleReviewSingleDoc = async (
+    doc: AdmissionDocumentItem,
+    nextStatus: 'verified' | 'rejected' | 'correction_requested'
+  ) => {
+    if (!selectedAdmission || !doc.id) return;
+    const remark = (docRemarks[doc.id] ?? doc.reviewerRemarks ?? '').trim();
+    if ((nextStatus === 'rejected' || nextStatus === 'correction_requested') && remark.length < 3) {
+      setStatusError(`Enter remarks (min 3 chars) for ${doc.documentType?.replace('_', ' ')} before flagging it.`);
+      return;
+    }
+    setDocActionLoading(doc.id);
+    setStatusError(null);
+    try {
+      await api.admissions.reviewDocument(selectedAdmission.id, doc.id, {
+        status: nextStatus,
+        remarks: remark || undefined,
+      });
+      const fresh = await api.admissions.get(selectedAdmission.id);
+      if (fresh.data) setSelectedAdmission(fresh.data);
+      showToast(`Document ${doc.documentType?.replace('_', ' ')} marked as ${nextStatus.replace('_', ' ')}`);
+      void loadAdmissions();
+    } catch (err: unknown) {
+      setStatusError(formatApiError(err, 'Failed to update document verification status.'));
+    } finally {
+      setDocActionLoading(null);
+    }
+  };
+
+  const handleOpenRulesModal = async () => {
+    setIsRulesModalOpen(true);
+    try {
+      const res = await api.admissions.getRequirements('admission', true);
+      if (Array.isArray(res.data)) {
+        setRulesList(res.data as DocumentRequirementConfig[]);
+      }
+    } catch (err: unknown) {
+      setStatusError(formatApiError(err, 'Could not load document rules.'));
+    }
+  };
+
+  const handleSaveRules = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRulesSaving(true);
+    try {
+      const res = await api.admissions.updateRequirements({
+        scope: 'admission',
+        requirements: rulesList.map((r, idx) => ({
+          documentType: r.documentType,
+          displayLabel: r.displayLabel,
+          description: r.description ?? null,
+          isRequired: r.isRequired,
+          isActive: r.isActive,
+          maxBytes: r.maxBytes,
+          displayOrder: r.displayOrder ?? (idx + 1) * 10,
+        })),
+      });
+      if (Array.isArray(res.data)) setRulesList(res.data as DocumentRequirementConfig[]);
+      showToast('Admission document checklist rules updated.');
+      setIsRulesModalOpen(false);
+    } catch (err: unknown) {
+      setStatusError(formatApiError(err, 'Failed to save document checklist rules.'));
+    } finally {
+      setRulesSaving(false);
     }
   };
 
@@ -332,9 +489,20 @@ export default function AdminAdmissionsPage() {
           </select>
         </div>
 
-        <span className="text-xs text-slate-400 font-semibold self-end sm:self-center">
-          {admissions.length} Applications Shown
-        </span>
+        <div className="flex items-center gap-3 self-end sm:self-center">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => void handleOpenRulesModal()}
+            className="text-xs gap-1.5"
+          >
+            <Settings className="w-3.5 h-3.5" /> Doc Checklist Rules
+          </Button>
+          <span className="text-xs text-slate-400 font-semibold">
+            {admissions.length} Applications Shown
+          </span>
+        </div>
       </div>
 
       {/* Applications Table Card */}
@@ -384,9 +552,19 @@ export default function AdminAdmissionsPage() {
                       <span className="text-[11px] text-slate-400">{adm.phone} • {adm.email}</span>
                     </td>
                     <td className="px-6 py-4">
-                      <span className="px-2 py-1 rounded-md bg-slate-100 text-[11px] font-semibold text-slate-600">
-                        {adm.documents?.length || 0} Files
+                      <span className="px-2 py-1 rounded-md bg-slate-100 text-[11px] font-semibold text-slate-700 inline-block">
+                        {adm.documentCount ?? adm.documents?.length ?? 0} Files
                       </span>
+                      {(adm.verifiedDocumentCount ?? 0) > 0 && (
+                        <span className="ml-1 text-[10px] font-bold text-emerald-700">
+                          ({adm.verifiedDocumentCount} ✓)
+                        </span>
+                      )}
+                      {(adm.attentionDocumentCount ?? 0) > 0 && (
+                        <span className="ml-1 text-[10px] font-bold text-rose-600">
+                          • {adm.attentionDocumentCount} !
+                        </span>
+                      )}
                     </td>
                     <td className="px-6 py-4">
                       {getStatusBadge(adm.status)}
@@ -503,36 +681,248 @@ export default function AdminAdmissionsPage() {
               </div>
             )}
 
-            {/* Section 5: Uploaded Documents */}
+            {/* Section 5: Verification Document Checklist, Versions, Preview & Export */}
             <div className="space-y-3">
-              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider">
-                5. Uploaded Verification Documents ({selectedAdmission.documents?.length || 0})
-              </h4>
-              {selectedAdmission.documents && selectedAdmission.documents.length > 0 ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {selectedAdmission.documents.map((doc, i: number) => (
-                    <div
-                      key={i}
-                      className="p-3 rounded-xl border border-slate-200 bg-white flex items-center justify-between gap-3 shadow-2xs"
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider">
+                  5. Verification Documents ({selectedAdmission.documents?.length || 0})
+                </h4>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(['all', 'pending', 'verified', 'attention'] as const).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      onClick={() => setDocFilter(f)}
+                      className={`px-2 py-0.5 rounded-md text-[11px] font-semibold capitalize cursor-pointer ${
+                        docFilter === f
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
                     >
-                      <div className="flex items-center gap-2.5 truncate">
-                        <FileText className="w-4 h-4 text-indigo-600 shrink-0" />
-                        <div className="truncate">
-                          <p className="text-xs font-bold text-slate-800 capitalize truncate">
-                            {doc.documentType?.replace('_', ' ')}
-                          </p>
-                          <p className="text-[10px] text-slate-400 truncate">{doc.fileName}</p>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleOpenDoc(doc)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 text-xs font-semibold hover:bg-indigo-100 transition-colors shrink-0 cursor-pointer"
-                      >
-                        View <ExternalLink className="w-3 h-3" />
-                      </button>
-                    </div>
+                      {f === 'attention' ? 'Flagged' : f}
+                    </button>
                   ))}
+                  {(selectedAdmission.documents?.length || 0) > 0 && (
+                    <a
+                      href={api.admissions.getExportZipUrl(selectedAdmission.id)}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 text-white text-[11px] font-semibold hover:bg-slate-800"
+                    >
+                      <Download className="w-3 h-3" /> Export ZIP
+                    </a>
+                  )}
+                </div>
+              </div>
+
+              {selectedAdmission.approvalReadiness && !selectedAdmission.approvalReadiness.ready && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+                  <div className="flex items-center gap-1.5 font-bold">
+                    <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
+                    <span>Approval Gate Incomplete — Verify Required Checklist Before Enrolling</span>
+                  </div>
+                  {(selectedAdmission.approvalReadiness.missingRequiredLabels?.length ?? 0) > 0 && (
+                    <p className="text-[11px]">
+                      <strong>Missing Required:</strong> {selectedAdmission.approvalReadiness.missingRequiredLabels?.join(', ')}
+                    </p>
+                  )}
+                  {(selectedAdmission.approvalReadiness.unverifiedRequiredLabels?.length ?? 0) > 0 && (
+                    <p className="text-[11px]">
+                      <strong>Pending Verification:</strong> {selectedAdmission.approvalReadiness.unverifiedRequiredLabels?.join(', ')}
+                    </p>
+                  )}
+                  {(selectedAdmission.approvalReadiness.rejectedOrCorrectionTypes?.length ?? 0) > 0 && (
+                    <p className="text-[11px]">
+                      <strong>Needs Correction / Rejected:</strong> {selectedAdmission.approvalReadiness.rejectedOrCorrectionTypes?.join(', ')}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {previewAsset && (
+                <div className="p-3 rounded-xl border border-indigo-200 bg-slate-900/5 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <strong className="text-slate-900">Inline Preview: {previewAsset.fileName}</strong>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewAsset(null)}
+                      className="p-1 rounded-lg hover:bg-slate-200 text-slate-600 cursor-pointer"
+                      aria-label="Close preview"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  {previewAsset.resourceType === 'raw' || previewAsset.format === 'pdf' ? (
+                    <iframe
+                      src={previewAsset.url}
+                      title={previewAsset.fileName}
+                      className="w-full h-80 rounded-lg border border-slate-200 bg-white"
+                    />
+                  ) : (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={previewAsset.url}
+                      alt={previewAsset.fileName}
+                      className="max-h-80 mx-auto rounded-lg object-contain border border-slate-200 bg-white"
+                    />
+                  )}
+                </div>
+              )}
+
+              {selectedAdmission.documents && selectedAdmission.documents.length > 0 ? (
+                <div className="space-y-2.5">
+                  {selectedAdmission.documents
+                    .filter((doc) => {
+                      const st = doc.verificationStatus || 'pending';
+                      if (docFilter === 'pending') return st === 'pending';
+                      if (docFilter === 'verified') return st === 'verified';
+                      if (docFilter === 'attention') return st === 'rejected' || st === 'correction_requested';
+                      return true;
+                    })
+                    .map((doc, i: number) => {
+                      const docId = doc.id || `${i}`;
+                      const vStatus = doc.verificationStatus || 'pending';
+                      const versions = doc.versions || [];
+                      const isHistoryOpen = expandedVersionDocId === docId;
+                      return (
+                        <div
+                          key={docId}
+                          className="p-3.5 rounded-xl border border-slate-200 bg-white space-y-2.5 shadow-2xs"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <FileText className="w-4 h-4 text-indigo-600 shrink-0" />
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <p className="text-xs font-bold text-slate-800 capitalize">
+                                    {doc.documentType?.replace(/_/g, ' ')}
+                                  </p>
+                                  {doc.isRequired && (
+                                    <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded">Required</span>
+                                  )}
+                                  <span className="text-[10px] font-mono bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded">
+                                    v{doc.currentVersionNumber || 1}
+                                  </span>
+                                  <Badge variant={vStatus === 'verified' ? 'success' : vStatus === 'pending' ? 'warning' : 'danger'}>
+                                    {vStatus.replace('_', ' ')}
+                                  </Badge>
+                                </div>
+                                <p className="text-[11px] text-slate-400 truncate">
+                                  {doc.fileName}
+                                  {doc.bytes ? ` • ${(doc.bytes / 1024).toFixed(0)} KB` : ''}
+                                  {doc.verifiedByName ? ` • Verified by ${doc.verifiedByName}` : ''}
+                                  {doc.verifiedAt ? ` on ${formatDate(doc.verifiedAt)}` : ''}
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenDoc(doc, { inlinePreview: true })}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 text-[11px] font-semibold hover:bg-indigo-100 cursor-pointer"
+                              >
+                                Preview <ExternalLink className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenDoc(doc, { download: true })}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 text-slate-700 text-[11px] font-semibold hover:bg-slate-50 cursor-pointer"
+                              >
+                                <Download className="w-3 h-3" /> Save
+                              </button>
+                              {versions.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedVersionDocId(isHistoryOpen ? null : docId)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 text-slate-600 text-[11px] font-semibold hover:bg-slate-50 cursor-pointer"
+                                >
+                                  <History className="w-3 h-3" /> History ({versions.length})
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {doc.id && selectedAdmission.status !== 'enrolled' && selectedAdmission.status !== 'cancelled' && (
+                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1.5 border-t border-slate-100">
+                              <input
+                                type="text"
+                                placeholder="Reviewer remarks (required for Reject / Correction)..."
+                                value={docRemarks[doc.id] ?? doc.reviewerRemarks ?? doc.remarks ?? ''}
+                                onChange={(e) => setDocRemarks((prev) => ({ ...prev, [doc.id!]: e.target.value }))}
+                                className="flex-1 px-2.5 py-1 text-[11px] border border-slate-200 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:border-indigo-500"
+                              />
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  disabled={docActionLoading === doc.id}
+                                  onClick={() => void handleReviewSingleDoc(doc, 'verified')}
+                                  className="text-[11px] py-1 px-2.5 bg-emerald-600 hover:bg-emerald-700 text-white"
+                                >
+                                  Verify
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={docActionLoading === doc.id}
+                                  onClick={() => void handleReviewSingleDoc(doc, 'correction_requested')}
+                                  className="text-[11px] py-1 px-2 border-amber-300 text-amber-800 hover:bg-amber-50"
+                                >
+                                  Correction
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={docActionLoading === doc.id}
+                                  onClick={() => void handleReviewSingleDoc(doc, 'rejected')}
+                                  className="text-[11px] py-1 px-2 border-rose-200 text-rose-700 hover:bg-rose-50"
+                                >
+                                  Reject
+                                </Button>
+                              </div>
+                            </div>
+                          )}
+
+                          {isHistoryOpen && versions.length > 0 && (
+                            <div className="pt-2 border-t border-slate-100 space-y-1 text-[11px] text-slate-600">
+                              <span className="font-bold uppercase tracking-wider text-[10px] text-slate-400 block">
+                                Immutable Version History
+                              </span>
+                              {versions.map((ver) => (
+                                <div key={ver.id} className="flex flex-wrap items-center justify-between gap-2 px-2 py-1 rounded bg-slate-50">
+                                  <span>
+                                    <strong>v{ver.versionNumber}</strong> ({ver.uploadedByContext.replace('_', ' ')}) •{' '}
+                                    <span className="capitalize">{ver.verificationStatus}</span>
+                                    {ver.reviewerName ? ` by ${ver.reviewerName}` : ''}
+                                    {ver.reviewRemarks ? ` — "${ver.reviewRemarks}"` : ''}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleOpenDoc(
+                                        {
+                                          mediaAssetId: ver.mediaAssetId,
+                                          fileName: ver.fileName,
+                                          resourceType: ver.resourceType,
+                                          format: ver.format,
+                                        },
+                                        { inlinePreview: true }
+                                      )
+                                    }
+                                    className="text-indigo-600 font-semibold hover:underline cursor-pointer"
+                                  >
+                                    Preview v{ver.versionNumber}
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                 </div>
               ) : (
                 <p className="text-xs text-slate-400 italic">No document attachments uploaded.</p>
@@ -608,6 +998,10 @@ export default function AdminAdmissionsPage() {
               <Button
                 type="submit"
                 isLoading={isUpdating}
+                disabled={
+                  reviewStatus === 'approved' &&
+                  Boolean(selectedAdmission.approvalReadiness && !selectedAdmission.approvalReadiness.ready)
+                }
                 className={reviewStatus === 'rejected' ? 'bg-rose-600 hover:bg-rose-700' : 'bg-emerald-600 hover:bg-emerald-700'}
               >
                 Save Decision & Status
@@ -615,6 +1009,62 @@ export default function AdminAdmissionsPage() {
             </div>
           </form>
         )}
+      </Modal>
+
+      {/* Configurable Document Checklist Rules Modal */}
+      <Modal
+        isOpen={isRulesModalOpen}
+        onClose={() => setIsRulesModalOpen(false)}
+        title="Configure Required Admission Documents"
+        maxWidth="lg"
+      >
+        <form onSubmit={handleSaveRules} className="space-y-3 text-xs">
+          <p className="text-slate-600">
+            Configure mandatory vs optional admission document rules enforced on the server before application submission and approval.
+          </p>
+          <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
+            {rulesList.map((rule, idx) => (
+              <div key={rule.documentType} className="p-3 rounded-xl border border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <strong className="text-slate-900 block">{rule.displayLabel}</strong>
+                  <span className="font-mono text-[10px] text-slate-500">{rule.documentType}</span>
+                </div>
+                <label className="flex items-center gap-1.5 font-semibold text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={rule.isActive}
+                    onChange={(e) => {
+                      const next = [...rulesList];
+                      next[idx] = { ...rule, isActive: e.target.checked };
+                      setRulesList(next);
+                    }}
+                  />
+                  Active
+                </label>
+                <label className="flex items-center gap-1.5 font-semibold text-indigo-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={rule.isRequired}
+                    onChange={(e) => {
+                      const next = [...rulesList];
+                      next[idx] = { ...rule, isRequired: e.target.checked };
+                      setRulesList(next);
+                    }}
+                  />
+                  Mandatory
+                </label>
+              </div>
+            ))}
+          </div>
+          <div className="pt-2 flex justify-end gap-2 border-t border-slate-100">
+            <Button type="button" variant="outline" onClick={() => setIsRulesModalOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" isLoading={rulesSaving}>
+              Save Checklist Rules
+            </Button>
+          </div>
+        </form>
       </Modal>
     </PortalLayout>
   );

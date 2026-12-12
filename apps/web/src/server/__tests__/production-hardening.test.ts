@@ -451,7 +451,7 @@ describe('TASK 06 & TASK 07 — DB TLS Verification, Pool Sizing & Temp-Password
 
   it('enforces certificate verification for remote databases and respects DATABASE_POOL_MAX', () => {
     const ssl = resolvePgSslOption('postgresql://postgres:secret@db.wagvcxzrdxquekkqnnog.supabase.co:5432/postgres');
-    expect(ssl).toEqual({ rejectUnauthorized: true });
+    expect(ssl).toMatchObject({ rejectUnauthorized: true });
 
     const sslWithCa = resolvePgSslOption(
       'postgresql://postgres:secret@db.wagvcxzrdxquekkqnnog.supabase.co:5432/postgres',

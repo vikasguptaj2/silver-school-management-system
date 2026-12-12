@@ -228,6 +228,12 @@ class ApiClient {
       fileName: string;
       mimeType: string;
       bytes: number;
+      documentType?: string;
+      draftId?: string;
+      draftToken?: string;
+      applicationNumber?: string;
+      trackingToken?: string;
+      academicSessionId?: string;
       ownerType?: string;
       ownerId?: string;
     }) =>
@@ -239,19 +245,48 @@ class ApiClient {
       assetId: string;
       publicId: string;
       resourceType: 'image' | 'raw' | 'video';
-      format: string;
+      format?: string;
       bytes: number;
       width?: number;
       height?: number;
       secureUrl: string;
+      cloudinaryAssetId?: string;
+      providerVersion?: string | number;
       uploadToken?: string;
     }) =>
       this.request<ApiResponse<any>>('/media/finalize', {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    getAccessUrl: (assetId: string) =>
-      this.request<ApiResponse<{ url: string; deliveryMode: string }>>(`/media/${assetId}/access`),
+    getAccessUrl: (
+      assetId: string,
+      options?: {
+        download?: boolean;
+        draftId?: string;
+        draftToken?: string;
+        applicationNumber?: string;
+        trackingToken?: string;
+      }
+    ) => {
+      const qs = new URLSearchParams();
+      if (options?.download) qs.set('download', '1');
+      if (options?.draftId) qs.set('draftId', options.draftId);
+      if (options?.applicationNumber) qs.set('applicationNumber', options.applicationNumber);
+      const qStr = qs.toString();
+      const headers: Record<string, string> = {};
+      if (options?.draftToken) headers['x-draft-token'] = options.draftToken;
+      if (options?.trackingToken) headers['x-tracking-token'] = options.trackingToken;
+      return this.request<
+        ApiResponse<{
+          url: string;
+          deliveryMode: string;
+          expiresInSeconds?: number;
+          fileName?: string;
+          resourceType?: string;
+          format?: string;
+        }>
+      >(`/media/${assetId}/access${qStr ? `?${qStr}` : ''}`, { headers });
+    },
   };
 
   classes = {
@@ -349,6 +384,45 @@ class ApiClient {
   };
 
   admissions = {
+    getRequirements: (scope: 'admission' | 'student_vault' = 'admission', includeInactive = false) =>
+      this.request<ApiResponse<any[]>>(
+        `/admissions/requirements?scope=${scope}${includeInactive ? '&includeInactive=1' : ''}`
+      ),
+    updateRequirements: (body: {
+      scope: 'admission' | 'student_vault';
+      requirements: Array<{
+        documentType: string;
+        displayLabel: string;
+        description?: string | null;
+        isRequired: boolean;
+        isActive: boolean;
+        maxBytes?: number;
+        displayOrder?: number;
+      }>;
+    }) =>
+      this.request<ApiResponse<any[]>>('/admissions/requirements', {
+        method: 'PUT',
+        body: JSON.stringify(body),
+      }),
+    createDraft: (body?: { academicSession?: string; academicSessionId?: string; schoolCode?: string }) =>
+      this.request<ApiResponse<any>>('/admissions/drafts', {
+        method: 'POST',
+        body: JSON.stringify(body ?? {}),
+      }),
+    getDraft: (draftId: string, draftToken: string) =>
+      this.request<ApiResponse<any>>(`/admissions/drafts/${encodeURIComponent(draftId)}`, {
+        headers: { 'x-draft-token': draftToken },
+      }),
+    updateDraft: (
+      draftId: string,
+      draftToken: string,
+      body: { currentStep?: number; formSnapshot?: Record<string, unknown> }
+    ) =>
+      this.request<ApiResponse<any>>(`/admissions/drafts/${encodeURIComponent(draftId)}`, {
+        method: 'PATCH',
+        headers: { 'x-draft-token': draftToken },
+        body: JSON.stringify(body),
+      }),
     getUploadParams: (fileName = 'document.pdf', mimeType = 'application/pdf', bytes = 1048576) =>
       this.request<ApiResponse<any>>(
         `/admissions/upload-params?fileName=${encodeURIComponent(fileName)}&mimeType=${encodeURIComponent(mimeType)}&bytes=${bytes}`
@@ -363,6 +437,16 @@ class ApiClient {
         method: 'POST',
         body: JSON.stringify(body),
       }),
+    resubmitCorrectionDocs: (body: {
+      applicationNumber: string;
+      trackingToken: string;
+      documents: Array<{ mediaAssetId: string; documentType: string; uploadToken: string }>;
+      applicantRemarks?: string;
+    }) =>
+      this.request<ApiResponse<any>>('/admissions/status/resubmit', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
     list: (params?: { status?: string; classId?: string; search?: string; page?: number; limit?: number }, signal?: AbortSignal) => {
       const qs = new URLSearchParams();
       if (params?.status) qs.set('status', params.status);
@@ -373,6 +457,20 @@ class ApiClient {
       return this.request<ApiResponse<any[]>>(`/admissions?${qs.toString()}`, { signal });
     },
     get: (id: string, signal?: AbortSignal) => this.request<ApiResponse<any>>(`/admissions/${id}`, { signal }),
+    reviewDocument: (
+      admissionId: string,
+      documentId: string,
+      body: { status: 'pending' | 'verified' | 'rejected' | 'correction_requested'; remarks?: string }
+    ) =>
+      this.request<ApiResponse<any>>(
+        `/admissions/${encodeURIComponent(admissionId)}/documents/${encodeURIComponent(documentId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(body),
+        }
+      ),
+    getExportZipUrl: (admissionId: string) =>
+      `/api/v1/admissions/${encodeURIComponent(admissionId)}/export`,
     reviewStatus: (id: string, body: { status: 'under_review' | 'correction_requested' | 'rejected' | 'cancelled'; remarks?: string }) =>
       this.request<ApiResponse<any>>(`/admissions/${id}`, {
         method: 'PATCH',
@@ -456,6 +554,26 @@ class ApiClient {
       this.request<ApiResponse<any>>(`/students/${id}/retry-provisioning`, {
         method: 'POST',
         body: JSON.stringify({}),
+      }),
+    getDocuments: (id: string, academicSessionId?: string, signal?: AbortSignal) =>
+      this.request<ApiResponse<any[]>>(
+        `/students/${encodeURIComponent(id)}/documents${academicSessionId ? `?academicSessionId=${encodeURIComponent(academicSessionId)}` : ''}`,
+        { signal }
+      ),
+    attachDocument: (
+      id: string,
+      body: {
+        mediaAssetId: string;
+        documentType: string;
+        title: string;
+        academicSessionId?: string | null;
+        isVisibleToStudent?: boolean;
+        isVisibleToGuardian?: boolean;
+      }
+    ) =>
+      this.request<ApiResponse<any>>(`/students/${encodeURIComponent(id)}/documents`, {
+        method: 'POST',
+        body: JSON.stringify(body),
       }),
     lifecycleAction: (
       id: string,

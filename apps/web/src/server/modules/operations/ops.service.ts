@@ -15,6 +15,7 @@ import {
   provisionAuthProfileIfNeeded,
   provisionEnrolledStudentAccount,
 } from '../admissions/admissions.service';
+import { cleanupExpiredDraftsAndOrphanMedia } from '../media/media.service';
 
 class PermanentOutboxError extends Error { }
 type TxClient = Parameters<Parameters<typeof withTransaction>[0]>[0];
@@ -1152,6 +1153,14 @@ async function dispatchOutboxEvent(
       if (result.provisioningStatus === 'failed') {
         throw new Error(result.error || 'Student account provisioning failed.');
       }
+      return;
+    }
+
+    case 'media.orphan_cleanup': {
+      await cleanupExpiredDraftsAndOrphanMedia({
+        schoolId: evt.school_id ?? undefined,
+        dryRun: evt.payload_json.dryRun === true,
+      });
       return;
     }
 
