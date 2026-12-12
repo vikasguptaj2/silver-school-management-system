@@ -125,13 +125,14 @@ export const promotionExecuteSchema = z.object({
 });
 
 export const enrollmentLifecycleActionSchema = z.object({
-  action: z.enum(['section_transfer', 'stream_change', 'withdraw', 'readmission']),
+  action: z.enum(['section_transfer', 'stream_change', 'graduate', 'withdraw', 'transfer', 'readmission']),
   studentId: uuidSchema,
   enrollmentId: uuidSchema.optional(),
   academicSessionId: uuidSchema.optional(),
   targetOfferingId: uuidSchema.optional(),
   targetSectionId: uuidSchema.optional(),
   rollNumber: z.string().trim().max(32).optional().nullable(),
+  effectiveDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   reason: z.string().trim().min(3).max(500),
 });
 

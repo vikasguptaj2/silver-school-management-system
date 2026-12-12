@@ -1,26 +1,74 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { Pool, type PoolClient, type QueryResult, type QueryResultRow } from 'pg';
 import { ERROR_CODES } from '@sdicusasa/shared';
-import { getServerEnv } from '../config/env';
+import { getServerEnv, isLocalIsolatedDatabaseUrl } from '../config/env';
 import { DomainError } from '../observability/http';
 
 declare global {
   var __smsPgPool: Pool | undefined;
 }
 
-function resolvePgSslOption(connectionString: string): false | { rejectUnauthorized: boolean } | undefined {
-  if (/sslmode=disable/i.test(connectionString)) return false;
-  try {
-    const parsed = new URL(connectionString);
-    const host = parsed.hostname.toLowerCase();
-    const isLocalHost = host === 'localhost' || host === '127.0.0.1' || host === '::1';
-    if (!isLocalHost) {
-      return { rejectUnauthorized: false };
+function loadOptionalSslCa(caInput?: string): string | undefined {
+  const candidates: string[] = [];
+  if (caInput && caInput.trim()) {
+    const trimmed = caInput.trim();
+    if (trimmed.includes('-----BEGIN CERTIFICATE-----')) {
+      return trimmed.replace(/\\n/g, '\n');
     }
-  } catch {
-    // Fallback to pg default if connectionString isn't standard URL syntax
+    candidates.push(trimmed);
+  }
+  if (process.env.PGSSLROOTCERT?.trim()) {
+    candidates.push(process.env.PGSSLROOTCERT.trim());
+  }
+  candidates.push(
+    path.resolve(process.cwd(), 'supabase/certs/supabase-ca.crt'),
+    path.resolve(process.cwd(), '../../supabase/certs/supabase-ca.crt')
+  );
+
+  for (const filePath of candidates) {
+    try {
+      if (fs.existsSync(filePath)) {
+        const content = fs.readFileSync(filePath, 'utf8').trim();
+        if (content) return content;
+      }
+    } catch {
+      // Try next candidate safely
+    }
   }
   return undefined;
+}
+
+export function resolvePgSslOption(
+  connectionString: string,
+  options?: { caInput?: string; sslMode?: 'disable' | 'require' | 'verify-ca' | 'verify-full'; appEnv?: string }
+): false | { rejectUnauthorized: boolean; ca?: string } | undefined {
+  const isLocal = isLocalIsolatedDatabaseUrl(connectionString);
+  const explicitDisable =
+    options?.sslMode === 'disable' || /(?:\?|&)sslmode=disable(?:&|$)/i.test(connectionString);
+
+  if (explicitDisable) {
+    if (!isLocal && (options?.appEnv === 'production' || options?.appEnv === 'staging')) {
+      throw new Error('SECURITY VIOLATION: sslmode=disable is forbidden for remote databases in staging/production.');
+    }
+    return false;
+  }
+
+  if (isLocal) {
+    return undefined;
+  }
+
+  const ca = loadOptionalSslCa(options?.caInput);
+  // Enforce certificate verification by default for all remote PostgreSQL connections.
+  return ca ? { rejectUnauthorized: true, ca } : { rejectUnauthorized: true };
+}
+
+export function resolvePoolMaxConnections(configuredMax?: number, nodeEnv?: string): number {
+  if (typeof configuredMax === 'number' && Number.isInteger(configuredMax) && configuredMax >= 1 && configuredMax <= 100) {
+    return configuredMax;
+  }
+  return nodeEnv === 'production' ? 10 : 15;
 }
 
 export function getPool(): Pool {
@@ -34,11 +82,15 @@ export function getPool(): Pool {
       retryable: true,
     });
   }
-  const ssl = resolvePgSslOption(env.DATABASE_URL);
+  const ssl = resolvePgSslOption(env.DATABASE_URL, {
+    caInput: env.DATABASE_SSL_CA,
+    sslMode: env.DATABASE_SSL_MODE,
+    appEnv: env.APP_ENV,
+  });
   const pool = new Pool({
     connectionString: env.DATABASE_URL,
     ...(ssl !== undefined ? { ssl } : {}),
-    max: 15,
+    max: resolvePoolMaxConnections(env.DATABASE_POOL_MAX, env.NODE_ENV),
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 8_000,
   });

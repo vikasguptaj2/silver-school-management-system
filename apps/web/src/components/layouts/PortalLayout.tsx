@@ -39,10 +39,10 @@ export function PortalLayout({
   }, [isAuthenticated, isLoading, router]);
 
   useEffect(() => {
-    if (!isLoading && isAuthenticated && shouldShowSessionSelector) {
+    if (!isLoading && isAuthenticated && !user?.mustChangePassword && shouldShowSessionSelector) {
       void ensureSessionsLoaded();
     }
-  }, [isAuthenticated, isLoading, shouldShowSessionSelector, ensureSessionsLoaded]);
+  }, [isAuthenticated, isLoading, user?.mustChangePassword, shouldShowSessionSelector, ensureSessionsLoaded]);
 
   if (isLoading) {
     return (
@@ -139,15 +139,31 @@ export function PortalLayout({
           />
         </div>
         <main className="flex-1 p-3.5 sm:p-6 md:p-8 max-w-7xl w-full mx-auto space-y-6 pb-24 print:p-0 print:m-0 print:max-w-full">
-          {shouldShowSessionSelector && (
-            <>
-              <div className="md:hidden no-print print:hidden">
-                <AcademicSessionSelector />
+          {user?.mustChangePassword ? (
+            <div className="max-w-lg mx-auto mt-10 p-6 sm:p-8 rounded-3xl bg-white border border-amber-200 shadow-lg space-y-4 text-center">
+              <div className="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200 text-amber-600 flex items-center justify-center mx-auto">
+                <ShieldAlert className="w-6 h-6" />
               </div>
-              <AcademicContextHeader />
+              <div className="space-y-1.5">
+                <h2 className="text-lg font-black text-slate-900">Account Activation Required</h2>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Your account is signed in with a temporary password. Change your password in the activation dialog to unlock student, academic, and financial records.
+                </p>
+              </div>
+            </div>
+          ) : (
+            <>
+              {shouldShowSessionSelector && (
+                <>
+                  <div className="md:hidden no-print print:hidden">
+                    <AcademicSessionSelector />
+                  </div>
+                  <AcademicContextHeader />
+                </>
+              )}
+              {children}
             </>
           )}
-          {children}
         </main>
       </div>
     </div>

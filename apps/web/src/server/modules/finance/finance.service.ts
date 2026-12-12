@@ -1093,48 +1093,210 @@ export async function upsertFeeStructure(params: {
   });
 }
 
-export function isStructureCompatibleWithPeriod(frequency: string, periodKey: string): boolean {
+function buildValidSessionMonths(session: {
+  name: string;
+  startDate?: string | null;
+  endDate?: string | null;
+}): Array<{ key: string; monthName: string; monthIndex: number; year: number; label: string }> {
+  if (session.startDate && session.endDate) {
+    const startMatch = session.startDate.match(/^(\d{4})-(\d{2})-\d{2}/);
+    const endMatch = session.endDate.match(/^(\d{4})-(\d{2})-\d{2}/);
+    if (startMatch && endMatch) {
+      let curYear = Number(startMatch[1]);
+      let curMonth = Number(startMatch[2]);
+      const endYear = Number(endMatch[1]);
+      const endMonth = Number(endMatch[2]);
+      if (
+        curMonth >= 1 &&
+        curMonth <= 12 &&
+        endMonth >= 1 &&
+        endMonth <= 12 &&
+        (curYear < endYear || (curYear === endYear && curMonth <= endMonth))
+      ) {
+        const list: Array<{ key: string; monthName: string; monthIndex: number; year: number; label: string }> = [];
+        const monthNames = [
+          'January', 'February', 'March', 'April', 'May', 'June',
+          'July', 'August', 'September', 'October', 'November', 'December',
+        ];
+        let guard = 0;
+        while ((curYear < endYear || (curYear === endYear && curMonth <= endMonth)) && guard < 24) {
+          const monthName = monthNames[curMonth - 1]!;
+          list.push({
+            key: `${curYear}-${String(curMonth).padStart(2, '0')}`,
+            monthName,
+            monthIndex: curMonth,
+            year: curYear,
+            label: `${monthName} ${curYear}`,
+          });
+          curMonth++;
+          if (curMonth > 12) {
+            curMonth = 1;
+            curYear++;
+          }
+          guard++;
+        }
+        return list;
+      }
+    }
+  }
+
+  return getAcademicMonthsForSession(session.name).map((m) => ({
+    key: `${m.year}-${String(m.monthIndex).padStart(2, '0')}`,
+    monthName: m.month,
+    monthIndex: m.monthIndex,
+    year: m.year,
+    label: m.label,
+  }));
+}
+
+export function isStructureCompatibleWithPeriod(
+  frequency: string,
+  periodKey: string,
+  configuredTermKeys: readonly string[] = []
+): boolean {
   const norm = periodKey.trim().toUpperCase();
-  const isOneTimePeriod = norm === 'ADMISSION' || norm === 'ONE-TIME' || norm === 'ONE_TIME' || norm === 'INITIAL-DUE';
-  const isAnnualPeriod = norm === 'ANNUAL' || norm === 'YEARLY';
-  const isTermPeriod = /^(TERM|QUARTER|Q)[-_]?\d*$/.test(norm) || norm.includes('EXAM');
-  const isMonthlyPeriod = /^\d{4}-\d{2}$/.test(norm) || Boolean(cleanMonthName(periodKey));
+  const isOneTimePeriod = /^(ADMISSION|ONE[-_\s]?TIME)$/.test(norm);
+  const isAnnualPeriod = /^(ANNUAL|YEARLY)$/.test(norm);
+  const quarterMatch = norm.match(/^(?:QUARTER|Q)[-_ ]?(\d+)$/);
+  const isQuarterPeriod = Boolean(quarterMatch && Number(quarterMatch[1]) >= 1 && Number(quarterMatch[1]) <= 4);
+  const termMatch = norm.match(/^TERM[-_ ]?(\d+)$/);
+  const isNumericTermPeriod = Boolean(termMatch && Number(termMatch[1]) >= 1 && Number(termMatch[1]) <= 4);
+  const isConfiguredTerm = configuredTermKeys.some((t) => t.trim().toUpperCase() === norm);
+
+  const isoMonthMatch = norm.match(/^(\d{4})-(\d{2})$/);
+  const isIsoMonth = Boolean(isoMonthMatch && Number(isoMonthMatch[2]) >= 1 && Number(isoMonthMatch[2]) <= 12);
+  const cleanM = cleanMonthName(periodKey);
+  const isNamedMonth = Boolean(cleanM && !isOneTimePeriod && !isAnnualPeriod && !isQuarterPeriod && !isNumericTermPeriod);
+  const isMonthlyPeriod = isIsoMonth || isNamedMonth;
 
   if (frequency === 'one_time') return isOneTimePeriod;
   if (frequency === 'annual') return isAnnualPeriod;
-  if (frequency === 'quarterly' || frequency === 'term') return isTermPeriod;
-  if (frequency === 'monthly') return isMonthlyPeriod || (!isOneTimePeriod && !isAnnualPeriod && !isTermPeriod);
-  return true;
+  if (frequency === 'quarterly') return isQuarterPeriod || isNumericTermPeriod;
+  if (frequency === 'term') return isQuarterPeriod || isNumericTermPeriod || isConfiguredTerm;
+  if (frequency === 'monthly') return isMonthlyPeriod;
+  return false;
 }
 
-export function normalizePeriodKeyForSession(sessionName: string, rawPeriodOrMonth: string): {
+export function normalizePeriodKeyForSession(
+  sessionInput: string | { name: string; startDate?: string | null; endDate?: string | null },
+  rawPeriodOrMonth: string,
+  configuredTermNames: readonly string[] = []
+): {
   periodKey: string;
   monthLabel: string;
 } {
+  const sessionObj = typeof sessionInput === 'string' ? { name: sessionInput } : sessionInput;
   const trimmed = rawPeriodOrMonth.trim();
-  const isoMonthMatch = trimmed.match(/^(\d{4})-(\d{2})$/);
-  if (isoMonthMatch) {
-    const monthNum = Number(isoMonthMatch[2]);
-    const months = getAcademicMonthsForSession(sessionName);
-    const matched = months.find((m) => m.monthIndex === monthNum);
-    return {
-      periodKey: trimmed,
-      monthLabel: matched?.label || trimmed,
-    };
+  const upper = trimmed.toUpperCase();
+
+  if (!trimmed) {
+    throw new DomainError({
+      code: ERROR_CODES.VALIDATION_FAILED,
+      message: 'Billing period is required.',
+      httpStatus: 422,
+    });
   }
+
+  if (/^(ADMISSION|ONE[-_\s]?TIME)$/.test(upper)) {
+    return { periodKey: 'ADMISSION', monthLabel: 'Admission Charge' };
+  }
+
+  if (/^(ANNUAL|YEARLY)$/.test(upper)) {
+    return { periodKey: 'ANNUAL', monthLabel: 'Annual Charge' };
+  }
+
+  const quarterMatch = upper.match(/^(?:QUARTER|Q)[-_ ]?(\d+)$/);
+  if (quarterMatch) {
+    const q = Number(quarterMatch[1]);
+    if (q < 1 || q > 4) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: `Invalid quarter '${trimmed}'. Allowed quarter identifiers are Q1, Q2, Q3, and Q4.`,
+        httpStatus: 422,
+      });
+    }
+    return { periodKey: `Q${q}`, monthLabel: `Quarter ${q}` };
+  }
+
+  const termMatch = upper.match(/^TERM[-_ ]?(\d+)$/);
+  if (termMatch) {
+    const t = Number(termMatch[1]);
+    if (t < 1 || t > 4) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: `Invalid term '${trimmed}'. Allowed term identifiers are TERM-1 through TERM-4.`,
+        httpStatus: 422,
+      });
+    }
+    return { periodKey: `TERM-${t}`, monthLabel: `Term ${t}` };
+  }
+
+  const matchedConfiguredTerm = configuredTermNames.find((t) => t.trim().toUpperCase() === upper);
+  if (matchedConfiguredTerm) {
+    return { periodKey: upper, monthLabel: matchedConfiguredTerm.trim() };
+  }
+
+  const validMonths = buildValidSessionMonths(sessionObj);
+  const firstMonthKey = validMonths[0]?.key;
+  const lastMonthKey = validMonths[validMonths.length - 1]?.key;
+
+  const isoMonthMatch = trimmed.match(/^(\d{4})-(\d{1,2})$/);
+  if (isoMonthMatch) {
+    const yr = Number(isoMonthMatch[1]);
+    const mo = Number(isoMonthMatch[2]);
+    if (isoMonthMatch[2]!.length !== 2 || mo < 1 || mo > 12) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: `Invalid billing month '${trimmed}'. Expected valid YYYY-MM format (01-12).`,
+        httpStatus: 422,
+      });
+    }
+    const canonicalKey = `${yr}-${String(mo).padStart(2, '0')}`;
+    const found = validMonths.find((m) => m.key === canonicalKey);
+    if (!found) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: `Billing month '${canonicalKey}' falls outside academic session ${sessionObj.name} (${firstMonthKey} to ${lastMonthKey}).`,
+        httpStatus: 422,
+      });
+    }
+    return { periodKey: found.key, monthLabel: found.label };
+  }
+
   const cleanMonth = cleanMonthName(trimmed);
   if (cleanMonth) {
-    const year = getCalendarYearForAcademicMonth(sessionName, cleanMonth);
+    const explicitYearMatch = trimmed.match(/\b(\d{4})\b/);
     const monthNum = getMonthNumber(cleanMonth);
-    return {
-      periodKey: `${year}-${String(monthNum).padStart(2, '0')}`,
-      monthLabel: `${cleanMonth} ${year}`,
-    };
+    if (explicitYearMatch) {
+      const explicitYear = Number(explicitYearMatch[1]);
+      const canonicalKey = `${explicitYear}-${String(monthNum).padStart(2, '0')}`;
+      const found = validMonths.find((m) => m.key === canonicalKey);
+      if (!found) {
+        throw new DomainError({
+          code: ERROR_CODES.VALIDATION_FAILED,
+          message: `Billing month '${trimmed}' (${canonicalKey}) falls outside academic session ${sessionObj.name} (${firstMonthKey} to ${lastMonthKey}).`,
+          httpStatus: 422,
+        });
+      }
+      return { periodKey: found.key, monthLabel: found.label };
+    }
+
+    const foundByMonth = validMonths.find((m) => m.monthIndex === monthNum);
+    if (!foundByMonth) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: `Month '${cleanMonth}' does not fall inside academic session ${sessionObj.name} boundaries.`,
+        httpStatus: 422,
+      });
+    }
+    return { periodKey: foundByMonth.key, monthLabel: foundByMonth.label };
   }
-  return {
-    periodKey: trimmed.toUpperCase(),
-    monthLabel: trimmed,
-  };
+
+  throw new DomainError({
+    code: ERROR_CODES.VALIDATION_FAILED,
+    message: `Unsupported billing period identifier '${trimmed}'. Use session month (e.g. April or 2026-04), Q1-Q4, TERM-1..4, ANNUAL, or ADMISSION.`,
+    httpStatus: 422,
+  });
 }
 
 /**
@@ -1228,8 +1390,16 @@ export async function generateStudentFeesFromStructure(params: {
   requirePermission(params.actor, 'finance.manage');
 
   return withTransaction(async (client) => {
-    const sessRes = await client.query<{ name: string; status: string }>(
-      `SELECT name, status FROM public.academic_sessions WHERE id = $1 AND school_id = $2 LIMIT 1`,
+    const sessRes = await client.query<{
+      name: string;
+      status: string;
+      start_date: string;
+      end_date: string;
+    }>(
+      `SELECT name, status, start_date::text, end_date::text
+       FROM public.academic_sessions
+       WHERE id = $1 AND school_id = $2
+       LIMIT 1`,
       [params.academicSessionId, params.actor.schoolId]
     );
     const sess = sessRes.rows[0];
@@ -1244,7 +1414,17 @@ export async function generateStudentFeesFromStructure(params: {
       });
     }
 
-    const normalized = normalizePeriodKeyForSession(sess.name, params.periodKey);
+    const termsRes = await client.query<{ name: string }>(
+      `SELECT name FROM public.exam_terms WHERE school_id = $1 AND academic_session_id = $2`,
+      [params.actor.schoolId, params.academicSessionId]
+    );
+    const configuredTerms = termsRes.rows.map((r) => r.name);
+
+    const normalized = normalizePeriodKeyForSession(
+      { name: sess.name, startDate: sess.start_date, endDate: sess.end_date },
+      params.periodKey,
+      configuredTerms
+    );
     const finalPeriodKey = normalized.periodKey;
     const finalLabel = params.monthLabel?.trim() || normalized.monthLabel;
 
@@ -1300,11 +1480,21 @@ export async function generateStudentFeesFromStructure(params: {
 
     let generatedCount = 0;
     let skippedCount = 0;
+    let compatibleStructureCount = 0;
 
     for (const fs of structsRes.rows) {
-      if (!params.feeStructureId && !isStructureCompatibleWithPeriod(fs.frequency, finalPeriodKey)) {
+      const compatible = isStructureCompatibleWithPeriod(fs.frequency, finalPeriodKey, configuredTerms);
+      if (!compatible) {
+        if (params.feeStructureId) {
+          throw new DomainError({
+            code: ERROR_CODES.VALIDATION_FAILED,
+            message: `Fee structure "${fs.category_name}" (${fs.frequency}) is not compatible with billing period "${finalPeriodKey}".`,
+            httpStatus: 422,
+          });
+        }
         continue;
       }
+      compatibleStructureCount++;
 
       const enrollments = await client.query<{ id: string; student_id: string }>(
         `SELECT id, student_id FROM public.student_enrollments
@@ -1362,6 +1552,14 @@ export async function generateStudentFeesFromStructure(params: {
         if (ins.rowCount && ins.rowCount > 0) generatedCount++;
         else skippedCount++;
       }
+    }
+
+    if (compatibleStructureCount === 0) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: `No active fee structures matched billing period "${finalPeriodKey}". Verify fee frequency and period format.`,
+        httpStatus: 422,
+      });
     }
 
     const result = { generatedCount, skippedCount, periodKey: finalPeriodKey, monthLabel: finalLabel };

@@ -159,8 +159,16 @@ async function main() {
       throw new Error(`Cycle ${i} /api/v1/auth/me failed with status ${meRes.res.status}`);
     }
 
+    const mustChangePassword = Boolean(meRes.body?.data?.user?.mustChangePassword);
     const dashRes = await requestWithJar(baseUrl, '/api/v1/admin/dashboard', jar);
-    if (dashRes.res.status !== 200) {
+    if (mustChangePassword) {
+      if (dashRes.res.status !== 403) {
+        throw new Error(
+          `Cycle ${i} expected 403 on /api/v1/admin/dashboard while mustChangePassword=true, got ${dashRes.res.status}`
+        );
+      }
+      console.log(`[OK] Cycle ${i} mustChangePassword=true read-lock verified (dashboard blocked with 403).`);
+    } else if (dashRes.res.status !== 200) {
       throw new Error(
         `Cycle ${i} /api/v1/admin/dashboard failed with status ${dashRes.res.status}: ${dashRes.body?.error?.message || ''}`
       );

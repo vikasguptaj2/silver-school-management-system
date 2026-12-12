@@ -23,8 +23,10 @@ coverage/
 # Certificates, keys, local docs archives & scratch outputs
 *.pem
 *.key
+supabase/certs/*.crt
 School_ERP_Production_Docs/
 scratch/
+.tmp-*
 
 # Backups & raw database dumps (never commit live school exports)
 backups/

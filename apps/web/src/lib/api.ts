@@ -905,6 +905,18 @@ class ApiClient {
         method: 'POST',
         body: JSON.stringify(body),
       }),
+    correctPublishedMarks: (body: {
+      examSubjectId: string;
+      enrollmentId: string;
+      assessmentStatus: 'present' | 'absent' | 'exempt';
+      marksObtained: number | null;
+      reason: string;
+      remarks?: string;
+    }) =>
+      this.request<ApiResponse<any>>('/results/marks/correct', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
     publishExam: (examId: string) =>
       this.request<ApiResponse<any>>(`/results/exams/${examId}/publish`, {
         method: 'POST',

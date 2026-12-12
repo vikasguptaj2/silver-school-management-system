@@ -20,12 +20,10 @@ export async function requireActor(
       httpStatus: 401,
     });
   }
-  const method = req.method.toUpperCase();
-  const isSafeMethod = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
-  if (!options?.allowMustChangePassword && !isSafeMethod && actor.mustChangePassword) {
+  if (!options?.allowMustChangePassword && actor.mustChangePassword) {
     throw new DomainError({
       code: ERROR_CODES.ACCESS_DENIED,
-      message: 'Temporary password must be changed before performing this action.',
+      message: 'Temporary password must be changed before accessing portal resources.',
       httpStatus: 403,
     });
   }

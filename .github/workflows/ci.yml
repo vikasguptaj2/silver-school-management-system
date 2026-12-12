@@ -64,3 +64,79 @@ jobs:
 
       - name: Production Next.js build check
         run: pnpm build
+
+  browser-e2e:
+    needs: verify
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sms_user
+          POSTGRES_PASSWORD: sms_password
+          POSTGRES_DB: sdicusasa_sms_dev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql://sms_user:sms_password@127.0.0.1:5432/sdicusasa_sms_dev
+      APP_ENV: local
+      ALLOW_LOCAL_PG_AUTH_FALLBACK: 'true'
+      AUTH_COOKIE_SECRET: ci_test_cookie_secret_minimum_32_characters_long_001
+      CRON_SECRET: ci_test_cron_secret_001
+      NEXT_PUBLIC_APP_URL: http://127.0.0.1:3000
+      E2E_BASE_URL: http://127.0.0.1:3000
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Provision CI database & build packages
+        run: |
+          pnpm db:local-setup
+          pnpm build
+
+      - name: Install Playwright Chromium & Firefox (isolated CI runner dir)
+        run: |
+          mkdir -p /tmp/pw
+          npm --prefix /tmp/pw install --no-save playwright
+          /tmp/pw/node_modules/.bin/playwright install chromium firefox
+
+      - name: Run Chromium & Firefox cross-browser acceptance suite
+        env:
+          PLAYWRIGHT_PATH: /tmp/pw/node_modules/playwright
+          E2E_ADMIN_EMAIL: admin.a@sdicusasa.test
+          E2E_ADMIN_PASSWORD: SmsLocalTest@2026!
+          E2E_TEACHER_ID: emp-demo-001
+          E2E_TEACHER_PASSWORD: SmsLocalTest@2026!
+          E2E_STUDENT_ADM_NO: adm-demo-001
+          E2E_STUDENT_PASSWORD: SmsLocalTest@2026!
+          E2E_GUARDIAN_ID: parent.a@sdicusasa.test
+          E2E_GUARDIAN_PASSWORD: SmsLocalTest@2026!
+        run: |
+          pnpm --filter web start --port 3000 &
+          SERVER_PID=$!
+          for i in $(seq 1 30); do
+            if curl -sSf http://127.0.0.1:3000/api/v1/health >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          node e2e/cross-browser-acceptance.mjs || (kill $SERVER_PID 2>/dev/null || true; exit 1)
+          kill $SERVER_PID 2>/dev/null || true

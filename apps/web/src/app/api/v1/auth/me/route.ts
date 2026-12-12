@@ -7,8 +7,21 @@ import { getRequestId, jsonOk, toErrorResponse } from '@/server/observability/ht
 export async function GET(req: NextRequest) {
   const requestId = getRequestId(req);
   try {
-    const actor = await requireActor(req, { verifyCsrf: false });
+    const actor = await requireActor(req, { verifyCsrf: false, allowMustChangePassword: true });
     const serialized = serializeActorForClient(actor);
+
+    if (actor.mustChangePassword) {
+      return jsonOk(
+        {
+          user: serialized,
+          profile: {
+            fullName: actor.fullName,
+            email: actor.email,
+          },
+        },
+        requestId
+      );
+    }
 
     let extraProfile: Record<string, unknown> = {};
     if (actor.activeRole === 'teacher' && actor.teacherId) {

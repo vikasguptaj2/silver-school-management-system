@@ -1,3 +1,4 @@
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -66,7 +67,24 @@ function resolvePgSslOption(connectionString) {
   try {
     const host = new URL(connectionString).hostname.toLowerCase();
     if (host !== 'localhost' && host !== '127.0.0.1' && host !== '::1') {
-      return { rejectUnauthorized: false };
+      const caPath =
+        process.env.PGSSLROOTCERT ||
+        process.env.DATABASE_SSL_CA ||
+        path.join(repoRoot, 'supabase', 'certs', 'supabase-ca.crt');
+      if (caPath && caPath.includes('-----BEGIN CERTIFICATE-----')) {
+        return { rejectUnauthorized: true, ca: caPath.replace(/\\n/g, '\n') };
+      }
+      if (caPath) {
+        try {
+          const stat = fsSync.statSync(caPath);
+          if (stat.isFile()) {
+            return { rejectUnauthorized: true, ca: fsSync.readFileSync(caPath, 'utf8') };
+          }
+        } catch {
+          // Use system CA store cleanly
+        }
+      }
+      return { rejectUnauthorized: true };
     }
   } catch {
     // Fallback to pg default

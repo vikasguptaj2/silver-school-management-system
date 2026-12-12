@@ -400,6 +400,23 @@ async function evaluatePromotionItems(
       : { rows: [] };
   const existingTargetStudents = new Set(existingTargetRes.rows.map((r) => r.student_id));
 
+  const preparedGradRes =
+    enrollmentIds.length > 0
+      ? await queryFn<{ source_enrollment_id: string }>(
+          `SELECT pi.source_enrollment_id
+           FROM public.promotion_items pi
+           JOIN public.promotion_batches pb ON pb.id = pi.batch_id
+           WHERE pb.school_id = $1
+             AND pb.target_session_id = $2
+             AND pb.status = 'completed'
+             AND pi.status = 'committed'
+             AND pi.decision = 'graduate'
+             AND pi.source_enrollment_id = ANY($3::uuid[])`,
+          [params.schoolId, params.targetSessionId, enrollmentIds]
+        )
+      : { rows: [] };
+  const preparedGradSources = new Set(preparedGradRes.rows.map((r) => r.source_enrollment_id));
+
   const targetSectionIds = Array.from(
     new Set(
       params.items
@@ -450,12 +467,19 @@ async function evaluatePromotionItems(
   }
 
   const evaluated = [];
+  const seenSourceEnrollmentIds = new Set<string>();
   let validCount = 0;
   let invalidCount = 0;
 
   for (const item of params.items) {
     const src = srcMap.get(item.sourceEnrollmentId);
     const errors: string[] = [];
+
+    if (seenSourceEnrollmentIds.has(item.sourceEnrollmentId)) {
+      errors.push('Duplicate enrollment decision inside the same promotion batch.');
+    } else {
+      seenSourceEnrollmentIds.add(item.sourceEnrollmentId);
+    }
 
     if (!src) {
       errors.push('Source enrollment not found in source academic session.');
@@ -471,6 +495,16 @@ async function evaluatePromotionItems(
       } else if (item.decision === 'graduate') {
         if (!src.is_terminal) {
           errors.push(`Class ${src.class_name} is not configured as a terminal grade.`);
+        } else if (existingTargetStudents.has(src.student_id)) {
+          errors.push('Student already has an enrollment in destination session.');
+        } else if (preparedGradSources.has(src.id)) {
+          errors.push('Graduation decision has already been scheduled for destination session.');
+        }
+      } else if (item.decision === 'transfer' || item.decision === 'withdraw') {
+        if (targetSession.status === 'draft') {
+          errors.push(
+            `Immediate '${item.decision}' exits must use the Student Lifecycle (${item.decision}) action with an effective date rather than draft next-year rollover.`
+          );
         }
       } else if (item.decision === 'change_section') {
         errors.push('Section transfers inside the active year should use the in-session transfer action.');
@@ -759,6 +793,26 @@ export async function executePromotionBatch(params: {
             ]
           );
           committedCount++;
+        } else if (item.decision === 'graduate' && targetIsDraft) {
+          // Preparing future year-end graduation into a draft session keeps current Class 12 enrollment active
+          // until session rollover executes via app_activate_academic_session.
+          await client.query(
+            `INSERT INTO public.enrollment_events (
+               school_id, enrollment_id, event_type, effective_date,
+               from_offering_id, from_section_id, from_status, to_status, reason, actor_id
+             ) VALUES ($1, $2, 'prepared', $3::date, $4, $5, $6, 'graduated_prepared', $7, $8)`,
+            [
+              params.actor.schoolId,
+              src.id,
+              evalLocked.targetSession.start_date,
+              src.class_offering_id,
+              src.section_id,
+              src.status,
+              item.reason ?? 'Scheduled graduation at academic session rollover',
+              params.actor.userId,
+            ]
+          );
+          committedCount++;
         } else if (item.decision === 'graduate' || item.decision === 'transfer' || item.decision === 'withdraw') {
           const sourceNewStatus =
             item.decision === 'graduate' ? 'graduated' : item.decision === 'withdraw' ? 'withdrawn' : 'transferred';
@@ -775,8 +829,8 @@ export async function executePromotionBatch(params: {
             [src.student_id, sourceNewStatus]
           );
           await client.query(
-            `INSERT INTO public.enrollment_events (school_id, enrollment_id, event_type, from_status, to_status, reason, actor_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+            `INSERT INTO public.enrollment_events (school_id, enrollment_id, event_type, effective_date, from_status, to_status, reason, actor_id)
+             VALUES ($1, $2, $3, CURRENT_DATE, $4, $5, $6, $7)`,
             [params.actor.schoolId, src.id, eventType, src.status, sourceNewStatus, item.reason ?? sourceNewStatus, params.actor.userId]
           );
           committedCount++;
@@ -926,13 +980,14 @@ export async function assertSectionCapacityAvailable(
 
 export async function applyEnrollmentLifecycleAction(params: {
   actor: AuthenticatedActor;
-  action: 'section_transfer' | 'stream_change' | 'withdraw' | 'readmission';
+  action: 'section_transfer' | 'stream_change' | 'graduate' | 'withdraw' | 'transfer' | 'readmission';
   studentId: string;
   enrollmentId?: string;
   academicSessionId?: string;
   targetOfferingId?: string;
   targetSectionId?: string;
   rollNumber?: string | null;
+  effectiveDate?: string;
   reason: string;
   requestId: string;
 }) {
@@ -1059,22 +1114,31 @@ export async function applyEnrollmentLifecycleAction(params: {
       id: string;
       academic_session_id: string;
       session_status: string;
+      session_start_date: string;
+      session_end_date: string;
       class_offering_id: string;
       class_id: string;
+      is_terminal: boolean;
       section_id: string;
       status: string;
     }>(
       params.enrollmentId
-        ? `SELECT se.id, se.academic_session_id, sess.status AS session_status, se.class_offering_id, co.class_id, se.section_id, se.status
+        ? `SELECT se.id, se.academic_session_id, sess.status AS session_status,
+                  sess.start_date::text AS session_start_date, sess.end_date::text AS session_end_date,
+                  se.class_offering_id, co.class_id, c.is_terminal, se.section_id, se.status
            FROM public.student_enrollments se
            JOIN public.academic_sessions sess ON sess.id = se.academic_session_id
            JOIN public.class_offerings co ON co.id = se.class_offering_id
+           JOIN public.classes c ON c.id = co.class_id
            WHERE se.id = $1 AND se.student_id = $2 AND se.school_id = $3
            FOR UPDATE OF se`
-        : `SELECT se.id, se.academic_session_id, sess.status AS session_status, se.class_offering_id, co.class_id, se.section_id, se.status
+        : `SELECT se.id, se.academic_session_id, sess.status AS session_status,
+                  sess.start_date::text AS session_start_date, sess.end_date::text AS session_end_date,
+                  se.class_offering_id, co.class_id, c.is_terminal, se.section_id, se.status
            FROM public.student_enrollments se
            JOIN public.academic_sessions sess ON sess.id = se.academic_session_id
            JOIN public.class_offerings co ON co.id = se.class_offering_id
+           JOIN public.classes c ON c.id = co.class_id
            WHERE se.student_id = $1 AND se.school_id = $2
              ${params.academicSessionId ? 'AND se.academic_session_id = $3' : "AND se.status IN ('active', 'prepared')"}
            ORDER BY se.status = 'active' DESC, sess.start_date DESC
@@ -1095,18 +1159,51 @@ export async function applyEnrollmentLifecycleAction(params: {
       throw new DomainError({ code: ERROR_CODES.SESSION_LOCKED, message: 'Cannot modify enrollment in an archived session.', httpStatus: 409 });
     }
 
-    if (params.action === 'withdraw') {
+    if (params.action === 'withdraw' || params.action === 'transfer' || params.action === 'graduate') {
+      if (enr.status !== 'active' && enr.status !== 'prepared') {
+        throw new DomainError({
+          code: ERROR_CODES.VERSION_CONFLICT,
+          message: `Cannot perform '${params.action}' on an enrollment with status '${enr.status}'.`,
+          httpStatus: 409,
+        });
+      }
+      if (params.action === 'graduate' && !enr.is_terminal) {
+        throw new DomainError({
+          code: ERROR_CODES.VALIDATION_FAILED,
+          message: 'Immediate graduation is only allowed for a terminal class enrollment.',
+          httpStatus: 422,
+        });
+      }
+
+      const nextStatus =
+        params.action === 'transfer'
+          ? 'transferred'
+          : params.action === 'graduate'
+          ? 'graduated'
+          : 'withdrawn';
+
+      if (
+        params.effectiveDate &&
+        (params.effectiveDate < enr.session_start_date || params.effectiveDate > enr.session_end_date)
+      ) {
+        throw new DomainError({
+          code: ERROR_CODES.VALIDATION_FAILED,
+          message: `Effective date ${params.effectiveDate} must fall within academic session dates (${enr.session_start_date} to ${enr.session_end_date}).`,
+          httpStatus: 422,
+        });
+      }
+
       await client.query(
         `UPDATE public.student_enrollments
-         SET status = 'withdrawn', completed_at = now(), version = version + 1, updated_at = now()
+         SET status = $2, completed_at = COALESCE($3::timestamptz, now()), version = version + 1, updated_at = now()
          WHERE id = $1`,
-        [enr.id]
+        [enr.id, nextStatus, params.effectiveDate ? `${params.effectiveDate}T00:00:00Z` : null]
       );
       await client.query(
-        `UPDATE public.students SET identity_status = 'withdrawn', updated_at = now() WHERE id = $1`,
-        [params.studentId]
+        `UPDATE public.students SET identity_status = $2, updated_at = now() WHERE id = $1`,
+        [params.studentId, nextStatus]
       );
-      if (student.profile_id) {
+      if ((params.action === 'withdraw' || params.action === 'transfer') && student.profile_id) {
         await client.query(
           `UPDATE public.school_memberships SET status = 'suspended', updated_at = now()
            WHERE school_id = $1 AND user_id = $2 AND role = 'student'`,
@@ -1121,23 +1218,35 @@ export async function applyEnrollmentLifecycleAction(params: {
 
       await client.query(
         `INSERT INTO public.enrollment_events (
-           school_id, enrollment_id, event_type, from_offering_id, from_section_id, from_status, to_status, reason, actor_id
-         ) VALUES ($1, $2, 'withdrawn', $3, $4, $5, 'withdrawn', $6, $7)`,
-        [params.actor.schoolId, enr.id, enr.class_offering_id, enr.section_id, enr.status, params.reason, params.actor.userId]
+           school_id, enrollment_id, event_type, effective_date, from_offering_id, from_section_id, from_status, to_status, reason, actor_id
+         ) VALUES ($1, $2, $3, COALESCE($4::date, CURRENT_DATE), $5, $6, $7, $8, $9, $10)`,
+        [
+          params.actor.schoolId,
+          enr.id,
+          nextStatus,
+          params.effectiveDate ?? null,
+          enr.class_offering_id,
+          enr.section_id,
+          enr.status,
+          nextStatus,
+          params.reason,
+          params.actor.userId,
+        ]
       );
 
       await writeAuditLog(client, {
         schoolId: params.actor.schoolId,
         actorId: params.actor.userId,
         actorRole: params.actor.activeRole,
-        operation: 'enrollment.withdraw',
+        operation: `enrollment.${params.action}`,
         resourceType: 'student_enrollment',
         resourceId: enr.id,
         requestId: params.requestId,
         reason: params.reason,
+        changes: { effectiveDate: params.effectiveDate ?? null, toStatus: nextStatus },
       });
 
-      return { enrollmentId: enr.id, status: 'withdrawn', action: 'withdraw' };
+      return { enrollmentId: enr.id, status: nextStatus, action: params.action, effectiveDate: params.effectiveDate ?? null };
     }
 
     // section_transfer or stream_change inside the same session

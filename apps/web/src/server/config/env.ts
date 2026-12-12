@@ -18,6 +18,9 @@ const envSchema = z.object({
   NEXT_PUBLIC_DEMO_MODE: z.string().optional(),
   NEXT_PUBLIC_APP_URL: z.string().default('http://localhost:3000'),
   DATABASE_URL: z.string().optional(),
+  DATABASE_POOL_MAX: z.coerce.number().int().min(1).max(100).optional(),
+  DATABASE_SSL_CA: z.string().optional(),
+  DATABASE_SSL_MODE: z.enum(['disable', 'require', 'verify-ca', 'verify-full']).optional(),
   AUTH_COOKIE_SECRET: z.string().optional(),
   NEXT_PUBLIC_SUPABASE_URL: z.string().optional(),
   NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: z.string().optional(),
@@ -62,6 +65,14 @@ export function getServerEnv(): ServerEnv {
   const rzpKey = parsed.NEXT_PUBLIC_RAZORPAY_KEY_ID;
   if (parsed.APP_ENV !== 'production' && rzpKey && rzpKey.startsWith('rzp_live_')) {
     throw new Error('SECURITY VIOLATION: Live Razorpay keys (rzp_live_*) are forbidden outside production');
+  }
+
+  if (
+    (parsed.APP_ENV === 'production' || parsed.APP_ENV === 'staging') &&
+    (parsed.DATABASE_SSL_MODE === 'disable' || (parsed.DATABASE_URL && /sslmode=disable/i.test(parsed.DATABASE_URL))) &&
+    !isLocalIsolatedDatabaseUrl(parsed.DATABASE_URL)
+  ) {
+    throw new Error('SECURITY VIOLATION: Disabling PostgreSQL TLS is forbidden for remote databases in staging/production');
   }
 
   cachedEnv = parsed;
