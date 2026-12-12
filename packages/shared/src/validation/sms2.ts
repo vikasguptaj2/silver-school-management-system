@@ -50,6 +50,7 @@ export const mediaPurposeEnum = z.enum([
   'teacher_photo',
   'student_photo',
   'admission_document',
+  'student_document',
   'homework_attachment',
   'homework_submission',
   'report_card',
@@ -65,17 +66,31 @@ export const mediaSignUploadSchema = z.object({
   bytes: z.number().int().positive().max(10 * 1024 * 1024),
   ownerType: z.string().trim().max(64).optional(),
   ownerId: uuidSchema.optional(),
+  documentType: z
+    .string()
+    .trim()
+    .min(2)
+    .max(64)
+    .regex(/^[a-z0-9][a-z0-9_-]*$/, 'Document type must be lowercase alphanumeric/underscore')
+    .optional(),
+  draftId: uuidSchema.optional(),
+  draftToken: z.string().trim().min(10).max(500).optional(),
+  applicationNumber: z.string().trim().min(4).max(64).optional(),
+  trackingToken: z.string().trim().min(8).max(256).optional(),
+  academicSessionId: uuidSchema.optional(),
 });
 
 export const mediaFinalizeSchema = z.object({
   assetId: uuidSchema,
   publicId: z.string().trim().min(1).max(300),
   resourceType: z.enum(['image', 'raw', 'video']),
-  format: z.string().trim().min(1).max(32),
+  format: z.string().trim().max(32).optional().default(''),
   bytes: z.number().int().positive(),
   width: z.number().int().positive().optional(),
   height: z.number().int().positive().optional(),
   secureUrl: z.string().url().max(700),
+  cloudinaryAssetId: z.string().trim().max(128).optional(),
+  providerVersion: z.union([z.string(), z.number()]).optional(),
   uploadToken: z.string().trim().min(16).max(512).optional(),
 });
 
