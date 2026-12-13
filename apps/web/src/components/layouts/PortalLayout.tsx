@@ -8,6 +8,7 @@ import { useAuth } from '../../hooks/useAuth';
 import { useAcademicSession } from '../../hooks/useAcademicSession';
 import { AcademicContextHeader } from '../academic/AcademicContextHeader';
 import { AcademicSessionSelector } from '../academic/AcademicSessionSelector';
+import { resolvePortalPath, resolvePortalRole } from '@sdicusasa/shared';
 import { ShieldAlert } from 'lucide-react';
 import { Button } from '../ui/Button';
 
@@ -58,7 +59,9 @@ export function PortalLayout({
   }
 
   // Friendly Access Restricted Screen (If User Role is Not Allowed for this page)
-  if (user && user.role !== role) {
+  const effectiveUserPortalRole = user ? resolvePortalRole(user.activeRole || user.role) : null;
+  if (user && effectiveUserPortalRole !== role) {
+    const userPortalPath = resolvePortalPath(user.activeRole || user.role);
     return (
       <div className="h-screen w-screen bg-slate-950 flex items-center justify-center p-4">
         <div className="max-w-md w-full bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 text-center space-y-5 shadow-2xl animate-in fade-in">
@@ -69,7 +72,7 @@ export function PortalLayout({
           <div className="space-y-2">
             <h2 className="text-xl sm:text-2xl font-black text-white tracking-tight">Access Restricted</h2>
             <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-              You are not allowed to access this section with your current account (<strong className="text-amber-400 capitalize">{user.role}</strong>).
+              You are not allowed to access this section with your current account (<strong className="text-amber-400 capitalize">{user.activeRole || user.role}</strong>).
             </p>
           </div>
 
@@ -80,16 +83,10 @@ export function PortalLayout({
 
           <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
             <Button
-              onClick={() => {
-                if (user.role === 'admin') router.push('/admin');
-                else if (user.role === 'teacher') router.push('/teacher');
-                else if (user.role === 'parent') router.push('/parent');
-                else if (user.role === 'student') router.push('/student');
-                else router.push('/');
-              }}
+              onClick={() => router.push(userPortalPath)}
               className="w-full justify-center bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold py-2.5 rounded-xl shadow-xs"
             >
-              Go to My {user.role.charAt(0).toUpperCase() + user.role.slice(1)} Dashboard
+              Go to My {(effectiveUserPortalRole || 'home').charAt(0).toUpperCase() + (effectiveUserPortalRole || 'home').slice(1)} Dashboard
             </Button>
             <Button
               variant="outline"

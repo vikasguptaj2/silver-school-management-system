@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
+import { AdminWorkspaceTabs } from '../../../components/admin/AdminWorkspaceTabs';
 import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
 import { Badge } from '../../../components/ui/Badge';
@@ -368,6 +369,7 @@ export default function AdminClassesPage() {
       title="Class Management"
       subtitle="Configure Academic Classes (Class 1 to 12), Manage Student Enrolment & Teacher Allocations"
     >
+      <AdminWorkspaceTabs group="academics" />
       {/* Toast Notification */}
       {toastMessage && (
         <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center justify-between shadow-xs animate-in fade-in">
@@ -384,7 +386,7 @@ export default function AdminClassesPage() {
         <div>
           <h4 className="font-bold text-sm text-indigo-950 flex items-center gap-2">
             <Layers className="w-4 h-4 text-indigo-600" />
-            Samudri Devi Inter College — Standard Class Hierarchy & Sections
+            Standard Class Hierarchy &amp; Sections
           </h4>
           <p className="text-slate-600 mt-0.5">
             Configure academic sessions, sections, class offerings, and scoped teacher assignments.

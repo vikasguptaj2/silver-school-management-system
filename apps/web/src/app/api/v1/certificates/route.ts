@@ -10,9 +10,18 @@ export async function GET(req: NextRequest) {
   try {
     const actor = await requireActor(req, { verifyCsrf: false });
     if (actor.activeRole === 'student' || actor.activeRole === 'guardian') {
-      const ids = actor.activeRole === 'student'
-        ? [actor.studentId ?? '00000000-0000-0000-0000-000000000000']
-        : Array.from(actor.linkedStudentIds);
+      const requestedStudentId = req.nextUrl.searchParams.get('studentId');
+      let ids: string[];
+      if (actor.activeRole === 'student') {
+        ids = [actor.studentId ?? '00000000-0000-0000-0000-000000000000'];
+      } else if (requestedStudentId) {
+        if (!actor.linkedStudentIds.has(requestedStudentId)) {
+          return jsonOk([], requestId);
+        }
+        ids = [requestedStudentId];
+      } else {
+        ids = Array.from(actor.linkedStudentIds);
+      }
       const res = await withRlsTransaction({ userId: actor.userId, role: 'authenticated' }, (client) =>
         client.query(
           `SELECT * FROM public.certificates WHERE school_id = $1 AND student_id = ANY($2::uuid[]) ORDER BY created_at DESC`,

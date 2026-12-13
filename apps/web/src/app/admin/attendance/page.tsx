@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState, useCallback } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
+import { AdminWorkspaceTabs } from '../../../components/admin/AdminWorkspaceTabs';
 import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
 import { Badge } from '../../../components/ui/Badge';
@@ -10,6 +11,7 @@ import { Select } from '../../../components/ui/Select';
 import { Modal } from '../../../components/ui/Modal';
 import { api } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
+import { useAcademicSession } from '../../../hooks/useAcademicSession';
 import { CalendarCheck, CheckCircle2, XCircle, Clock, Lock, Unlock, Edit2, History, AlertCircle } from 'lucide-react';
 
 type AttendanceStatus = 'present' | 'absent' | 'late' | 'leave' | 'half_day';
@@ -47,6 +49,7 @@ interface AttendanceClassOption {
 }
 
 export default function AdminAttendancePage() {
+  const { selectedSessionId } = useAcademicSession();
   const [attendanceRecords, setAttendanceRecords] = useState<AdminAttendanceRecord[]>([]);
   const [corrections, setCorrections] = useState<AttendanceCorrectionItem[]>([]);
   const [classes, setClasses] = useState<AttendanceClassOption[]>([]);
@@ -65,9 +68,13 @@ export default function AdminAttendancePage() {
     setIsLoading(true);
     try {
       const [attRes, corrRes, classRes] = await Promise.all([
-        api.attendance.list({ date: selectedDate, classId: selectedClass || undefined }),
+        api.attendance.list({
+          date: selectedDate,
+          classId: selectedClass || undefined,
+          academicSessionId: selectedSessionId || undefined,
+        }),
         api.attendance.getCorrections({ date: selectedDate, limit: 30 }),
-        api.classes.list(),
+        api.classes.list(selectedSessionId || undefined),
       ]);
 
       if (attRes.data) setAttendanceRecords(attRes.data);
@@ -78,7 +85,7 @@ export default function AdminAttendancePage() {
     } finally {
       setIsLoading(false);
     }
-  }, [selectedDate, selectedClass]);
+  }, [selectedDate, selectedClass, selectedSessionId]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -152,6 +159,7 @@ export default function AdminAttendancePage() {
 
   return (
     <PortalLayout role="admin" title="School Attendance Monitor" subtitle="Daily & Class-wise Student Attendance Logs, Date Locking & Audited Corrections">
+      <AdminWorkspaceTabs group="academics" />
       {statusMessage && (
         <div
           className={`p-3.5 rounded-xl border text-xs font-semibold flex items-center gap-2 ${

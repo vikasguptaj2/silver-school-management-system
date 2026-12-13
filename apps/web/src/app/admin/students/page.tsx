@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import Link from 'next/link';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
@@ -13,10 +12,18 @@ import {
   IssuedCredentialBanner,
   type IssuedCredentialNotice,
 } from '../../../components/admin/IssuedCredentialBanner';
+import { GlobalGuardiansTab } from '../../../components/admin/GlobalGuardiansTab';
+import {
+  StudentProfileModal,
+  type UnifiedStudentItem,
+  type StudentEnrollmentHistory,
+  type StudentGuardianItem,
+  type StudentVaultDocumentItem,
+} from '../../../components/admin/StudentProfileModal';
 import { api, formatApiError } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
 import { useAcademicSession } from '../../../hooks/useAcademicSession';
-import { Plus, UserCheck, Eye, AlertCircle, KeyRound, Power, CheckCircle, FileText, Download, ExternalLink, UploadCloud } from 'lucide-react';
+import { Plus, UserCheck, Eye, AlertCircle, KeyRound, Power, CheckCircle, ChevronLeft, ChevronRight } from 'lucide-react';
 
 interface ClassSectionOption {
   id: string;
@@ -33,63 +40,10 @@ interface AdminClassOption {
   sections?: ClassSectionOption[];
 }
 
-interface AdminStudentItem {
-  id: string;
-  admissionNumber: string;
-  rollNumber?: string | null;
-  firstName: string;
-  middleName?: string | null;
-  lastName: string;
-  dateOfBirth: string;
-  gender: string;
-  admissionDate?: string;
-  initialAdmittedAt?: string;
-  fatherName?: string | null;
-  contactPhone?: string | null;
-  emergencyContact?: string | null;
-  status: string;
-  identityStatus?: string;
-  provisioningStatus?: string;
-  provisioningError?: string | null;
-  class?: { name?: string } | null;
-  user?: { email?: string } | null;
-}
-
-interface StudentEnrollmentHistory {
-  id: string;
-  sessionName?: string;
-  className?: string;
-  sectionName?: string;
-  status: string;
-}
-
-interface StudentGuardianItem {
-  linkId: string;
-  fullName: string;
-  relationship: string;
-  phone: string;
-  verificationStatus: string;
-}
-
 interface BulkImportPreview {
   validRows?: number;
   totalRows?: number;
   failedRows?: number;
-}
-
-interface StudentVaultDocumentItem {
-  id: string;
-  academicSessionId?: string | null;
-  sessionName?: string | null;
-  sourceApplicationNumber?: string | null;
-  mediaAssetId: string;
-  documentType: string;
-  title: string;
-  versionNumber: number;
-  verificationStatus: string;
-  fileName?: string | null;
-  resourceType?: string;
-  format?: string | null;
 }
 
 export default function AdminStudentsPage() {
@@ -98,14 +52,25 @@ export default function AdminStudentsPage() {
     selectedSessionId,
     isReadOnlySession,
   } = useAcademicSession();
-  const [students, setStudents] = useState<AdminStudentItem[]>([]);
+  const [workspaceTab, setWorkspaceTab] = useState<'directory' | 'guardians'>(() => {
+    if (typeof window !== 'undefined') {
+      return new URLSearchParams(window.location.search).get('tab') === 'guardians'
+        ? 'guardians'
+        : 'directory';
+    }
+    return 'directory';
+  });
+  const [students, setStudents] = useState<UnifiedStudentItem[]>([]);
   const [classes, setClasses] = useState<AdminClassOption[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [selectedClass, setSelectedClass] = useState('');
-  const [selectedStudent, setSelectedStudent] = useState<AdminStudentItem | null>(null);
+  const [page, setPage] = useState(1);
+  const [totalStudents, setTotalStudents] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [selectedStudent, setSelectedStudent] = useState<UnifiedStudentItem | null>(null);
 
   // Password Management State
   const [newPassword, setNewPassword] = useState('');
@@ -129,10 +94,10 @@ export default function AdminStudentsPage() {
     academicSessionId: '',
     admissionDate: new Date().toISOString().slice(0, 10),
     contactPhone: '',
-    addressLine1: 'Village Usasa, Rasra Road',
-    city: 'Ballia',
-    state: 'Uttar Pradesh',
-    pincode: '277124',
+    addressLine1: '',
+    city: '',
+    state: '',
+    pincode: '',
     fatherName: '',
     motherName: '',
     emergencyContact: '',
@@ -181,13 +146,17 @@ export default function AdminStudentsPage() {
           search: search.trim() || undefined,
           classOfferingId: selectedOfferingFilter,
           classId: selectedClassIdFilter,
-          limit: 100,
+          page,
+          limit: 25,
         }),
         api.classes.list(selectedSessionId || undefined),
       ]);
 
       if (stuRes.status === 'fulfilled' && stuRes.value?.data) {
         setStudents(stuRes.value.data);
+        const pag = stuRes.value.pagination as { total?: number; totalPages?: number } | undefined;
+        setTotalStudents(pag?.total ?? stuRes.value.data.length);
+        setTotalPages(Math.max(1, pag?.totalPages ?? 1));
       }
       if (classRes.status === 'fulfilled' && classRes.value?.data) {
         const activeClasses = classRes.value.data.filter((c: AdminClassOption) => c.status === 'active' || !c.status);
@@ -210,7 +179,14 @@ export default function AdminStudentsPage() {
     } finally {
       setIsLoading(false);
     }
-  }, [search, selectedSessionId, selectedOfferingFilter, selectedClassIdFilter]);
+  }, [search, selectedSessionId, selectedOfferingFilter, selectedClassIdFilter, page]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setPage(1);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [selectedSessionId, selectedClass, search]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -260,10 +236,10 @@ export default function AdminStudentsPage() {
           academicSessionId: selectedSessionId || sessions.find((s) => s.isCurrent || s.isDefault)?.id || sessions[0]?.id || '',
           admissionDate: new Date().toISOString().slice(0, 10),
           contactPhone: '',
-          addressLine1: 'Village Usasa, Rasra Road',
-          city: 'Ballia',
-          state: 'Uttar Pradesh',
-          pincode: '277124',
+          addressLine1: '',
+          city: '',
+          state: '',
+          pincode: '',
           fatherName: '',
           motherName: '',
           emergencyContact: '',
@@ -304,7 +280,7 @@ export default function AdminStudentsPage() {
     }
   };
 
-  const handleOpenStudentOverview = async (stu: AdminStudentItem) => {
+  const handleOpenStudentOverview = async (stu: UnifiedStudentItem) => {
     setSelectedStudent(stu);
     setStudentDetail(null);
     setStudentVaultDocs([]);
@@ -453,7 +429,7 @@ export default function AdminStudentsPage() {
     }
   };
 
-  const handleRetryProvisioning = async (student: AdminStudentItem) => {
+  const handleRetryProvisioning = async (student: UnifiedStudentItem) => {
     try {
       const res = await api.students.retryProvisioning(student.id);
       const data = res.data as {
@@ -540,10 +516,10 @@ export default function AdminStudentsPage() {
         sectionId: defaultSectionId,
         rollNumber: rollNumber || undefined,
         contactPhone: phone,
-        addressLine1: 'Village Usasa, Rasra Road',
-        city: 'Ballia',
-        state: 'Uttar Pradesh',
-        pincode: '277124',
+        addressLine1: '',
+        city: '',
+        state: '',
+        pincode: '',
       };
     });
     try {
@@ -567,7 +543,7 @@ export default function AdminStudentsPage() {
     }
   };
 
-  const handleToggleStatus = async (student: AdminStudentItem) => {
+  const handleToggleStatus = async (student: UnifiedStudentItem) => {
     const isCurrentlyActive = (student.status || '').toLowerCase() === 'active';
     const targetStatus = isCurrentlyActive ? 'inactive' : 'active';
 
@@ -602,7 +578,7 @@ export default function AdminStudentsPage() {
     }
   };
 
-  const handleOpenPasswordModal = (student: AdminStudentItem) => {
+  const handleOpenPasswordModal = (student: UnifiedStudentItem) => {
     setSelectedStudent(student);
     setNewPassword('');
     setConfirmPassword('');
@@ -651,7 +627,35 @@ export default function AdminStudentsPage() {
   };
 
   return (
-    <PortalLayout role="admin" title="Student Directory" subtitle="Manage Student Enrollment, Credentials & Portal Access">
+    <PortalLayout role="admin" title="Students & Parents" subtitle="Manage Enrolled Students, Unified Profiles, Documents & Parent Directory">
+      {/* Workspace Tabs */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-2 text-xs font-bold">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setWorkspaceTab('directory')}
+            className={`px-3.5 py-2 rounded-xl transition-all cursor-pointer ${
+              workspaceTab === 'directory' ? 'bg-indigo-600 text-white shadow-xs' : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            Student Directory ({totalStudents})
+          </button>
+          <button
+            type="button"
+            onClick={() => setWorkspaceTab('guardians')}
+            className={`px-3.5 py-2 rounded-xl transition-all cursor-pointer ${
+              workspaceTab === 'guardians' ? 'bg-indigo-600 text-white shadow-xs' : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            Parents &amp; Guardians
+          </button>
+        </div>
+      </div>
+
+      {workspaceTab === 'guardians' ? (
+        <GlobalGuardiansTab academicSessionId={selectedSessionId || undefined} />
+      ) : (
+        <>
       {/* Toast Notification */}
       {successToast && (
         <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center justify-between shadow-xs animate-in fade-in">
@@ -675,12 +679,18 @@ export default function AdminStudentsPage() {
             <Input
               placeholder="Search by name or Adm No..."
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
             />
           </div>
           <select
             value={selectedClass}
-            onChange={(e) => setSelectedClass(e.target.value)}
+            onChange={(e) => {
+              setSelectedClass(e.target.value);
+              setPage(1);
+            }}
             className="px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600"
           >
             <option value="">All Classes</option>
@@ -793,6 +803,31 @@ export default function AdminStudentsPage() {
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+        {!isLoading && totalPages > 1 && (
+          <div className="px-6 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-between text-xs text-slate-600">
+            <span>Showing page {page} of {totalPages} ({totalStudents} total students)</span>
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="gap-1"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" /> Previous
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={page >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                className="gap-1"
+              >
+                Next <ChevronRight className="w-3.5 h-3.5" />
+              </Button>
+            </div>
           </div>
         )}
       </Card>
@@ -1015,306 +1050,32 @@ export default function AdminStudentsPage() {
         </form>
       </Modal>
 
-      {/* View Student Modal */}
-      <Modal
-        isOpen={Boolean(selectedStudent) && !isPasswordModalOpen}
+      {/* Unified 8-Tab Student Profile Modal */}
+      <StudentProfileModal
+        student={isPasswordModalOpen ? null : selectedStudent}
+        selectedSessionId={selectedSessionId}
+        isReadOnlySession={isReadOnlySession}
+        studentDetail={studentDetail}
+        studentVaultDocs={studentVaultDocs}
+        vaultUploading={vaultUploading}
+        vaultDocType={vaultDocType}
+        setVaultDocType={setVaultDocType}
+        vaultDocTitle={vaultDocTitle}
+        setVaultDocTitle={setVaultDocTitle}
+        vaultError={vaultError}
+        guardianForm={guardianForm}
+        setGuardianForm={setGuardianForm}
         onClose={() => setSelectedStudent(null)}
-        title="Student Profile Overview"
-        maxWidth="md"
-      >
-        {selectedStudent && (
-          <div className="space-y-4 text-xs">
-            <div className="flex items-center gap-3 p-3 bg-slate-50 rounded-xl border border-slate-100">
-              <div className="w-12 h-12 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold text-base shadow-sm">
-                {selectedStudent.firstName?.[0]}{selectedStudent.lastName?.[0]}
-              </div>
-              <div className="flex-1">
-                <div className="flex items-center justify-between">
-                  <h4 className="font-bold text-sm text-slate-900">
-                    {selectedStudent.firstName} {selectedStudent.lastName}
-                  </h4>
-                  <Badge variant={selectedStudent.status === 'active' ? 'success' : 'default'}>
-                    {selectedStudent.status}
-                  </Badge>
-                </div>
-                <p className="font-mono text-indigo-600 font-bold text-[11px]">
-                  Adm No: {selectedStudent.admissionNumber} • Roll No: {selectedStudent.rollNumber || '--'}
-                </p>
-                <p className="text-slate-500 font-semibold">
-                  {selectedStudent.class?.name}
-                </p>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div className="p-3 bg-white rounded-xl border border-slate-100 space-y-1">
-                <span className="text-slate-400 font-semibold block">Date of Birth</span>
-                <span className="font-bold text-slate-800">{formatDate(selectedStudent.dateOfBirth)}</span>
-              </div>
-              <div className="p-3 bg-white rounded-xl border border-slate-100 space-y-1">
-                <span className="text-slate-400 font-semibold block">Father / Guardian</span>
-                <span className="font-bold text-slate-800">{selectedStudent.fatherName || 'N/A'}</span>
-              </div>
-              <div className="p-3 bg-white rounded-xl border border-slate-100 space-y-1">
-                <span className="text-slate-400 font-semibold block">Contact Phone</span>
-                <span className="font-bold text-slate-800">{selectedStudent.contactPhone || selectedStudent.emergencyContact || 'N/A'}</span>
-              </div>
-              <div className="p-3 bg-white rounded-xl border border-slate-100 space-y-1">
-                <span className="text-slate-400 font-semibold block">Admission Date</span>
-                <span className="font-bold text-slate-800">{formatDate(selectedStudent.admissionDate || selectedStudent.initialAdmittedAt)}</span>
-              </div>
-            </div>
-
-            {studentDetail && (
-              <div className="space-y-3 pt-2 border-t border-slate-100">
-                <div>
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block mb-1">
-                    Enrollment Timeline ({studentDetail.enrollments.length})
-                  </span>
-                  <div className="space-y-1 max-h-28 overflow-y-auto">
-                    {studentDetail.enrollments.map((enr) => (
-                      <div key={enr.id} className="px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-100 flex justify-between text-[11px]">
-                        <span>{enr.sessionName} — {enr.className} (Sec {enr.sectionName})</span>
-                        <Badge variant={enr.status === 'active' ? 'success' : 'default'}>{enr.status}</Badge>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                      Verified Guardians ({studentDetail.guardians.length})
-                    </span>
-                    <Link href="/admin/guardians" className="text-[11px] font-semibold text-indigo-600 hover:underline">
-                      Open Guardians Directory →
-                    </Link>
-                  </div>
-                  <div className="space-y-1">
-                    {studentDetail.guardians.map((g) => (
-                      <div key={g.linkId} className="px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-100 flex items-center justify-between text-[11px]">
-                        <span>{g.fullName} ({g.relationship}) • {g.phone} [{g.verificationStatus}]</span>
-                        {g.verificationStatus === 'verified' && (
-                          <button type="button" onClick={() => handleRevokeGuardian(g.linkId)} className="text-rose-600 font-semibold hover:underline cursor-pointer">
-                            Revoke
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                  <form onSubmit={handleInviteGuardian} className="mt-2 space-y-1.5">
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-                      <input
-                        type="text"
-                        required
-                        placeholder="Guardian Name"
-                        value={guardianForm.fullName}
-                        onChange={(e) => setGuardianForm({ ...guardianForm, fullName: e.target.value })}
-                        className="px-2 py-1 rounded border border-slate-200 text-[11px]"
-                      />
-                      <input
-                        type="text"
-                        required
-                        placeholder="Phone"
-                        value={guardianForm.phone}
-                        onChange={(e) => setGuardianForm({ ...guardianForm, phone: e.target.value })}
-                        className="px-2 py-1 rounded border border-slate-200 text-[11px]"
-                      />
-                      <select
-                        value={guardianForm.relationship}
-                        onChange={(e) =>
-                          setGuardianForm({
-                            ...guardianForm,
-                            relationship: e.target.value as 'father' | 'mother' | 'legal_guardian' | 'sibling' | 'grandparent' | 'other',
-                          })
-                        }
-                        className="px-2 py-1 rounded border border-slate-200 text-[11px] bg-white"
-                      >
-                        <option value="father">Father</option>
-                        <option value="mother">Mother</option>
-                        <option value="legal_guardian">Legal Guardian</option>
-                        <option value="other">Other</option>
-                      </select>
-                      <select
-                        value={guardianForm.accessScope}
-                        onChange={(e) =>
-                          setGuardianForm({
-                            ...guardianForm,
-                            accessScope: e.target.value as 'full' | 'academics_only' | 'fees_only',
-                          })
-                        }
-                        className="px-2 py-1 rounded border border-slate-200 text-[11px] bg-white"
-                      >
-                        <option value="full">Full Scope</option>
-                        <option value="academics_only">Academics Only</option>
-                        <option value="fees_only">Fees Only</option>
-                      </select>
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
-                      <input
-                        type="email"
-                        placeholder="Guardian Email (optional)"
-                        value={guardianForm.email}
-                        onChange={(e) => setGuardianForm({ ...guardianForm, email: e.target.value })}
-                        className="px-2 py-1 rounded border border-slate-200 text-[11px]"
-                      />
-                      <input
-                        type="password"
-                        minLength={8}
-                        placeholder="Temp Password (auto if blank)"
-                        value={guardianForm.initialPassword}
-                        onChange={(e) => setGuardianForm({ ...guardianForm, initialPassword: e.target.value })}
-                        className="px-2 py-1 rounded border border-slate-200 text-[11px]"
-                      />
-                      <Button type="submit" size="sm" variant="outline" className="text-[11px]">Link Parent Account</Button>
-                    </div>
-                  </form>
-                </div>
-
-                <div className="pt-2 border-t border-slate-100 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                      Permanent Document Vault ({studentVaultDocs.length})
-                    </span>
-                  </div>
-                  {vaultError && <p className="text-[11px] text-rose-600 font-medium">{vaultError}</p>}
-                  {studentVaultDocs.length === 0 ? (
-                    <p className="text-[11px] text-slate-400 italic">No archived documents linked yet.</p>
-                  ) : (
-                    <div className="space-y-1 max-h-36 overflow-y-auto">
-                      {studentVaultDocs.map((vdoc) => (
-                        <div key={vdoc.id} className="px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-100 flex items-center justify-between gap-2 text-[11px]">
-                          <div className="min-w-0">
-                            <span className="font-semibold text-slate-800 block truncate">
-                              <FileText className="w-3 h-3 inline mr-1 text-indigo-600" />
-                              {vdoc.title} <span className="font-mono text-[10px] text-slate-500">v{vdoc.versionNumber}</span>
-                            </span>
-                            <span className="text-[10px] text-slate-400">
-                              {vdoc.sessionName || 'Permanent'}
-                              {vdoc.sourceApplicationNumber ? ` • From ${vdoc.sourceApplicationNumber}` : ''}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => void handleOpenStudentVaultDoc(vdoc.mediaAssetId, false)}
-                              className="text-indigo-600 font-semibold hover:underline cursor-pointer inline-flex items-center gap-0.5"
-                            >
-                              View <ExternalLink className="w-3 h-3" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleOpenStudentVaultDoc(vdoc.mediaAssetId, true)}
-                              className="text-slate-600 font-semibold hover:underline cursor-pointer inline-flex items-center gap-0.5"
-                            >
-                              <Download className="w-3 h-3" />
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 pt-1">
-                    <select
-                      value={vaultDocType}
-                      onChange={(e) => setVaultDocType(e.target.value)}
-                      className="px-2 py-1 rounded border border-slate-200 text-[11px] bg-white"
-                      aria-label="Document category"
-                    >
-                      <option value="student_document">General Document</option>
-                      <option value="student_photo">Student Photo</option>
-                      <option value="birth_certificate">Birth Certificate</option>
-                      <option value="transfer_certificate">Transfer Certificate</option>
-                      <option value="report_card">Report Card</option>
-                      <option value="certificate">Certificate</option>
-                    </select>
-                    <input
-                      type="text"
-                      placeholder="Document title (e.g. Class 5 TC)"
-                      value={vaultDocTitle}
-                      onChange={(e) => setVaultDocTitle(e.target.value)}
-                      className="px-2 py-1 rounded border border-slate-200 text-[11px]"
-                    />
-                    <label className={`px-2 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 font-semibold text-[11px] flex items-center justify-center gap-1 cursor-pointer hover:bg-indigo-100 ${vaultUploading ? 'opacity-50 pointer-events-none' : ''}`}>
-                      <UploadCloud className="w-3 h-3" />
-                      <span>{vaultUploading ? 'Uploading...' : 'Add to Vault'}</span>
-                      <input
-                        type="file"
-                        accept="image/*,.pdf"
-                        onChange={(e) => void handleUploadStudentVaultDoc(e)}
-                        className="sr-only"
-                        disabled={vaultUploading}
-                      />
-                    </label>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap gap-1.5 pt-1">
-                  {(selectedStudent.provisioningStatus === 'failed' || selectedStudent.provisioningStatus === 'pending' || selectedStudent.provisioningStatus === 'not_started') && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={() => void handleRetryProvisioning(selectedStudent)}
-                      className="text-[11px] border-amber-300 text-amber-800 hover:bg-amber-50"
-                    >
-                      Retry Login Provisioning ({selectedStudent.provisioningStatus})
-                    </Button>
-                  )}
-                  <Button type="button" size="sm" variant="outline" onClick={() => handleIssueCertificate('bonafide')} className="text-[11px]">
-                    Issue Bonafide
-                  </Button>
-                  <Button type="button" size="sm" variant="outline" onClick={() => handleIssueCertificate('fee_clearance')} className="text-[11px]">
-                    Fee Clearance Cert
-                  </Button>
-                  <Button type="button" size="sm" variant="outline" onClick={() => handleIssueCertificate('transfer')} className="text-[11px]">
-                    Issue TC
-                  </Button>
-                  {selectedStudent.status === 'active' && !isReadOnlySession && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={() => void handleLifecycleTransfer('withdraw')}
-                      className="text-[11px] text-rose-700 border-rose-200 hover:bg-rose-50"
-                    >
-                      Withdraw Enrollment
-                    </Button>
-                  )}
-                </div>
-              </div>
-            )}
-
-            <div className="flex justify-between items-center pt-3 border-t border-slate-100">
-              <Button
-                variant="outline"
-                onClick={() => handleToggleStatus(selectedStudent)}
-                className={`text-xs gap-1 ${
-                  selectedStudent.status === 'active'
-                    ? 'text-rose-600 border-rose-200 hover:bg-rose-50'
-                    : 'text-emerald-600 border-emerald-200 hover:bg-emerald-50'
-                }`}
-              >
-                <Power className="w-3.5 h-3.5" />
-                {selectedStudent.status === 'active' ? 'Deactivate Account' : 'Reactivate Account'}
-              </Button>
-
-              <div className="flex gap-2">
-                <Button variant="outline" onClick={() => setSelectedStudent(null)}>
-                  Close
-                </Button>
-                <Button
-                  variant="outline"
-                  onClick={() => handleOpenPasswordModal(selectedStudent)}
-                  className="gap-1.5 text-xs text-indigo-700 border-indigo-200"
-                >
-                  <KeyRound className="w-3.5 h-3.5" /> Set Password
-                </Button>
-              </div>
-            </div>
-          </div>
-        )}
-      </Modal>
+        onInviteGuardian={handleInviteGuardian}
+        onRevokeGuardian={(linkId) => void handleRevokeGuardian(linkId)}
+        onOpenVaultDoc={(assetId, download) => void handleOpenStudentVaultDoc(assetId, download)}
+        onUploadVaultDoc={(e) => void handleUploadStudentVaultDoc(e)}
+        onIssueCertificate={(certType) => void handleIssueCertificate(certType)}
+        onLifecycleWithdraw={() => void handleLifecycleTransfer('withdraw')}
+        onRetryProvisioning={(stu) => void handleRetryProvisioning(stu)}
+        onToggleStatus={(stu) => void handleToggleStatus(stu)}
+        onOpenPasswordModal={(stu) => handleOpenPasswordModal(stu)}
+      />
       <Modal
         isOpen={isImportModalOpen}
         onClose={() => setIsImportModalOpen(false)}
@@ -1343,6 +1104,8 @@ export default function AdminStudentsPage() {
           </div>
         </div>
       </Modal>
+        </>
+      )}
     </PortalLayout>
   );
 }

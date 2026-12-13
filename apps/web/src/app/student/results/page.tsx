@@ -5,9 +5,10 @@ import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
 import { useAuth } from '../../../hooks/useAuth';
+import { useParentChild } from '../../../contexts/ParentChildContext';
+import { useSiteConfig } from '../../../hooks/useSiteConfig';
 import { api } from '../../../lib/api';
 import { Award, Printer, Users, Layers } from 'lucide-react';
-import { siteConfig } from '../../../config/site';
 
 interface RawReportCardSubject {
   subject?: string;
@@ -37,43 +38,34 @@ interface RawReportCard {
 
 export default function StudentResultsPage() {
   const { user } = useAuth();
+  const siteConfig = useSiteConfig();
   const isParent = user?.role === 'parent' || user?.activeRole === 'guardian';
-  const [children, setChildren] = useState<{ studentId: string; firstName: string; lastName: string }[]>([]);
-  const [selectedStudentId, setSelectedStudentId] = useState('');
+  const parentCtx = useParentChild();
+  const [studentSelfId, setStudentSelfId] = useState('');
   const [enrollments, setEnrollments] = useState<{ academic_session_id: string; session_name: string; class_name: string; section_name: string; status: string }[]>([]);
-  const [selectedSessionId, setSelectedSessionId] = useState('');
+  const [studentSessionId, setStudentSessionId] = useState('');
   const [rawCards, setRawCards] = useState<RawReportCard[]>([]);
   const [selectedCardId, setSelectedCardId] = useState('');
   const [isLoading, setIsLoading] = useState(true);
 
+  const children = parentCtx.children;
+  const selectedStudentId = isParent ? parentCtx.selectedChildId : studentSelfId;
+  const selectedSessionId = isParent ? parentCtx.selectedSessionId : studentSessionId;
+  const setSelectedSessionId = isParent ? parentCtx.setSelectedSessionId : setStudentSessionId;
+  const canReadAcademics = isParent ? parentCtx.canReadAcademics : true;
+
   useEffect(() => {
-    if (!user) return;
+    if (!user || isParent) return;
     const controller = new AbortController();
     async function resolveTarget() {
       try {
         const sp = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-        const queryStudentId = sp?.get('studentId') || '';
         const querySessionId = sp?.get('academicSessionId') || '';
-        if (querySessionId) {
-          setSelectedSessionId(querySessionId);
-        }
-
-        if (isParent) {
-          const res = await api.guardians.myChildren(controller.signal);
-          const list = (res.data || []) as { studentId: string; firstName: string; lastName: string }[];
-          setChildren(list);
-          const chosen =
-            (queryStudentId && list.find((c) => c.studentId === queryStudentId)?.studentId) ||
-            list[0]?.studentId ||
-            '';
-          setSelectedStudentId(chosen);
-          if (!chosen) setIsLoading(false);
-        } else {
-          const meRes = await api.auth.me(controller.signal);
-          const stuId = meRes.data?.profile?.studentId || meRes.data?.user?.studentId || '';
-          setSelectedStudentId(stuId);
-          if (!stuId) setIsLoading(false);
-        }
+        if (querySessionId) setStudentSessionId(querySessionId);
+        const meRes = await api.auth.me(controller.signal);
+        const stuId = meRes.data?.profile?.studentId || meRes.data?.user?.studentId || '';
+        setStudentSelfId(stuId);
+        if (!stuId) setIsLoading(false);
       } catch (err) {
         if ((err as Error)?.name !== 'AbortError') setIsLoading(false);
       }
@@ -83,7 +75,14 @@ export default function StudentResultsPage() {
   }, [user, isParent]);
 
   useEffect(() => {
-    if (!selectedStudentId) return;
+    if (isParent && parentCtx.isLoadingChildren) return;
+    if (!selectedStudentId || !canReadAcademics) {
+      const t = setTimeout(() => {
+        setRawCards([]);
+        setIsLoading(false);
+      }, 0);
+      return () => clearTimeout(t);
+    }
     const controller = new AbortController();
     async function loadCards() {
       setIsLoading(true);
@@ -98,8 +97,8 @@ export default function StudentResultsPage() {
             : enrList.find((e) => e.status === 'active')?.academic_session_id ||
               enrList[0]?.academic_session_id) || '';
 
-        if (activeSession !== selectedSessionId) {
-          setSelectedSessionId(activeSession);
+        if (!isParent && activeSession !== selectedSessionId) {
+          setStudentSessionId(activeSession);
         }
 
         const res = await api.results.getReportCards(
@@ -120,7 +119,7 @@ export default function StudentResultsPage() {
     }
     void loadCards();
     return () => controller.abort();
-  }, [selectedStudentId, selectedSessionId]);
+  }, [selectedStudentId, selectedSessionId, isParent, parentCtx.isLoadingChildren, canReadAcademics]);
 
   const activeRaw = rawCards.find((c) => c.id === selectedCardId) || rawCards[0] || null;
   const snap = activeRaw?.snapshot_json || {};
@@ -166,10 +165,7 @@ export default function StudentResultsPage() {
               <Users className="w-4 h-4 text-indigo-600" />
               <select
                 value={selectedStudentId}
-                onChange={(e) => {
-                  setSelectedSessionId('');
-                  setSelectedStudentId(e.target.value);
-                }}
+                onChange={(e) => parentCtx.setSelectedChildId(e.target.value)}
                 className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-white text-slate-900"
               >
                 {children.map((c) => (
@@ -235,7 +231,10 @@ export default function StudentResultsPage() {
             {/* Header */}
             <div className="text-center border-b border-slate-200 pb-5 space-y-1">
               <h2 className="text-xl font-black text-slate-900 uppercase tracking-tight">{siteConfig.name}</h2>
-              <p className="text-xs text-slate-600 font-semibold">{siteConfig.affiliation} • School Code: 821571</p>
+              <p className="text-xs text-slate-600 font-semibold">
+                {siteConfig.affiliation}
+                {siteConfig.schoolCode ? ` • School Code: ${siteConfig.schoolCode}` : ''}
+              </p>
               <p className="text-xs text-slate-500">{siteConfig.address}</p>
               <div className="inline-block mt-2 px-3 py-1 bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs font-bold rounded-md print:bg-slate-100 print:text-slate-900 print:border-slate-400">
                 OFFICIAL U.P. BOARD ACADEMIC PERFORMANCE REPORT
@@ -323,7 +322,9 @@ export default function StudentResultsPage() {
               </div>
               <div className="space-y-8">
                 <div className="h-8"></div>
-                <div className="border-t border-slate-400 pt-1 font-semibold">Principal (SDIC USASA)</div>
+                <div className="border-t border-slate-400 pt-1 font-semibold">
+                  Principal ({siteConfig.shortName || siteConfig.name})
+                </div>
               </div>
             </div>
           </Card>

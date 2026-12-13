@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useState, useCallback, useRef } from 'react';
+import { usePathname } from 'next/navigation';
 import {
   ShieldCheck,
   Sparkles,
@@ -10,15 +11,14 @@ import {
  * SDICUSASA — Ultimate Cinematic Institutional Intro Experience
  * 
  * Features:
- * - Dual Opposite Framing Lines with Radiant Laser Sparks & Flare Collision
- * - 3D Gyroscopic Academic Crest framed by Sacred Geometric Laurel Arc
- * - Institutional Motto: "ज्ञानं परमं भूषणम् • Knowledge • Integrity • Excellence"
- * - Staged Letter-by-Letter & Word-by-Word Masked Ascending Typography
- * - Shimmering Light Sweep across "SDIC USASA"
- * - Cinema Letterbox Opening & Spatial 3D Portal Transition into Website
+ * - Renders ONLY on the public homepage (`/`)
+ * - Supports Escape / Skip Intro button and respects `prefers-reduced-motion`
+ * - Guaranteed timer and body overflow cleanup on skip, completion, or navigation
  * - 100% Standalone Frontend Component (Zero backend / API / database impact)
  */
 export function WebsiteIntro() {
+  const pathname = usePathname();
+  const isHomepage = pathname === '/';
   const [mounted, setMounted] = useState(false);
   const [stage, setStage] = useState<number>(0); // 0 to 8
   const [isDismissing, setIsDismissing] = useState(false);
@@ -27,8 +27,18 @@ export function WebsiteIntro() {
   // Parallax cursor tracking for desktop
   const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
   const isFinePointer = useRef(false);
+  const timersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const dismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearQueuedTimers = useCallback(() => {
+    for (const timer of timersRef.current) {
+      clearTimeout(timer);
+    }
+    timersRef.current = [];
+  }, []);
 
   const finishIntro = useCallback(() => {
+    clearQueuedTimers();
     setIsDismissing(true);
     try {
       sessionStorage.setItem('sdicusasa_intro_seen', 'true');
@@ -38,17 +48,36 @@ export function WebsiteIntro() {
       document.body.style.overflow = '';
     }
 
+    if (dismissTimerRef.current) {
+      clearTimeout(dismissTimerRef.current);
+    }
     // Completely unmount after 3D spatial exit
-    setTimeout(() => {
+    dismissTimerRef.current = setTimeout(() => {
       setIsFinished(true);
     }, 1000);
-  }, []);
+  }, [clearQueuedTimers]);
 
   useEffect(() => {
+    if (!isHomepage) {
+      clearQueuedTimers();
+      if (dismissTimerRef.current) {
+        clearTimeout(dismissTimerRef.current);
+        dismissTimerRef.current = null;
+      }
+      if (typeof document !== 'undefined') {
+        document.body.style.overflow = '';
+      }
+      const resetTimer = setTimeout(() => setMounted(false), 0);
+      return () => clearTimeout(resetTimer);
+    }
+
     let cancelled = false;
-    let t1: ReturnType<typeof setTimeout> | undefined;
-    let t2: ReturnType<typeof setTimeout> | undefined;
-    let t3: ReturnType<typeof setTimeout> | undefined;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        finishIntro();
+      }
+    };
 
     const initTimer = setTimeout(() => {
       if (cancelled) return;
@@ -70,6 +99,7 @@ export function WebsiteIntro() {
           return;
         }
         isFinePointer.current = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+        window.addEventListener('keydown', handleKeyDown);
       }
 
       setMounted(true);
@@ -79,50 +109,36 @@ export function WebsiteIntro() {
         document.body.style.overflow = 'hidden';
       }
 
-      // 4. Extended Sequence Timeline (~6.8s Total)
-      // 0.3s: Dual Laser Spark Lines glide in & ignite
-      t1 = setTimeout(() => setStage(1), 300);
-      // 1.1s: Central 3D Academic Crest & Golden Laurel materialize
-      t2 = setTimeout(() => setStage(2), 1100);
-      // 2.0s: Primary Heading: S-D-I-C U-S-A-S-A Letter-by-Letter
-      t3 = setTimeout(() => setStage(3), 2000);
+      // 4. Extended Sequence Timeline (~6.9s Total)
+      timersRef.current = [
+        setTimeout(() => setStage(1), 300),
+        setTimeout(() => setStage(2), 1100),
+        setTimeout(() => setStage(3), 2000),
+        setTimeout(() => setStage(4), 3200),
+        setTimeout(() => setStage(5), 4400),
+        setTimeout(() => setStage(6), 5200),
+        setTimeout(() => setStage(7), 5800),
+        setTimeout(() => setStage(8), 6300),
+        setTimeout(() => finishIntro(), 6900),
+      ];
     }, 0);
 
     return () => {
       cancelled = true;
       clearTimeout(initTimer);
-      if (t1) clearTimeout(t1);
-      if (t2) clearTimeout(t2);
-      if (t3) clearTimeout(t3);
-    };
-    // 3.2s: English School Name: "Samudri Devi Inter College" (Letter-by-Letter)
-    const t4 = setTimeout(() => setStage(4), 3200);
-    // 4.4s: Hindi Script: "समुद्री देवी इन्टर कॉलेज" (Word-by-Word)
-    const t5 = setTimeout(() => setStage(5), 4400);
-    // 5.2s: Institutional Motto: "Knowledge • Integrity • Excellence"
-    const t6 = setTimeout(() => setStage(6), 5200);
-    // 5.8s: Institutional Badges: "U.P. Board Affiliated" • "Code: 821571"
-    const t7 = setTimeout(() => setStage(7), 5800);
-    // 6.3s: Visual hold ends -> Cinema letterbox & laser lines expand outward
-    const t8 = setTimeout(() => setStage(8), 6300);
-    // 6.9s: Smooth 3D camera fly-through reveals the existing website
-    const t9 = setTimeout(() => finishIntro(), 6900);
-
-    return () => {
-      clearTimeout(t1);
-      clearTimeout(t2);
-      clearTimeout(t3);
-      clearTimeout(t4);
-      clearTimeout(t5);
-      clearTimeout(t6);
-      clearTimeout(t7);
-      clearTimeout(t8);
-      clearTimeout(t9);
+      clearQueuedTimers();
+      if (dismissTimerRef.current) {
+        clearTimeout(dismissTimerRef.current);
+        dismissTimerRef.current = null;
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', handleKeyDown);
+      }
       if (typeof document !== 'undefined') {
         document.body.style.overflow = '';
       }
     };
-  }, [finishIntro]);
+  }, [isHomepage, clearQueuedTimers, finishIntro]);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!isFinePointer.current || isDismissing) return;
@@ -132,7 +148,7 @@ export function WebsiteIntro() {
     setMousePos({ x, y });
   };
 
-  if (isFinished || !mounted) {
+  if (!isHomepage || isFinished || !mounted) {
     return null;
   }
 

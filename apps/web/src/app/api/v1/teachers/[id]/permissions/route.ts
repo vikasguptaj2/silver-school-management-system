@@ -35,7 +35,7 @@ export async function GET(req: NextRequest, context: { params: Promise<{ id: str
     requirePermission(actor, 'teachers.manage');
     const { id } = await context.params;
     const profileId = await resolveTeacherUserId(actor.schoolId, id);
-    const accessProfile = await getUserAccessProfile(actor.schoolId, profileId);
+    const accessProfile = await getUserAccessProfile(actor.schoolId, profileId, actor);
     return jsonOk(accessProfile, requestId);
   } catch (err) {
     return toErrorResponse(err, requestId, { operation: 'teachers.permissions.get' });

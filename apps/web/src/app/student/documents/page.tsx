@@ -6,6 +6,7 @@ import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card } from '../../../components/ui/Card';
 import { Badge } from '../../../components/ui/Badge';
 import { useAuth } from '../../../hooks/useAuth';
+import { useParentChild } from '../../../contexts/ParentChildContext';
 import { api } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
 import {
@@ -39,48 +40,31 @@ interface StudentVaultItem {
 export default function StudentDocumentVaultPage() {
   const { user } = useAuth();
   const isParent = user?.role === 'parent' || user?.activeRole === 'guardian';
-  const [children, setChildren] = useState<{ studentId: string; firstName: string; lastName: string; admissionNumber?: string }[]>([]);
-  const [targetStudentId, setTargetStudentId] = useState('');
+  const parentCtx = useParentChild();
+  const [studentSelfId, setStudentSelfId] = useState('');
   const [documents, setDocuments] = useState<StudentVaultItem[]>([]);
   const [selectedSession, setSelectedSession] = useState('all');
   const [isLoading, setIsLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const children = parentCtx.children;
+  const targetStudentId = isParent ? parentCtx.selectedChildId : studentSelfId;
+  const canReadAcademics = isParent ? parentCtx.canReadAcademics : true;
+
   useEffect(() => {
-    if (!user) return;
+    if (!user || isParent) return;
     const controller = new AbortController();
     async function init() {
       setIsLoading(true);
       try {
-        const queryStudentId =
-          typeof window !== 'undefined'
-            ? new URLSearchParams(window.location.search).get('studentId') || ''
-            : '';
-
-        if (isParent) {
-          const res = await api.guardians.myChildren(controller.signal);
-          const list = (res.data || []) as { studentId: string; firstName: string; lastName: string; admissionNumber?: string }[];
-          setChildren(list);
-          const resolved =
-            (queryStudentId && list.find((c) => c.studentId === queryStudentId)?.studentId) ||
-            list[0]?.studentId ||
-            '';
-          if (!resolved) {
-            setErrorMsg('No linked child profile found.');
-            setIsLoading(false);
-            return;
-          }
-          setTargetStudentId(resolved);
-        } else {
-          const meRes = await api.auth.me(controller.signal);
-          const resolved = meRes.data?.profile?.studentId || meRes.data?.user?.studentId || '';
-          if (!resolved) {
-            setErrorMsg('No linked student profile found.');
-            setIsLoading(false);
-            return;
-          }
-          setTargetStudentId(resolved);
+        const meRes = await api.auth.me(controller.signal);
+        const resolved = meRes.data?.profile?.studentId || meRes.data?.user?.studentId || '';
+        if (!resolved) {
+          setErrorMsg('No linked student profile found.');
+          setIsLoading(false);
+          return;
         }
+        setStudentSelfId(resolved);
       } catch (err: unknown) {
         if ((err as Error)?.name !== 'AbortError') {
           setErrorMsg(err instanceof Error ? err.message : 'Unable to resolve student profile.');
@@ -93,7 +77,17 @@ export default function StudentDocumentVaultPage() {
   }, [user, isParent]);
 
   useEffect(() => {
-    if (!targetStudentId) return;
+    if (isParent && parentCtx.isLoadingChildren) return;
+    if (!targetStudentId || !canReadAcademics) {
+      const t = setTimeout(() => {
+        setDocuments([]);
+        if (isParent && !canReadAcademics) {
+          setErrorMsg('Permanent document vault is hidden under fees-only guardian access.');
+        }
+        setIsLoading(false);
+      }, 0);
+      return () => clearTimeout(t);
+    }
     const controller = new AbortController();
     async function loadVault() {
       setIsLoading(true);
@@ -111,7 +105,7 @@ export default function StudentDocumentVaultPage() {
     }
     void loadVault();
     return () => controller.abort();
-  }, [targetStudentId]);
+  }, [targetStudentId, isParent, parentCtx.isLoadingChildren, canReadAcademics]);
 
   const handleOpenDoc = async (doc: StudentVaultItem, download = false) => {
     try {
@@ -151,7 +145,7 @@ export default function StudentDocumentVaultPage() {
               <Users className="w-4 h-4 text-indigo-600" />
               <select
                 value={targetStudentId}
-                onChange={(e) => setTargetStudentId(e.target.value)}
+                onChange={(e) => parentCtx.setSelectedChildId(e.target.value)}
                 aria-label="Select Child"
                 className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-white text-slate-800"
               >

@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
+import { AdminWorkspaceTabs } from '../../../components/admin/AdminWorkspaceTabs';
 import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
 import { Input } from '../../../components/ui/Input';
@@ -313,6 +314,7 @@ export default function AdminCurriculumPage() {
       title="Academic Curriculum Management"
       subtitle="Customize wings, stages, subjects, and curriculum details displayed on the public website"
     >
+      <AdminWorkspaceTabs group="website" />
       <div className="p-6 max-w-7xl mx-auto space-y-8">
         {/* Top Header */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-200 pb-6">

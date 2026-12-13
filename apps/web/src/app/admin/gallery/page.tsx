@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
+import { AdminWorkspaceTabs } from '../../../components/admin/AdminWorkspaceTabs';
 import { Button } from '../../../components/ui/Button';
 import { Modal } from '../../../components/ui/Modal';
 import { Input } from '../../../components/ui/Input';
@@ -418,6 +419,7 @@ export default function AdminGalleryPage() {
       title="Photo Gallery Management"
       subtitle="Upload campus event photographs, organize photo albums, and curate the public school gallery"
     >
+      <AdminWorkspaceTabs group="website" />
       {/* Top Stat Ribbon & Action Bar */}
       <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4 bg-white p-4 sm:p-6 rounded-2xl border border-slate-200 shadow-xs">
         <div className="flex items-center gap-4">

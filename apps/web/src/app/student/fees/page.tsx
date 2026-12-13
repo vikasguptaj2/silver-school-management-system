@@ -6,6 +6,7 @@ import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
 import { OfficialReceiptModal, type OfficialReceiptData } from '../../../components/finance/OfficialReceiptModal';
 import { useAuth } from '../../../hooks/useAuth';
+import { useParentChild } from '../../../contexts/ParentChildContext';
 import { api, formatApiError } from '../../../lib/api';
 import { formatDate, formatCurrency } from '../../../lib/utils';
 import { CheckCircle2, AlertCircle, Smartphone, Receipt, Users, Layers, Printer } from 'lucide-react';
@@ -68,10 +69,10 @@ async function loadRazorpayCheckoutScript(): Promise<boolean> {
 export default function StudentFeesPage() {
   const { user } = useAuth();
   const isParent = user?.role === 'parent' || user?.activeRole === 'guardian';
-  const [children, setChildren] = useState<{ studentId: string; firstName: string; lastName: string; admissionNumber?: string }[]>([]);
-  const [studentId, setStudentId] = useState<string | null>(null);
+  const parentCtx = useParentChild();
+  const [studentSelfId, setStudentSelfId] = useState<string | null>(null);
   const [enrollments, setEnrollments] = useState<{ academic_session_id: string; session_name: string }[]>([]);
-  const [selectedSessionId, setSelectedSessionId] = useState<string>('');
+  const [studentSessionId, setStudentSessionId] = useState<string>('');
   const [statement, setStatement] = useState<StatementData | null>(null);
   const [selectedChargeIds, setSelectedChargeIds] = useState<Set<string>>(new Set());
   const [isLoading, setIsLoading] = useState(true);
@@ -83,6 +84,12 @@ export default function StudentFeesPage() {
   const [receiptError, setReceiptError] = useState<string | null>(null);
   const [activeReceipt, setActiveReceipt] = useState<OfficialReceiptData | null>(null);
   const [onlinePaymentEnabled, setOnlinePaymentEnabled] = useState(false);
+
+  const children = parentCtx.children;
+  const studentId = isParent ? (parentCtx.selectedChildId || null) : studentSelfId;
+  const selectedSessionId = isParent ? parentCtx.selectedSessionId : studentSessionId;
+  const setSelectedSessionId = isParent ? parentCtx.setSelectedSessionId : setStudentSessionId;
+  const canReadFees = isParent ? parentCtx.canReadFees : true;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -112,41 +119,24 @@ export default function StudentFeesPage() {
   };
 
   useEffect(() => {
-    if (!user) return;
+    if (!user || isParent) return;
     const controller = new AbortController();
     async function resolveIdentity() {
       try {
         const sp = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-        const queryStudentId = sp?.get('studentId') || '';
         const querySessionId = sp?.get('academicSessionId') || '';
         if (querySessionId) {
-          setSelectedSessionId(querySessionId);
+          setStudentSessionId(querySessionId);
         }
 
-        if (isParent) {
-          const childRes = await api.guardians.myChildren(controller.signal);
-          const list = (childRes.data || []) as { studentId: string; firstName: string; lastName: string; admissionNumber?: string }[];
-          setChildren(list);
-          const chosen =
-            (queryStudentId && list.find((c) => c.studentId === queryStudentId)?.studentId) ||
-            list[0]?.studentId ||
-            null;
-          if (!chosen) {
-            setLoadError('No linked verified child profile found.');
-            setIsLoading(false);
-            return;
-          }
-          setStudentId(chosen);
-        } else {
-          const meRes = await api.auth.me(controller.signal);
-          const stuId = meRes.data?.profile?.studentId || meRes.data?.user?.studentId || null;
-          if (!stuId) {
-            setLoadError('No linked student profile found.');
-            setIsLoading(false);
-            return;
-          }
-          setStudentId(stuId);
+        const meRes = await api.auth.me(controller.signal);
+        const stuId = meRes.data?.profile?.studentId || meRes.data?.user?.studentId || null;
+        if (!stuId) {
+          setLoadError('No linked student profile found.');
+          setIsLoading(false);
+          return;
         }
+        setStudentSelfId(stuId);
       } catch (err: unknown) {
         if ((err as Error)?.name !== 'AbortError') {
           setLoadError(err instanceof Error ? err.message : 'Unable to resolve student profile.');
@@ -185,7 +175,17 @@ export default function StudentFeesPage() {
   }, [studentId, selectedSessionId, fetchFeesForSession]);
 
   useEffect(() => {
-    if (!studentId) return;
+    if (isParent && parentCtx.isLoadingChildren) return;
+    if (!studentId || !canReadFees) {
+      const t = setTimeout(() => {
+        setStatement(null);
+        if (isParent && !canReadFees) {
+          setLoadError('Fee ledger access is hidden for this child under your academics-only guardian scope.');
+        }
+        setIsLoading(false);
+      }, 0);
+      return () => clearTimeout(t);
+    }
     const controller = new AbortController();
     async function runLoad() {
       setIsLoading(true);
@@ -201,7 +201,7 @@ export default function StudentFeesPage() {
     }
     void runLoad();
     return () => controller.abort();
-  }, [studentId, selectedSessionId, fetchFeesForSession]);
+  }, [studentId, selectedSessionId, fetchFeesForSession, isParent, parentCtx.isLoadingChildren, canReadFees]);
 
   const toggleCharge = (id: string) => {
     setSelectedChargeIds((prev) => {
@@ -321,7 +321,7 @@ export default function StudentFeesPage() {
   return (
     <PortalLayout
       role={isParent ? 'parent' : 'student'}
-      title="Fee Dues, Razorpay UPI & Receipts"
+      title={onlinePaymentEnabled ? 'Fee Dues, UPI & Receipts' : 'Fee Dues & Official Receipts'}
       subtitle="Current and Historical Academic Session Fee Statement & Official Receipts"
     >
       {((isParent && children.length > 0) || enrollments.length > 0) && (
@@ -334,8 +334,7 @@ export default function StudentFeesPage() {
                 value={studentId || ''}
                 onChange={(e) => {
                   setSelectedChargeIds(new Set());
-                  setSelectedSessionId('');
-                  setStudentId(e.target.value);
+                  parentCtx.setSelectedChildId(e.target.value);
                 }}
                 className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-slate-50 text-slate-900"
               >
@@ -396,7 +395,11 @@ export default function StudentFeesPage() {
         <CardHeader className="px-6 py-4 border-b border-slate-100 flex flex-row flex-wrap items-center justify-between gap-4">
           <div>
             <CardTitle className="text-sm font-bold text-slate-800">Fee Ledger Statement</CardTitle>
-            <p className="text-xs text-slate-400 mt-0.5">Select due items below to pay securely via Razorpay UPI or view cash receipts.</p>
+            <p className="text-xs text-slate-400 mt-0.5">
+              {onlinePaymentEnabled
+                ? 'Select due items below to pay securely via Razorpay UPI or view cash receipts.'
+                : 'View session fee obligations and download official counter cash receipts.'}
+            </p>
           </div>
 
           {statement?.summary && (

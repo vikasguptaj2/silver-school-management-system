@@ -185,6 +185,7 @@ async function main() {
   const schoolShortName = (cli['school-short-name'] || process.env.SCHOOL_SHORT_NAME || 'SDIC USASA').trim();
   const schoolBoard = (cli.board || process.env.SCHOOL_BOARD || 'Affiliated to U.P. Board').trim();
   const allowExistingUpdate = cli['update-existing'] === 'true';
+  const markActivated = cli.activated === 'true';
   const sessionSpec = resolveSessionSpec(cli.session || process.env.INITIAL_ACADEMIC_SESSION);
 
   if (!adminEmail || !adminEmail.includes('@')) {
@@ -301,14 +302,18 @@ async function main() {
 
       await client.query(
         `INSERT INTO public.profiles (id, email, full_name, phone, status, must_change_password)
-         VALUES ($1, $2, $3, $4, 'active', true)
+         VALUES ($1, $2, $3, $4, 'active', $6::boolean)
          ON CONFLICT (id) DO UPDATE SET
            full_name = COALESCE(NULLIF($3, ''), public.profiles.full_name),
            phone = COALESCE($4, public.profiles.phone),
            status = 'active',
-           must_change_password = CASE WHEN $5::boolean THEN true ELSE public.profiles.must_change_password END,
+           must_change_password = CASE
+             WHEN $6::boolean = false THEN false
+             WHEN $5::boolean THEN true
+             ELSE public.profiles.must_change_password
+           END,
            updated_at = now()`,
-        [userId, adminEmail, adminFullName, adminPhone, passwordUpdated]
+        [userId, adminEmail, adminFullName, adminPhone, passwordUpdated, !markActivated]
       );
 
       await client.query(
@@ -505,7 +510,11 @@ async function main() {
 
       await client.query('COMMIT');
       console.log(`Provisioned owner administrator cleanly for school '${schoolCode}' (${adminEmail}, userId=${userId}).`);
-      console.log('NOTE: User is flagged must_change_password=true and will be prompted to set a private password after signing in.');
+      console.log(
+        markActivated
+          ? 'NOTE: Account marked activated (must_change_password=false).'
+          : 'NOTE: User is flagged must_change_password=true and will be prompted to set a private password after signing in.'
+      );
     } catch (txErr) {
       await client.query('ROLLBACK').catch(() => undefined);
       throw txErr;

@@ -22,10 +22,10 @@ const directAdmitSchema = z.object({
   sectionId: z.string().uuid(),
   rollNumber: z.string().trim().max(32).optional(),
   contactPhone: z.string().trim().min(8).max(24),
-  addressLine1: z.string().trim().min(2).max(255),
-  city: z.string().trim().min(2).max(100),
-  state: z.string().trim().min(2).max(100),
-  pincode: z.string().trim().min(4).max(20),
+  addressLine1: z.string().trim().max(255).optional().default(''),
+  city: z.string().trim().max(100).optional().default(''),
+  state: z.string().trim().max(100).optional().default(''),
+  pincode: z.string().trim().max(20).optional().default(''),
 });
 
 export async function GET(req: NextRequest) {

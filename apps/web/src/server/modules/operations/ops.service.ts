@@ -137,17 +137,17 @@ export async function createTeacherOnboarding(params: {
   firstName: string;
   middleName?: string;
   lastName: string;
-  dateOfBirth: string;
-  gender: 'male' | 'female' | 'other';
+  dateOfBirth?: string;
+  gender?: 'male' | 'female' | 'other';
   phone: string;
-  qualification: string;
-  specialization: string;
+  qualification?: string;
+  specialization?: string;
   experienceYears?: number;
-  joiningDate: string;
-  addressLine1: string;
-  city: string;
-  state: string;
-  pincode: string;
+  joiningDate?: string;
+  addressLine1?: string;
+  city?: string;
+  state?: string;
+  pincode?: string;
   requestId: string;
 }) {
   requirePermission(params.actor, 'teachers.manage');
@@ -207,17 +207,17 @@ export async function createTeacherOnboarding(params: {
         params.firstName,
         params.middleName ?? null,
         params.lastName,
-        params.dateOfBirth,
-        params.gender,
+        params.dateOfBirth?.trim() || '1900-01-01',
+        params.gender || 'other',
         params.phone,
-        params.qualification,
-        params.specialization,
+        params.qualification?.trim() || '',
+        params.specialization?.trim() || 'General Faculty',
         params.experienceYears ?? 0,
-        params.joiningDate,
-        params.addressLine1,
-        params.city,
-        params.state,
-        params.pincode,
+        params.joiningDate?.trim() || new Date().toISOString().slice(0, 10),
+        params.addressLine1?.trim() || '',
+        params.city?.trim() || '',
+        params.state?.trim() || '',
+        params.pincode?.trim() || '',
       ]
     );
     await writeAuditLog(client, {
@@ -880,13 +880,29 @@ export async function getAdminDashboardMetrics(actor: AuthenticatedActor, academ
   const canReadAdmissions = hasPermission(actor, 'admissions.manage');
   const canReadFinance = hasAnyPermission(actor, ['finance.read', 'finance.manage']);
   const canReadAttendance = hasAnyPermission(actor, ['attendance.read', 'attendance.manage']);
+  const canReadExams = hasPermission(actor, 'exams.manage');
+  const canReadAcademics = hasAnyPermission(actor, ['academics.manage', 'attendance.read', 'attendance.manage', 'exams.manage']);
+  const canReadSetup = hasAnyPermission(actor, ['settings.manage', 'academics.manage']);
 
   const isHistoricalSession = sess.status === 'archived' || sess.status === 'closing';
   const cohortStatuses = isHistoricalSession
     ? ['active', 'completed', 'retained', 'graduated']
     : ['active', 'prepared'];
 
-  const [stuCount, teachCount, allocatedTeachCount, admPending, feeSummary, reconOpen, todayPresent] = await Promise.all([
+  const [
+    stuCount,
+    teachCount,
+    allocatedTeachCount,
+    admPending,
+    feeSummary,
+    reconOpen,
+    todayPresent,
+    classesCountRes,
+    sectionsCountRes,
+    markedSectionsRes,
+    pendingExamsRes,
+    setupSummaryRes,
+  ] = await Promise.all([
     canReadStudents
       ? dbQuery<{ c: string }>(
         `SELECT count(*)::text AS c
@@ -948,18 +964,165 @@ export async function getAdminDashboardMetrics(actor: AuthenticatedActor, academ
         [actor.schoolId, sess.id]
       )
       : Promise.resolve({ rows: [{ c: '0' }] }),
+    canReadAcademics
+      ? dbQuery<{ c: string }>(
+        `SELECT count(*)::text AS c
+         FROM public.class_offerings
+         WHERE school_id = $1 AND academic_session_id = $2 AND status = 'active'`,
+        [actor.schoolId, sess.id]
+      )
+      : Promise.resolve({ rows: [{ c: '0' }] }),
+    canReadAcademics || canReadAttendance
+      ? dbQuery<{ c: string }>(
+        `SELECT count(*)::text AS c
+         FROM public.sections sec
+         JOIN public.class_offerings co ON co.id = sec.class_offering_id
+         WHERE co.school_id = $1 AND co.academic_session_id = $2 AND sec.status = 'active'`,
+        [actor.schoolId, sess.id]
+      )
+      : Promise.resolve({ rows: [{ c: '0' }] }),
+    canReadAttendance && sess.status === 'active'
+      ? dbQuery<{ c: string }>(
+        `SELECT count(DISTINCT se.section_id)::text AS c
+         FROM public.attendance a
+         JOIN public.student_enrollments se ON se.id = a.enrollment_id
+         WHERE a.school_id = $1
+           AND a.academic_session_id = $2
+           AND a.attendance_date = CURRENT_DATE`,
+        [actor.schoolId, sess.id]
+      )
+      : Promise.resolve({ rows: [{ c: '0' }] }),
+    canReadExams
+      ? dbQuery<{ c: string }>(
+        `SELECT count(*)::text AS c
+         FROM public.exams
+         WHERE school_id = $1
+           AND academic_session_id = $2
+           AND is_published = false
+           AND status IN ('draft', 'submitted', 'reviewed', 'correction_requested')`,
+        [actor.schoolId, sess.id]
+      )
+      : Promise.resolve({ rows: [{ c: '0' }] }),
+    canReadSetup
+      ? dbQuery<{
+        sessions_count: string;
+        classes_count: string;
+        subjects_count: string;
+        teachers_count: string;
+        fee_structures_count: string;
+        has_school_settings: boolean;
+      }>(
+        `SELECT
+           (SELECT count(*)::text FROM public.academic_sessions WHERE school_id = $1) AS sessions_count,
+           (SELECT count(*)::text FROM public.class_offerings WHERE school_id = $1 AND academic_session_id = $2 AND status = 'active') AS classes_count,
+           (SELECT count(*)::text FROM public.subjects WHERE school_id = $1 AND status = 'active') AS subjects_count,
+           (SELECT count(*)::text FROM public.teachers WHERE school_id = $1 AND status = 'active') AS teachers_count,
+           (SELECT count(*)::text FROM public.fee_structures WHERE school_id = $1 AND academic_session_id = $2 AND is_active = true) AS fee_structures_count,
+           EXISTS(SELECT 1 FROM public.school_settings WHERE school_id = $1) AS has_school_settings`,
+        [actor.schoolId, sess.id]
+      )
+      : Promise.resolve({ rows: [] }),
   ]);
+
+  const recentActivities: Array<{
+    id: string;
+    category: string;
+    title: string;
+    detail: string;
+    timestamp: Date;
+    href: string;
+  }> = [];
+
+  if (canReadAdmissions) {
+    const admActs = await dbQuery<{ id: string; application_number: string; student_first_name: string; student_last_name: string; status: string; updated_at: Date }>(
+      `SELECT id, application_number, student_first_name, student_last_name, status, updated_at
+       FROM public.admissions
+       WHERE school_id = $1 AND academic_session_id = $2
+       ORDER BY updated_at DESC LIMIT 3`,
+      [actor.schoolId, sess.id]
+    );
+    for (const row of admActs.rows) {
+      recentActivities.push({
+        id: `adm-${row.id}`,
+        category: 'Admissions',
+        title: `${row.student_first_name} ${row.student_last_name}`,
+        detail: `${row.application_number} • ${row.status.replace('_', ' ')}`,
+        timestamp: row.updated_at,
+        href: '/admin/admissions',
+      });
+    }
+  }
+
+  if (canReadFinance) {
+    const payActs = await dbQuery<{ id: string; receipt_number: string; amount_paise: string; method: string; created_at: Date }>(
+      `SELECT id, receipt_number, amount_paise::text, method, created_at
+       FROM public.fee_payments
+       WHERE school_id = $1 AND status = 'posted'
+       ORDER BY created_at DESC LIMIT 3`,
+      [actor.schoolId]
+    );
+    for (const row of payActs.rows) {
+      recentActivities.push({
+        id: `pay-${row.id}`,
+        category: 'Fees',
+        title: `Receipt ${row.receipt_number}`,
+        detail: `₹${(Number(row.amount_paise) / 100).toLocaleString('en-IN')} (${row.method.toUpperCase()})`,
+        timestamp: row.created_at,
+        href: '/admin/fees',
+      });
+    }
+  }
+
+  recentActivities.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+  const setupRow = setupSummaryRes.rows[0];
+  const setupSteps = setupRow
+    ? {
+        schoolInfoConfigured: Boolean(setupRow.has_school_settings),
+        academicSessionConfigured: Number(setupRow.sessions_count) > 0,
+        classesConfigured: Number(setupRow.classes_count) > 0,
+        subjectsConfigured: Number(setupRow.subjects_count) > 0,
+        teachersConfigured: Number(setupRow.teachers_count) > 0,
+        feeStructureConfigured: Number(setupRow.fee_structures_count) > 0,
+      }
+    : null;
+  const setupCompletedSteps = setupSteps
+    ? Object.values(setupSteps).filter(Boolean).length
+    : 6;
 
   return {
     academicSession: sess,
-    studentsCount: Number(stuCount.rows[0]?.c ?? 0),
-    teachersCount: Number(teachCount.rows[0]?.c ?? 0),
-    assignedTeachersCount: Number(allocatedTeachCount.rows[0]?.c ?? 0),
-    pendingAdmissionsCount: Number(admPending.rows[0]?.c ?? 0),
-    todayPresentCount: Number(todayPresent.rows[0]?.c ?? 0),
-    feeDuePaise: Number(feeSummary.rows[0]?.due_paise ?? 0),
-    feeCollectedPaise: Number(feeSummary.rows[0]?.paid_paise ?? 0),
-    reconciliationOpenCount: Number(reconOpen.rows[0]?.c ?? 0),
+    studentsCount: canReadStudents ? Number(stuCount.rows[0]?.c ?? 0) : null,
+    teachersCount: canReadTeachers ? Number(teachCount.rows[0]?.c ?? 0) : null,
+    assignedTeachersCount: canReadTeachers ? Number(allocatedTeachCount.rows[0]?.c ?? 0) : null,
+    classesCount: canReadAcademics ? Number(classesCountRes.rows[0]?.c ?? 0) : null,
+    sectionsCount: canReadAcademics || canReadAttendance ? Number(sectionsCountRes.rows[0]?.c ?? 0) : null,
+    pendingAdmissionsCount: canReadAdmissions ? Number(admPending.rows[0]?.c ?? 0) : null,
+    todayPresentCount: canReadAttendance ? Number(todayPresent.rows[0]?.c ?? 0) : null,
+    attendanceMarkedSectionsCount: canReadAttendance ? Number(markedSectionsRes.rows[0]?.c ?? 0) : null,
+    pendingExamReviewsCount: canReadExams ? Number(pendingExamsRes.rows[0]?.c ?? 0) : null,
+    feeDuePaise: canReadFinance ? Number(feeSummary.rows[0]?.due_paise ?? 0) : null,
+    feeCollectedPaise: canReadFinance ? Number(feeSummary.rows[0]?.paid_paise ?? 0) : null,
+    reconciliationOpenCount: canReadFinance ? Number(reconOpen.rows[0]?.c ?? 0) : null,
+    recentActivities: recentActivities.slice(0, 6),
+    setupStatus: setupSteps
+      ? {
+          isComplete: setupCompletedSteps >= 6,
+          completedSteps: setupCompletedSteps,
+          totalSteps: 6,
+          steps: setupSteps,
+        }
+      : null,
+    capabilities: {
+      students: canReadStudents,
+      teachers: canReadTeachers,
+      admissions: canReadAdmissions,
+      finance: canReadFinance,
+      attendance: canReadAttendance,
+      exams: canReadExams,
+      academics: canReadAcademics,
+      setup: canReadSetup,
+    },
   };
 }
 

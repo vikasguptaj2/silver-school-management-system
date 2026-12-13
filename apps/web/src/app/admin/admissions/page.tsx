@@ -134,6 +134,7 @@ interface AdminAdmissionItem {
   documentCount?: number;
   verifiedDocumentCount?: number;
   attentionDocumentCount?: number;
+  academicSessionId?: string;
   academicSessionName?: string;
   folderPath?: string | null;
   documents?: AdmissionDocumentItem[];
@@ -215,17 +216,16 @@ export default function AdminAdmissionsPage() {
     setExpandedVersionDocId(null);
     setDocRemarks({});
     try {
-      const [detailRes, structRes] = await Promise.allSettled([
-        api.admissions.get(adm.id),
-        api.classes.list(),
-      ]);
-      if (detailRes.status === 'fulfilled' && detailRes.value?.data) {
-        setSelectedAdmission(detailRes.value.data);
-      }
-      if (structRes.status === 'fulfilled' && structRes.value?.data) {
-        const list = structRes.value.data as ClassListMatch[];
-        const targetClass = String(adm.applyingForClass).toLowerCase();
-        const targetStream = String(adm.stream || '').toLowerCase();
+      const detailRes = await api.admissions.get(adm.id);
+      const resolvedDetail: AdminAdmissionItem = detailRes?.data || adm;
+      setSelectedAdmission(resolvedDetail);
+
+      const targetSessionId = resolvedDetail.academicSessionId || adm.academicSessionId;
+      const structRes = await api.classes.list(targetSessionId || undefined);
+      if (structRes?.data) {
+        const list = structRes.data as ClassListMatch[];
+        const targetClass = String(resolvedDetail.applyingForClass).toLowerCase();
+        const targetStream = String(resolvedDetail.stream || '').toLowerCase();
         const classMatches = list.filter(
           (c: ClassListMatch) =>
             String(c.name || '').toLowerCase() === targetClass ||
@@ -605,6 +605,26 @@ export default function AdminAdmissionsPage() {
               </div>
             )}
 
+            {/* Clear 5-Step Approval Flow Indicator */}
+            <div className="p-3 rounded-xl bg-slate-900 text-white text-[11px] flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5 font-semibold">
+                <span className="px-2 py-0.5 rounded bg-white/15">1. Review Details</span>
+                <span className="text-slate-400">→</span>
+                <span className={`px-2 py-0.5 rounded ${selectedAdmission.approvalReadiness?.ready ? 'bg-emerald-500/20 text-emerald-200' : 'bg-amber-500/20 text-amber-200'}`}>
+                  2. Verify Docs
+                </span>
+                <span className="text-slate-400">→</span>
+                <span className="px-2 py-0.5 rounded bg-white/15">3. Class &amp; Section</span>
+                <span className="text-slate-400">→</span>
+                <span className="px-2 py-0.5 rounded bg-white/15">4. Approve</span>
+                <span className="text-slate-400">→</span>
+                <span className="px-2 py-0.5 rounded bg-white/15">5. Issue Credentials</span>
+              </div>
+              <Badge variant="info" className="text-[10px]">
+                Session: {selectedAdmission.academicSessionName || 'Current'}
+              </Badge>
+            </div>
+
             {/* Section 1: Student Information */}
             <div className="p-4 rounded-xl bg-slate-50 border border-slate-200/80 space-y-3">
               <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-2">
@@ -951,7 +971,7 @@ export default function AdminAdmissionsPage() {
 
                 {reviewStatus === 'approved' && sectionsForClass.length > 0 && (
                   <Select
-                    label="Target Section for Enrollment"
+                    label={`Target Section (${selectedAdmission.academicSessionName || 'Selected Session'})`}
                     value={selectedSectionId}
                     onChange={(e) => setSelectedSectionId(e.target.value)}
                     options={sectionsForClass.map((s) => ({
@@ -959,6 +979,12 @@ export default function AdminAdmissionsPage() {
                       label: `Section ${s.name}${s.roomNumber ? ` (${s.roomNumber})` : ''}`,
                     }))}
                   />
+                )}
+                {reviewStatus === 'approved' && sectionsForClass.length === 0 && (
+                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                    No sections configured for <strong>{selectedAdmission.applyingForClass}</strong> in session{' '}
+                    <strong>{selectedAdmission.academicSessionName || 'selected session'}</strong>. Configure sections in Academics before approving.
+                  </div>
                 )}
 
                 <Input

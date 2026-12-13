@@ -1,14 +1,18 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
+import { AdminWorkspaceTabs } from '../../../components/admin/AdminWorkspaceTabs';
 import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
 import { Badge } from '../../../components/ui/Badge';
 import { Input } from '../../../components/ui/Input';
 import { Select } from '../../../components/ui/Select';
 import { api } from '../../../lib/api';
-import { Calendar, BookOpen, Award, Plus, CheckCircle, AlertCircle } from 'lucide-react';
+import { useAcademicSession } from '../../../hooks/useAcademicSession';
+import { useSiteConfig } from '../../../hooks/useSiteConfig';
+import { Calendar, BookOpen, Plus, CheckCircle, AlertCircle, ArrowRight } from 'lucide-react';
 
 interface PeriodItem {
   id: string;
@@ -43,18 +47,18 @@ const DAY_LABELS: Record<number, string> = {
 };
 
 export default function AdminAcademicsOpsPage() {
-  const [activeTab, setActiveTab] = useState<'timetable' | 'homework' | 'certificates'>('timetable');
+  const siteConfig = useSiteConfig();
+  const { selectedSessionId, selectedSession, isReadOnlySession } = useAcademicSession();
+
+  const [activeTab, setActiveTab] = useState<'timetable' | 'homework'>('timetable');
   const [periods, setPeriods] = useState<PeriodItem[]>([]);
   const [slots, setSlots] = useState<SlotItem[]>([]);
   const [homeworkList, setHomeworkList] = useState<Record<string, unknown>[]>([]);
-  const [certificates, setCertificates] = useState<Record<string, unknown>[]>([]);
-  const [sessions, setSessions] = useState<{ id: string; name: string; isDefault?: boolean }[]>([]);
-  const [classes, setClasses] = useState<{ id: string; name: string; offeringId: string | null; sections: { id: string; name: string }[] }[]>([]);
+  const [classes, setClasses] = useState<{ id: string; name: string; displayName?: string; offeringId: string | null; sections: { id: string; name: string }[] }[]>([]);
   const [subjects, setSubjects] = useState<{ id: string; name: string; code: string }[]>([]);
   const [teachers, setTeachers] = useState<{ id: string; firstName: string; lastName: string }[]>([]);
 
   const [slotForm, setSlotForm] = useState({
-    academicSessionId: '',
     sectionId: '',
     periodId: '',
     dayOfWeek: 1,
@@ -68,69 +72,66 @@ export default function AdminAcademicsOpsPage() {
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const loadAll = async () => {
+  const loadAll = useCallback(async () => {
     setIsLoading(true);
     setError(null);
     try {
-      const [ttRes, hwRes, certRes, sessRes, clsRes, subRes, teachRes] = await Promise.all([
-        api.timetable.get(),
-        api.homework.list(),
-        api.certificates.list(),
-        api.classes.getSessions(),
-        api.classes.list(),
+      const [ttRes, hwRes, clsRes, subRes, teachRes] = await Promise.all([
+        api.timetable.get({ academicSessionId: selectedSessionId || undefined }),
+        api.homework.list({ academicSessionId: selectedSessionId || undefined }),
+        api.classes.list(selectedSessionId || undefined),
         api.classes.getSubjects(),
-        api.teachers.list(),
+        api.teachers.list({ limit: 100 }),
       ]);
 
       const fetchedPeriods = (ttRes.data?.periods || []) as PeriodItem[];
       setPeriods(fetchedPeriods);
       setSlots((ttRes.data?.slots || []) as SlotItem[]);
       setHomeworkList((hwRes.data || []) as Record<string, unknown>[]);
-      setCertificates((certRes.data || []) as Record<string, unknown>[]);
 
-      const sessList = (sessRes.data || []) as { id: string; name: string; isDefault?: boolean }[];
-      setSessions(sessList);
-      const curSess = sessList.find((s) => s.isDefault) || sessList[0];
-
-      const clsList = (clsRes.data || []) as { id: string; name: string; offeringId: string | null; sections: { id: string; name: string }[] }[];
+      const clsList = (clsRes.data || []) as { id: string; name: string; displayName?: string; offeringId: string | null; sections: { id: string; name: string }[] }[];
       setClasses(clsList);
       const firstSec = clsList.flatMap((c) => c.sections || [])[0];
 
       const subList = (subRes.data || []) as { id: string; name: string; code: string }[];
       setSubjects(subList);
+
       const teachList = (teachRes.data || []) as { id: string; firstName: string; lastName: string }[];
       setTeachers(teachList);
 
       setSlotForm((prev) => ({
         ...prev,
-        academicSessionId: prev.academicSessionId || curSess?.id || '',
         sectionId: prev.sectionId || firstSec?.id || '',
         periodId: prev.periodId || fetchedPeriods[0]?.id || '',
         subjectId: prev.subjectId || subList[0]?.id || '',
         teacherId: prev.teacherId || teachList[0]?.id || '',
       }));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load academic operations data.');
+      setError(err instanceof Error ? err.message : 'Unable to load timetable and homework records.');
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [selectedSessionId]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
       void loadAll();
     }, 0);
     return () => clearTimeout(timer);
-  }, []);
+  }, [loadAll]);
 
   const handleCreateSlot = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!selectedSessionId) {
+      setError('Please select an active academic session in the header.');
+      return;
+    }
     setIsSaving(true);
     setError(null);
     setMessage(null);
     try {
       await api.timetable.createSlot({
-        academicSessionId: slotForm.academicSessionId,
+        academicSessionId: selectedSessionId,
         sectionId: slotForm.sectionId,
         periodId: slotForm.periodId,
         dayOfWeek: Number(slotForm.dayOfWeek),
@@ -138,7 +139,7 @@ export default function AdminAcademicsOpsPage() {
         teacherId: slotForm.teacherId || null,
         roomLabel: slotForm.roomLabel.trim() || undefined,
       });
-      setMessage('Timetable slot added without scheduling conflicts.');
+      setMessage('Timetable slot saved without scheduling conflicts.');
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Scheduling conflict detected or invalid input.');
@@ -150,16 +151,18 @@ export default function AdminAcademicsOpsPage() {
   const sectionOptions = classes.flatMap((c) =>
     (c.sections || []).map((s) => ({
       value: s.id,
-      label: `${c.name} — Sec ${s.name}`,
+      label: `${c.displayName || c.name} — Sec ${s.name}`,
     }))
   );
 
   return (
     <PortalLayout
       role="admin"
-      title="Timetable, Homework & Certificates"
-      subtitle="Manage Conflict-Free Class Schedules, Faculty Homework & Issued Official Certificates"
+      title="Timetable & Homework"
+      subtitle={`${siteConfig.shortName} • Academic Session ${selectedSession?.name || siteConfig.academicSession}`}
     >
+      <AdminWorkspaceTabs group="academics" />
+
       {message && (
         <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center gap-2">
           <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
@@ -174,109 +177,98 @@ export default function AdminAcademicsOpsPage() {
       )}
 
       <Card className="p-0 overflow-hidden border-slate-200">
-        <div className="flex border-b border-slate-200 bg-slate-50 px-4 sm:px-6 pt-3 gap-6 overflow-x-auto">
-          <button
-            type="button"
-            onClick={() => setActiveTab('timetable')}
-            className={`pb-3 text-xs font-bold border-b-2 flex items-center gap-2 cursor-pointer ${
-              activeTab === 'timetable' ? 'border-indigo-600 text-indigo-700' : 'border-transparent text-slate-500'
-            }`}
-          >
-            <Calendar className="w-4 h-4" /> Weekly Timetable
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('homework')}
-            className={`pb-3 text-xs font-bold border-b-2 flex items-center gap-2 cursor-pointer ${
-              activeTab === 'homework' ? 'border-indigo-600 text-indigo-700' : 'border-transparent text-slate-500'
-            }`}
-          >
-            <BookOpen className="w-4 h-4" /> Homework Log ({homeworkList.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('certificates')}
-            className={`pb-3 text-xs font-bold border-b-2 flex items-center gap-2 cursor-pointer ${
-              activeTab === 'certificates' ? 'border-indigo-600 text-indigo-700' : 'border-transparent text-slate-500'
-            }`}
-          >
-            <Award className="w-4 h-4" /> Issued Certificates ({certificates.length})
-          </button>
+        <div className="flex flex-wrap items-center justify-between border-b border-slate-200 bg-slate-50 px-4 sm:px-6 pt-3 gap-4">
+          <div className="flex gap-6 overflow-x-auto">
+            <button
+              type="button"
+              onClick={() => setActiveTab('timetable')}
+              className={`pb-3 text-xs font-bold border-b-2 flex items-center gap-2 cursor-pointer ${
+                activeTab === 'timetable' ? 'border-indigo-600 text-indigo-700' : 'border-transparent text-slate-500'
+              }`}
+            >
+              <Calendar className="w-4 h-4" /> Weekly Timetable
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('homework')}
+              className={`pb-3 text-xs font-bold border-b-2 flex items-center gap-2 cursor-pointer ${
+                activeTab === 'homework' ? 'border-indigo-600 text-indigo-700' : 'border-transparent text-slate-500'
+              }`}
+            >
+              <BookOpen className="w-4 h-4" /> Faculty Homework Log ({homeworkList.length})
+            </button>
+          </div>
+          <Link href="/admin/students" className="pb-2 text-[11px] font-bold text-indigo-600 hover:underline flex items-center gap-1">
+            Issue Bonafide / TC in Student Profiles <ArrowRight className="w-3 h-3" />
+          </Link>
         </div>
 
         <div className="p-5 sm:p-6 space-y-5 text-xs">
           {isLoading ? (
-            <div className="py-12 text-center text-slate-400">Loading academic operations...</div>
+            <div className="py-12 text-center text-slate-400">Loading timetable &amp; homework schedule...</div>
           ) : activeTab === 'timetable' ? (
             <>
-              <form
-                onSubmit={handleCreateSlot}
-                className="p-4 rounded-2xl bg-indigo-50/50 border border-indigo-100 grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-3 items-end"
-              >
-                <Select
-                  label="Session"
-                  required
-                  value={slotForm.academicSessionId}
-                  onChange={(e) => setSlotForm({ ...slotForm, academicSessionId: e.target.value })}
-                  options={sessions.map((s) => ({ value: s.id, label: s.name }))}
-                />
-                <Select
-                  label="Class & Section"
-                  required
-                  value={slotForm.sectionId}
-                  onChange={(e) => setSlotForm({ ...slotForm, sectionId: e.target.value })}
-                  options={sectionOptions.length > 0 ? sectionOptions : [{ value: '', label: 'No sections' }]}
-                />
-                <Select
-                  label="Day"
-                  value={String(slotForm.dayOfWeek)}
-                  onChange={(e) => setSlotForm({ ...slotForm, dayOfWeek: Number(e.target.value) })}
-                  options={Object.entries(DAY_LABELS).map(([k, label]) => ({ value: k, label }))}
-                />
-                <Select
-                  label="Period"
-                  required
-                  value={slotForm.periodId}
-                  onChange={(e) => setSlotForm({ ...slotForm, periodId: e.target.value })}
-                  options={periods.map((p) => ({ value: p.id, label: `${p.name} (${p.startTime.slice(0, 5)})` }))}
-                />
-                <Select
-                  label="Subject"
-                  value={slotForm.subjectId}
-                  onChange={(e) => setSlotForm({ ...slotForm, subjectId: e.target.value })}
-                  options={subjects.map((sub) => ({ value: sub.id, label: sub.name }))}
-                />
-                <div className="space-y-2">
+              {!isReadOnlySession && (
+                <form
+                  onSubmit={handleCreateSlot}
+                  className="p-4 rounded-2xl bg-indigo-50/50 border border-indigo-100 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end"
+                >
                   <Select
-                    label="Faculty"
+                    label="Class & Section"
+                    required
+                    value={slotForm.sectionId}
+                    onChange={(e) => setSlotForm({ ...slotForm, sectionId: e.target.value })}
+                    options={sectionOptions.length > 0 ? sectionOptions : [{ value: '', label: 'No sections' }]}
+                  />
+                  <Select
+                    label="Day"
+                    value={String(slotForm.dayOfWeek)}
+                    onChange={(e) => setSlotForm({ ...slotForm, dayOfWeek: Number(e.target.value) })}
+                    options={Object.entries(DAY_LABELS).map(([k, label]) => ({ value: k, label }))}
+                  />
+                  <Select
+                    label="Period"
+                    required
+                    value={slotForm.periodId}
+                    onChange={(e) => setSlotForm({ ...slotForm, periodId: e.target.value })}
+                    options={periods.map((p) => ({ value: p.id, label: `${p.name} (${p.startTime.slice(0, 5)})` }))}
+                  />
+                  <Select
+                    label="Subject"
+                    value={slotForm.subjectId}
+                    onChange={(e) => setSlotForm({ ...slotForm, subjectId: e.target.value })}
+                    options={subjects.map((sub) => ({ value: sub.id, label: sub.name }))}
+                  />
+                  <Select
+                    label="Teacher"
                     value={slotForm.teacherId}
                     onChange={(e) => setSlotForm({ ...slotForm, teacherId: e.target.value })}
                     options={teachers.map((t) => ({ value: t.id, label: `${t.firstName} ${t.lastName}` }))}
                   />
-                </div>
-                <div className="sm:col-span-3 lg:col-span-6 flex justify-between items-center gap-3 pt-1">
-                  <div className="w-48">
-                    <Input
-                      placeholder="Room e.g. R-201"
-                      value={slotForm.roomLabel}
-                      onChange={(e) => setSlotForm({ ...slotForm, roomLabel: e.target.value })}
-                    />
+                  <div className="sm:col-span-2 lg:col-span-5 flex flex-wrap justify-between items-center gap-3 pt-1">
+                    <div className="w-48">
+                      <Input
+                        placeholder="Room e.g. Room 201"
+                        value={slotForm.roomLabel}
+                        onChange={(e) => setSlotForm({ ...slotForm, roomLabel: e.target.value })}
+                      />
+                    </div>
+                    <Button type="submit" size="sm" isLoading={isSaving} className="gap-1.5">
+                      <Plus className="w-3.5 h-3.5" /> Assign Timetable Slot
+                    </Button>
                   </div>
-                  <Button type="submit" size="sm" isLoading={isSaving} className="gap-1.5">
-                    <Plus className="w-3.5 h-3.5" /> Assign Timetable Slot
-                  </Button>
-                </div>
-              </form>
+                </form>
+              )}
 
               <div className="overflow-x-auto border border-slate-200 rounded-2xl">
                 <table className="w-full text-left text-xs">
                   <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[10px]">
                     <tr>
                       <th className="py-3 px-4">Day</th>
-                      <th className="py-3 px-4">Period & Time</th>
+                      <th className="py-3 px-4">Period &amp; Time</th>
                       <th className="py-3 px-4">Class / Section</th>
                       <th className="py-3 px-4">Subject</th>
-                      <th className="py-3 px-4">Faculty</th>
+                      <th className="py-3 px-4">Teacher</th>
                       <th className="py-3 px-4">Room</th>
                     </tr>
                   </thead>
@@ -284,7 +276,7 @@ export default function AdminAcademicsOpsPage() {
                     {slots.length === 0 ? (
                       <tr>
                         <td colSpan={6} className="py-8 text-center text-slate-400">
-                          No timetable slots scheduled yet.
+                          No timetable slots scheduled for {selectedSession?.name || 'this session'} yet.
                         </td>
                       </tr>
                     ) : (
@@ -303,10 +295,13 @@ export default function AdminAcademicsOpsPage() {
                 </table>
               </div>
             </>
-          ) : activeTab === 'homework' ? (
+          ) : (
             <div className="space-y-3">
+              <p className="text-slate-500">
+                Teachers publish and grade homework per assigned section in the Teacher Portal. Review published classwork below:
+              </p>
               {homeworkList.length === 0 ? (
-                <div className="py-10 text-center text-slate-400">No homework posted yet.</div>
+                <div className="py-10 text-center text-slate-400">No homework published for {selectedSession?.name || 'this session'} yet.</div>
               ) : (
                 homeworkList.map((hw) => (
                   <Card key={String(hw.id)} className="p-4 border-slate-200 flex items-center justify-between gap-4">
@@ -321,42 +316,6 @@ export default function AdminAcademicsOpsPage() {
                   </Card>
                 ))
               )}
-            </div>
-          ) : (
-            <div className="overflow-x-auto border border-slate-200 rounded-2xl">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[10px]">
-                  <tr>
-                    <th className="py-3 px-4">Certificate No</th>
-                    <th className="py-3 px-4">Type</th>
-                    <th className="py-3 px-4">Student Details</th>
-                    <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4">Issued On</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {certificates.length === 0 ? (
-                    <tr>
-                      <td colSpan={5} className="py-8 text-center text-slate-400">No certificates issued yet.</td>
-                    </tr>
-                  ) : (
-                    certificates.map((c) => {
-                      const snap = (c.snapshotJson || {}) as Record<string, unknown>;
-                      return (
-                        <tr key={String(c.id)}>
-                          <td className="py-3 px-4 font-mono font-bold text-indigo-700">{String(c.certificateNumber)}</td>
-                          <td className="py-3 px-4 uppercase font-semibold">{String(c.certificateType).replace('_', ' ')}</td>
-                          <td className="py-3 px-4">
-                            {String(snap.first_name || '')} {String(snap.last_name || '')} ({String(snap.admission_number || '')})
-                          </td>
-                          <td className="py-3 px-4"><Badge variant="success">{String(c.status)}</Badge></td>
-                          <td className="py-3 px-4">{String(c.issuedAt || c.createdAt || '').slice(0, 10)}</td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
             </div>
           )}
         </div>

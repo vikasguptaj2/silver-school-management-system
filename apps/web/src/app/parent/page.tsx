@@ -8,44 +8,28 @@ import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { api } from '../../lib/api';
 import { formatCurrency, formatDate } from '../../lib/utils';
+import { useParentChild } from '../../contexts/ParentChildContext';
 import { Users, CalendarCheck, Award, CreditCard, AlertCircle, BookOpen, Layers } from 'lucide-react';
 import Link from 'next/link';
 
-interface ChildEnrollment {
-  id: string;
-  academicSessionId: string;
-  sessionName: string;
-  sessionStatus: string;
-  isDefault?: boolean;
-  sectionId: string;
-  classOfferingId?: string;
-  className: string | null;
-  sectionName: string | null;
-  rollNumber: string | null;
-  status: string;
-}
-
-interface LinkedChild {
-  studentId: string;
-  admissionNumber: string;
-  firstName: string;
-  lastName: string;
-  relationship: string;
-  accessScope: string;
-  academicSessionId: string | null;
-  currentSectionId: string | null;
-  currentEnrollmentStatus?: string | null;
-  sessionName: string | null;
-  className: string | null;
-  sectionName: string | null;
-  rollNumber: string | null;
-  enrollments?: ChildEnrollment[];
-}
-
 export default function ParentPortalPage() {
-  const [children, setChildren] = useState<LinkedChild[]>([]);
-  const [selectedChildId, setSelectedChildId] = useState<string>('');
-  const [selectedSessionId, setSelectedSessionId] = useState<string>('');
+  const {
+    children,
+    selectedChildId,
+    selectedChild: activeChild,
+    selectedSessionId,
+    childEnrollments,
+    activeEnrollment,
+    activeScope,
+    canReadAcademics,
+    canReadFees,
+    childContextQuery,
+    setSelectedChildId,
+    setSelectedSessionId,
+    isLoadingChildren,
+    childrenError,
+  } = useParentChild();
+
   const [attendance, setAttendance] = useState<{ percentage: number | null; presentDays: number; totalDays: number } | null>(null);
   const [fees, setFees] = useState<{ summary: { totalOutstandingPaise: number; totalPaidPaise: number }; charges: unknown[] } | null>(null);
   const [reportCards, setReportCards] = useState<{ exam_name: string; snapshot_json?: { percentage?: number } }[]>([]);
@@ -53,78 +37,21 @@ export default function ParentPortalPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Generation guard prevents stale async responses on rapid child/year switching (SW-08 / SW-11 / SW-17)
+  // Generation guard prevents stale async responses on rapid child/year switching
   const generationRef = useRef(0);
 
-  const pickDefaultChildSession = (child: LinkedChild | undefined): string => {
-    if (!child) return '';
-    const enrollments = child.enrollments || [];
-    return (
-      enrollments.find((e) => e.isDefault || e.status === 'active')?.academicSessionId ||
-      enrollments[0]?.academicSessionId ||
-      child.academicSessionId ||
-      ''
-    );
-  };
-
-  useEffect(() => {
-    const controller = new AbortController();
-    async function loadInitialContext() {
-      setIsLoading(true);
-      setErrorMsg(null);
-      try {
-        const childRes = await api.guardians.myChildren(controller.signal);
-        const list = (childRes.data || []) as LinkedChild[];
-        setChildren(list);
-        if (list[0]) {
-          setSelectedChildId(list[0].studentId);
-          setSelectedSessionId(pickDefaultChildSession(list[0]));
-        }
-      } catch (err: unknown) {
-        if ((err as Error)?.name !== 'AbortError') {
-          setErrorMsg(err instanceof Error ? err.message : 'Unable to load linked family records.');
-        }
-      } finally {
-        if (!controller.signal.aborted) setIsLoading(false);
-      }
-    }
-    void loadInitialContext();
-    return () => controller.abort();
-  }, []);
-
-  const activeChild = children.find((c) => c.studentId === selectedChildId);
-  const activeScope = activeChild?.accessScope || 'full';
-  const canReadAcademics = activeScope === 'full' || activeScope === 'academics_only';
-  const canReadFees = activeScope === 'full' || activeScope === 'fees_only';
-
-  const childEnrollments: ChildEnrollment[] = activeChild?.enrollments?.length
-    ? activeChild.enrollments
-    : activeChild?.academicSessionId
-    ? [
-        {
-          id: activeChild.academicSessionId,
-          academicSessionId: activeChild.academicSessionId,
-          sessionName: activeChild.sessionName || 'Current Session',
-          sessionStatus: 'active',
-          sectionId: activeChild.currentSectionId || '',
-          className: activeChild.className,
-          sectionName: activeChild.sectionName,
-          rollNumber: activeChild.rollNumber,
-          status: activeChild.currentEnrollmentStatus || 'active',
-        },
-      ]
-    : [];
-  const activeEnrollment =
-    childEnrollments.find((e) => e.academicSessionId === selectedSessionId) || childEnrollments[0] || null;
-
   const handleSelectChild = (newChildId: string) => {
-    const nextChild = children.find((c) => c.studentId === newChildId);
     setSelectedChildId(newChildId);
-    setSelectedSessionId(pickDefaultChildSession(nextChild));
   };
 
   useEffect(() => {
-    if (!selectedChildId || !activeChild) return;
+    if (isLoadingChildren) {
+      return;
+    }
+    if (!selectedChildId || !activeChild) {
+      const t = setTimeout(() => setIsLoading(false), 0);
+      return () => clearTimeout(t);
+    }
     const gen = ++generationRef.current;
     const controller = new AbortController();
 
@@ -197,13 +124,9 @@ export default function ParentPortalPage() {
 
     void loadSelectedChildScope();
     return () => controller.abort();
-  }, [selectedChildId, selectedSessionId, activeChild, canReadAcademics, canReadFees]);
+  }, [isLoadingChildren, selectedChildId, selectedSessionId, activeChild, canReadAcademics, canReadFees]);
 
-  const childContextQuery = selectedChildId
-    ? `?studentId=${encodeURIComponent(selectedChildId)}${
-        selectedSessionId ? `&academicSessionId=${encodeURIComponent(selectedSessionId)}` : ''
-      }`
-    : '';
+  const combinedError = childrenError || errorMsg;
 
   return (
     <PortalLayout
@@ -221,10 +144,10 @@ export default function ParentPortalPage() {
           : 'Verified Multi-Child Academic & Fee Overview'
       }
     >
-      {errorMsg && (
+      {combinedError && (
         <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
-          <span>{errorMsg}</span>
+          <span>{combinedError}</span>
         </div>
       )}
 
@@ -383,7 +306,7 @@ export default function ParentPortalPage() {
             )}
             {!canReadFees && (
               <p className="text-[11px] text-amber-700 font-medium">
-                Fee statements and online UPI payments are hidden under academics-only guardian access.
+                Fee statements and receipts are hidden under academics-only guardian access.
               </p>
             )}
           </div>
@@ -391,7 +314,7 @@ export default function ParentPortalPage() {
             {canReadFees && (
               <Link href={childContextQuery ? `/student/fees${childContextQuery}` : '/student/fees'}>
                 <Button size="sm" className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold">
-                  View Statement & Pay UPI
+                  View Fee Statement &amp; Receipts
                 </Button>
               </Link>
             )}
@@ -409,16 +332,16 @@ export default function ParentPortalPage() {
                 </Link>
                 <Link href={childContextQuery ? `/student/academics-ops${childContextQuery}` : '/student/academics-ops'}>
                   <Button size="sm" variant="outline" className="text-xs">
-                    Timetable & Homework
+                    Timetable &amp; Homework
+                  </Button>
+                </Link>
+                <Link href={childContextQuery ? `/student/documents${childContextQuery}` : '/student/documents'}>
+                  <Button size="sm" variant="outline" className="text-xs">
+                    Document Vault
                   </Button>
                 </Link>
               </>
             )}
-            <Link href={childContextQuery ? `/student/documents${childContextQuery}` : '/student/documents'}>
-              <Button size="sm" variant="outline" className="text-xs">
-                Document Vault
-              </Button>
-            </Link>
             <Link href="/student/notices">
               <Button size="sm" variant="outline" className="text-xs">
                 School Circulars

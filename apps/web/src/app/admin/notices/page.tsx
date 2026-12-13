@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
+import { AdminWorkspaceTabs } from '../../../components/admin/AdminWorkspaceTabs';
 import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
 import { Badge } from '../../../components/ui/Badge';
@@ -102,6 +103,7 @@ export default function AdminNoticesPage() {
 
   return (
     <PortalLayout role="admin" title="Notice Board Publisher" subtitle="Draft, Publish & Archive School Circulars">
+      <AdminWorkspaceTabs group="website" />
       {/* Toast Notification */}
       {toastMessage && (
         <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center justify-between shadow-xs animate-in fade-in">

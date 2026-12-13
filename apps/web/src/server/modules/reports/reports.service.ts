@@ -104,6 +104,25 @@ export const REPORT_DEFINITIONS = {
       { key: 'closedByName', label: 'Closed By' },
     ],
   },
+  fee_matrix: {
+    key: 'fee_matrix',
+    title: 'Annual Student Fee Matrix Summary',
+    permission: 'finance.read',
+    columns: [
+      { key: 'admissionNumber', label: 'Admission No' },
+      { key: 'studentName', label: 'Student Name' },
+      { key: 'className', label: 'Class' },
+      { key: 'sectionName', label: 'Section' },
+      { key: 'sessionName', label: 'Academic Session' },
+      { key: 'totalCharges', label: 'Fee Items' },
+      { key: 'paidCount', label: 'Paid Items' },
+      { key: 'dueCount', label: 'Due/Partial Items' },
+      { key: 'billedRupees', label: 'Billed (INR)' },
+      { key: 'discountRupees', label: 'Discount (INR)' },
+      { key: 'paidRupees', label: 'Paid (INR)' },
+      { key: 'balanceRupees', label: 'Balance Due (INR)' },
+    ],
+  },
   reconciliation: {
     key: 'reconciliation',
     title: 'Razorpay UPI Reconciliation Exceptions',
@@ -444,6 +463,61 @@ export async function generateReport(params: {
       varianceRupees: formatRupees(r.variance_paise),
       notes: r.notes || '--',
       closedByName: r.closed_by_name || '--',
+    }));
+  } else if (def.key === 'fee_matrix') {
+    const res = await dbQuery<{
+      admission_number: string;
+      student_name: string;
+      class_name: string | null;
+      section_name: string | null;
+      session_name: string;
+      total_charges: string | number;
+      paid_count: string | number;
+      due_count: string | number;
+      billed_paise: string | number;
+      discount_paise: string | number;
+      paid_paise: string | number;
+      balance_paise: string | number;
+    }>(
+      `SELECT st.admission_number,
+              trim(concat(st.first_name, ' ', st.last_name)) AS student_name,
+              c.name AS class_name,
+              sec.name AS section_name,
+              sess.name AS session_name,
+              count(sf.id) AS total_charges,
+              count(sf.id) FILTER (WHERE sf.status = 'paid') AS paid_count,
+              count(sf.id) FILTER (WHERE sf.status IN ('due', 'partial')) AS due_count,
+              COALESCE(sum(sf.amount_paise), 0) AS billed_paise,
+              COALESCE(sum(sf.discount_paise), 0) AS discount_paise,
+              COALESCE(sum(sf.paid_paise), 0) AS paid_paise,
+              COALESCE(sum(GREATEST(0, sf.amount_paise - sf.discount_paise - sf.paid_paise)), 0) AS balance_paise
+       FROM public.student_fees sf
+       JOIN public.students st ON st.id = sf.student_id AND st.school_id = sf.school_id
+       JOIN public.academic_sessions sess ON sess.id = sf.academic_session_id
+       LEFT JOIN public.student_enrollments se ON se.id = sf.enrollment_id
+       LEFT JOIN public.class_offerings co ON co.id = se.class_offering_id
+       LEFT JOIN public.classes c ON c.id = co.class_id
+       LEFT JOIN public.sections sec ON sec.id = se.section_id
+       WHERE sf.school_id = $1
+         AND ($2::uuid IS NULL OR sf.academic_session_id = $2::uuid)
+       GROUP BY st.admission_number, st.first_name, st.last_name, c.name, c.display_order, sec.name, sess.name, sess.start_date
+       ORDER BY sess.start_date DESC, COALESCE(c.display_order, 999) ASC, st.first_name ASC
+       LIMIT 2000`,
+      [params.actor.schoolId, sessionId]
+    );
+    rows = res.rows.map((r) => ({
+      admissionNumber: r.admission_number,
+      studentName: r.student_name,
+      className: r.class_name || '--',
+      sectionName: r.section_name || '--',
+      sessionName: r.session_name,
+      totalCharges: Number(r.total_charges || 0),
+      paidCount: Number(r.paid_count || 0),
+      dueCount: Number(r.due_count || 0),
+      billedRupees: formatRupees(r.billed_paise),
+      discountRupees: formatRupees(r.discount_paise),
+      paidRupees: formatRupees(r.paid_paise),
+      balanceRupees: formatRupees(r.balance_paise),
     }));
   } else if (def.key === 'reconciliation') {
     const res = await dbQuery<{

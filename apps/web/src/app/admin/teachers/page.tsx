@@ -16,6 +16,15 @@ import {
   type IssuedCredentialNotice,
 } from '../../../components/admin/IssuedCredentialBanner';
 import {
+  TeacherOnboardingModal,
+  type PendingAssignmentRow,
+  type TeacherOnboardingFormData,
+} from '../../../components/admin/TeacherOnboardingModal';
+import {
+  TeacherPermissionsModal,
+  type TeacherPermissionsState,
+} from '../../../components/admin/TeacherPermissionsModal';
+import {
   Plus,
   UserCheck,
   Search,
@@ -31,7 +40,6 @@ import {
   Layers,
   KeyRound,
   ShieldCheck,
-  LogOut,
   RefreshCw,
 } from 'lucide-react';
 
@@ -118,28 +126,6 @@ interface TeacherFormData {
   password?: string;
 }
 
-const defaultFormData: TeacherFormData = {
-  employeeCode: '',
-  email: '',
-  firstName: '',
-  middleName: '',
-  lastName: '',
-  qualification: 'M.Sc., B.Ed.',
-  specialization: 'Mathematics',
-  experienceYears: 3,
-  phone: '',
-  alternatePhone: '',
-  joiningDate: new Date().toISOString().slice(0, 10),
-  dateOfBirth: '1990-05-15',
-  gender: 'female',
-  addressLine1: 'Civil Lines, Main Road',
-  addressLine2: '',
-  city: 'Ballia',
-  state: 'Uttar Pradesh',
-  pincode: '277124',
-  password: '',
-};
-
 export default function AdminTeachersPage() {
   const [teachers, setTeachers] = useState<AdminTeacherItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -157,16 +143,7 @@ export default function AdminTeachersPage() {
   const [issuedCredential, setIssuedCredential] = useState<IssuedCredentialNotice | null>(null);
 
   // Permissions & Role Assignment State
-  const [permState, setPermState] = useState<{
-    userId: string;
-    email?: string;
-    activeRoles: string[];
-    customPermissions: string[];
-    accountStatus: 'active' | 'inactive' | 'suspended';
-    activeSessions: number;
-    availableRoleOptions: string[];
-    availablePermissions: { key: string; label: string }[];
-  } | null>(null);
+  const [permState, setPermState] = useState<TeacherPermissionsState | null>(null);
   const [isLoadingPerms, setIsLoadingPerms] = useState(false);
   const [isSavingPerms, setIsSavingPerms] = useState(false);
   const [permError, setPermError] = useState<string | null>(null);
@@ -177,10 +154,8 @@ export default function AdminTeachersPage() {
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [isSettingPassword, setIsSettingPassword] = useState(false);
 
-  // Form State
-  const [formData, setFormData] = useState<TeacherFormData>(defaultFormData);
+  // Edit Form State
   const [editFormData, setEditFormData] = useState<Partial<TeacherFormData>>({});
-  const [formErrors, setFormErrors] = useState<Record<string, string>>({});
   const [generalError, setGeneralError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [successToast, setSuccessToast] = useState<string | null>(null);
@@ -282,90 +257,71 @@ export default function AdminTeachersPage() {
     setTimeout(() => setSuccessToast(null), 4000);
   };
 
-  const validateForm = (data: TeacherFormData) => {
-    const errors: Record<string, string> = {};
-    if (!data.email.trim() || !/\S+@\S+\.\S+/.test(data.email)) errors.email = 'Valid official email is required';
-    if (!data.firstName.trim()) errors.firstName = 'First name is required';
-    if (!data.lastName.trim()) errors.lastName = 'Last name is required';
-    if (!data.qualification.trim()) errors.qualification = 'Qualification is required';
-    if (!data.specialization.trim()) errors.specialization = 'Subject specialization is required';
+  const handleCreateTeacherOnboarding = async (input: {
+    form: TeacherOnboardingFormData;
+    assignments: PendingAssignmentRow[];
+    permissions: string[];
+  }) => {
+    const payload = {
+      ...input.form,
+      employeeCode: input.form.employeeCode.trim()
+        ? input.form.employeeCode.trim().toUpperCase()
+        : undefined,
+      initialPassword: input.form.password?.trim() ? input.form.password.trim() : undefined,
+      email: input.form.email.trim().toLowerCase(),
+      phone: input.form.phone.replace(/\D/g, ''),
+      alternatePhone: input.form.alternatePhone
+        ? input.form.alternatePhone.replace(/\D/g, '')
+        : undefined,
+    };
 
-    const cleanPhone = data.phone.replace(/\D/g, '');
-    if (!cleanPhone || cleanPhone.length < 10) {
-      errors.phone = 'Valid 10-digit Indian mobile number is required';
+    const res = await api.teachers.create(payload);
+    if (!res.success || !res.data) {
+      throw new Error('Failed to register teacher account.');
     }
 
-    if (data.password && data.password.trim().length > 0 && data.password.trim().length < 8) {
-      errors.password = 'Initial temporary password must be at least 8 characters long';
+    const created = res.data as {
+      id: string;
+      firstName?: string;
+      lastName?: string;
+      employeeCode?: string;
+      email?: string;
+      temporaryPassword?: string | null;
+      activationLink?: string | null;
+    };
+
+    for (const alloc of input.assignments) {
+      await api.classes.assignTeacher({
+        teacherId: created.id,
+        academicSessionId: alloc.academicSessionId,
+        classOfferingId: alloc.classOfferingId,
+        sectionId: alloc.sectionId,
+        subjectId: alloc.subjectId || null,
+        assignmentType: alloc.assignmentType,
+      });
     }
 
-    if (!data.joiningDate) errors.joiningDate = 'Joining date is required';
-    return errors;
-  };
-
-  const handleCreateTeacher = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setGeneralError(null);
-    setFormErrors({});
-
-    const clientErrors = validateForm(formData);
-    if (Object.keys(clientErrors).length > 0) {
-      setFormErrors(clientErrors);
-      setGeneralError('Please correct the highlighted fields before submitting.');
-      return;
+    if (input.permissions.length > 0) {
+      await api.teachers.updatePermissions(created.id, {
+        roles: ['teacher'],
+        permissions: input.permissions,
+        accountStatus: 'active',
+      });
     }
 
-    setIsSubmitting(true);
-
-    try {
-      const payload = {
-        ...formData,
-        employeeCode: formData.employeeCode.trim() ? formData.employeeCode.trim().toUpperCase() : undefined,
-        initialPassword: formData.password?.trim() ? formData.password.trim() : undefined,
-        email: formData.email.trim().toLowerCase(),
-        phone: formData.phone.replace(/\D/g, ''),
-        alternatePhone: formData.alternatePhone ? formData.alternatePhone.replace(/\D/g, '') : undefined,
-      };
-
-      const res = await api.teachers.create(payload);
-      if (res.success && res.data) {
-        const created = res.data as {
-          firstName?: string;
-          lastName?: string;
-          employeeCode?: string;
-          email?: string;
-          temporaryPassword?: string | null;
-          activationLink?: string | null;
-        };
-        setIsAddModalOpen(false);
-        setFormData({ ...defaultFormData, joiningDate: new Date().toISOString().slice(0, 10) });
-        if (created.temporaryPassword || created.activationLink) {
-          setIssuedCredential({
-            title: `Faculty Account Created — ${created.firstName || payload.firstName} ${created.lastName || payload.lastName}`,
-            loginId: created.employeeCode || payload.employeeCode || 'Assigned Employee ID',
-            email: created.email || payload.email,
-            temporaryPassword: created.temporaryPassword,
-            activationLink: created.activationLink,
-          });
-        }
-        showToast(
-          `Faculty member ${payload.firstName} ${payload.lastName} (${created.employeeCode || payload.employeeCode || 'Onboarded'}) added cleanly!`
-        );
-        loadTeachers();
-      }
-    } catch (err: unknown) {
-      const apiErr = err as { message?: string; fields?: Record<string, string | string[]> };
-      setGeneralError(formatApiError(err, apiErr?.message || 'Failed to add faculty member'));
-      if (apiErr?.fields && typeof apiErr.fields === 'object') {
-        const fieldMap: Record<string, string> = {};
-        Object.entries(apiErr.fields).forEach(([k, v]) => {
-          fieldMap[k] = Array.isArray(v) ? v[0] : String(v);
-        });
-        setFormErrors(fieldMap);
-      }
-    } finally {
-      setIsSubmitting(false);
+    if (created.temporaryPassword || created.activationLink) {
+      setIssuedCredential({
+        title: `Faculty Account Created — ${created.firstName || payload.firstName} ${created.lastName || payload.lastName}`,
+        loginId: created.employeeCode || payload.employeeCode || 'Assigned Employee ID',
+        email: created.email || payload.email,
+        temporaryPassword: created.temporaryPassword,
+        activationLink: created.activationLink,
+      });
     }
+    showToast(
+      `Faculty member ${payload.firstName} ${payload.lastName} (${created.employeeCode || 'Onboarded'}) registered cleanly!`
+    );
+    void loadTeachers();
   };
 
   const handleOpenEdit = (teacher: AdminTeacherItem) => {
@@ -374,20 +330,19 @@ export default function AdminTeachersPage() {
       firstName: teacher.firstName,
       middleName: teacher.middleName || '',
       lastName: teacher.lastName,
-      email: teacher.user?.email || '',
+      email: teacher.email || teacher.user?.email || '',
       phone: teacher.phone,
       qualification: teacher.qualification,
       specialization: teacher.specialization,
       experienceYears: teacher.experienceYears || 0,
       joiningDate: teacher.joiningDate,
-      dateOfBirth: teacher.dateOfBirth,
+      dateOfBirth: teacher.dateOfBirth?.startsWith('1900-01-01') ? '' : teacher.dateOfBirth,
       gender: teacher.gender || 'female',
       addressLine1: teacher.addressLine1 || '',
-      city: teacher.city || 'Ballia',
-      state: teacher.state || 'Uttar Pradesh',
-      pincode: teacher.pincode || '277124',
+      city: teacher.city || '',
+      state: teacher.state || '',
+      pincode: teacher.pincode || '',
     });
-    setFormErrors({});
     setGeneralError(null);
     setIsEditModalOpen(true);
   };
@@ -856,195 +811,16 @@ export default function AdminTeachersPage() {
       </div>
 
       {/* ========================================================================= */}
-      {/* 1. ADD FACULTY MEMBER MODAL */}
+      {/* 1. ADD FACULTY MEMBER 3-STEP ONBOARDING MODAL */}
       {/* ========================================================================= */}
-      <Modal
+      <TeacherOnboardingModal
         isOpen={isAddModalOpen}
         onClose={() => setIsAddModalOpen(false)}
-        title="Add Faculty Member"
-        maxWidth="lg"
-      >
-        {generalError && (
-          <div className="mb-4 p-3 rounded-xl bg-rose-50 border border-rose-200 flex items-center gap-2 text-xs text-rose-700">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>{generalError}</span>
-          </div>
-        )}
-
-        <form onSubmit={handleCreateTeacher} className="space-y-4 max-h-[75vh] overflow-y-auto pr-1">
-          {/* Section 1: Identification */}
-          <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/80 space-y-3">
-            <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider">Account & Identification</h4>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <Input
-                  label="Employee ID (Auto-generated if blank)"
-                  placeholder="Leave blank for EMP-YYYY-XXXX"
-                  value={formData.employeeCode}
-                  onChange={(e) => setFormData({ ...formData, employeeCode: e.target.value })}
-                />
-                {formErrors.employeeCode && <p className="text-[11px] text-rose-600 mt-1">{formErrors.employeeCode}</p>}
-              </div>
-              <div>
-                <Input
-                  label="Official Email (Account Reference)"
-                  type="email"
-                  required
-                  placeholder="faculty@sdicusasa.edu.in"
-                  value={formData.email}
-                  onChange={(e) => setFormData({ ...formData, email: e.target.value })}
-                />
-                {formErrors.email && <p className="text-[11px] text-rose-600 mt-1">{formErrors.email}</p>}
-              </div>
-            </div>
-            <div>
-              <Input
-                label="Initial Temporary Password (Optional — leave blank to auto-generate)"
-                type="password"
-                minLength={8}
-                placeholder="Minimum 8 chars or leave blank to auto-issue once"
-                value={formData.password || ''}
-                onChange={(e) => setFormData({ ...formData, password: e.target.value })}
-              />
-              {formErrors.password && <p className="text-[11px] text-rose-600 mt-1">{formErrors.password}</p>}
-            </div>
-          </div>
-
-          {/* Section 2: Personal Details */}
-          <div className="space-y-3">
-            <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider">Personal Information</h4>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <Input
-                  label="First Name"
-                  required
-                  placeholder="e.g. Rajesh"
-                  value={formData.firstName}
-                  onChange={(e) => setFormData({ ...formData, firstName: e.target.value })}
-                />
-                {formErrors.firstName && <p className="text-[11px] text-rose-600 mt-1">{formErrors.firstName}</p>}
-              </div>
-              <div>
-                <Input
-                  label="Last Name"
-                  required
-                  placeholder="e.g. Sharma"
-                  value={formData.lastName}
-                  onChange={(e) => setFormData({ ...formData, lastName: e.target.value })}
-                />
-                {formErrors.lastName && <p className="text-[11px] text-rose-600 mt-1">{formErrors.lastName}</p>}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <Select
-                label="Gender"
-                value={formData.gender}
-                onChange={(e) =>
-                  setFormData({ ...formData, gender: e.target.value as 'male' | 'female' | 'other' })
-                }
-                options={[
-                  { value: 'female', label: 'Female' },
-                  { value: 'male', label: 'Male' },
-                  { value: 'other', label: 'Other' },
-                ]}
-              />
-              <Input
-                label="Date of Birth"
-                type="date"
-                value={formData.dateOfBirth}
-                onChange={(e) => setFormData({ ...formData, dateOfBirth: e.target.value })}
-              />
-            </div>
-          </div>
-
-          {/* Section 3: Professional & Contact */}
-          <div className="space-y-3">
-            <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider">Academic & Contact Details</h4>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <Input
-                  label="Qualification"
-                  required
-                  placeholder="e.g. M.Sc., B.Ed."
-                  value={formData.qualification}
-                  onChange={(e) => setFormData({ ...formData, qualification: e.target.value })}
-                />
-                {formErrors.qualification && <p className="text-[11px] text-rose-600 mt-1">{formErrors.qualification}</p>}
-              </div>
-              <div>
-                <Input
-                  label="Subject Specialization"
-                  required
-                  placeholder="e.g. Mathematics"
-                  value={formData.specialization}
-                  onChange={(e) => setFormData({ ...formData, specialization: e.target.value })}
-                />
-                {formErrors.specialization && <p className="text-[11px] text-rose-600 mt-1">{formErrors.specialization}</p>}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <Input
-                  label="10-digit Mobile Phone"
-                  required
-                  placeholder="9876543210"
-                  maxLength={10}
-                  value={formData.phone}
-                  onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
-                />
-                {formErrors.phone && <p className="text-[11px] text-rose-600 mt-1">{formErrors.phone}</p>}
-              </div>
-              <Input
-                label="Joining Date"
-                type="date"
-                required
-                value={formData.joiningDate}
-                onChange={(e) => setFormData({ ...formData, joiningDate: e.target.value })}
-              />
-            </div>
-          </div>
-
-          {/* Section 4: Address */}
-          <div className="space-y-3">
-            <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider">Address</h4>
-            <Input
-              label="Address Line"
-              value={formData.addressLine1}
-              onChange={(e) => setFormData({ ...formData, addressLine1: e.target.value })}
-            />
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <Input
-                label="City"
-                value={formData.city}
-                onChange={(e) => setFormData({ ...formData, city: e.target.value })}
-              />
-              <Select
-                label="State"
-                value={formData.state}
-                onChange={(e) => setFormData({ ...formData, state: e.target.value })}
-                options={INDIAN_STATES.map((st) => ({ value: st, label: st }))}
-              />
-              <Input
-                label="PIN Code"
-                maxLength={6}
-                value={formData.pincode}
-                onChange={(e) => setFormData({ ...formData, pincode: e.target.value })}
-              />
-            </div>
-          </div>
-
-          <div className="pt-4 flex justify-end gap-3 border-t border-slate-100">
-            <Button type="button" variant="outline" onClick={() => setIsAddModalOpen(false)}>
-              Cancel
-            </Button>
-            <Button type="submit" isLoading={isSubmitting}>
-              Save Faculty Record
-            </Button>
-          </div>
-        </form>
-      </Modal>
+        sessions={sessions}
+        classesList={classesList}
+        subjectsList={subjectsList}
+        onSubmitTeacher={handleCreateTeacherOnboarding}
+      />
 
       {/* ========================================================================= */}
       {/* 2. SET / CHANGE PASSWORD MODAL (ADMIN ONLY) */}
@@ -1160,7 +936,12 @@ export default function AdminTeachersPage() {
               </div>
               <div className="p-3 bg-white rounded-xl border border-slate-100 space-y-1">
                 <span className="text-slate-400 block font-semibold">Date of Birth / Gender</span>
-                <span className="font-medium text-slate-800">{formatDate(selectedTeacher.dateOfBirth)} ({selectedTeacher.gender})</span>
+                <span className="font-medium text-slate-800">
+                  {!selectedTeacher.dateOfBirth || selectedTeacher.dateOfBirth.startsWith('1900-01-01')
+                    ? 'Not provided'
+                    : formatDate(selectedTeacher.dateOfBirth)}{' '}
+                  ({selectedTeacher.gender || 'not specified'})
+                </span>
               </div>
             </div>
 
@@ -1474,145 +1255,23 @@ export default function AdminTeachersPage() {
       {/* ========================================================================= */}
       {/* 6. ROLES, OPERATIONAL PERMISSIONS & SESSION CONTROL MODAL */}
       {/* ========================================================================= */}
-      <Modal
+      <TeacherPermissionsModal
         isOpen={isPermissionsModalOpen}
         onClose={() => setIsPermissionsModalOpen(false)}
-        title={`Roles & Operational Permissions — ${selectedTeacher?.firstName || ''} ${selectedTeacher?.lastName || ''}`}
-        maxWidth="lg"
-      >
-        <div className="space-y-4 text-xs">
-          {permError && (
-            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 flex items-center gap-2 text-rose-700">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>{permError}</span>
-            </div>
-          )}
-
-          {isLoadingPerms ? (
-            <div className="py-8 text-center text-slate-500">Loading access control profile...</div>
-          ) : permState ? (
-            <>
-              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <span className="font-bold text-slate-900 block">
-                    {selectedTeacher?.employeeCode} • Active Sessions: {permState.activeSessions}
-                  </span>
-                  <span className="text-[11px] text-slate-500">{permState.email}</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <select
-                    aria-label="Account Status"
-                    value={permState.accountStatus}
-                    onChange={(e) =>
-                      setPermState({
-                        ...permState,
-                        accountStatus: e.target.value as 'active' | 'inactive' | 'suspended',
-                      })
-                    }
-                    className="border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white font-semibold"
-                  >
-                    <option value="active">Account Active</option>
-                    <option value="inactive">Account Inactive</option>
-                    <option value="suspended">Account Suspended</option>
-                  </select>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() =>
-                      void handleRevokeSessions(
-                        permState.userId,
-                        `${selectedTeacher?.firstName || ''} ${selectedTeacher?.lastName || ''}`
-                      )
-                    }
-                    className="gap-1 text-amber-800 border-amber-300 hover:bg-amber-50"
-                  >
-                    <LogOut className="w-3.5 h-3.5" /> Revoke Sessions
-                  </Button>
-                </div>
-              </div>
-
-              <div>
-                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600 block mb-2">
-                  Authorized Staff Roles
-                </span>
-                <div className="flex flex-wrap gap-2">
-                  {permState.availableRoleOptions.map((roleOpt) => {
-                    const checked = permState.activeRoles.includes(roleOpt);
-                    return (
-                      <label
-                        key={roleOpt}
-                        className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border cursor-pointer font-semibold ${
-                          checked
-                            ? 'bg-indigo-50 border-indigo-300 text-indigo-900'
-                            : 'bg-white border-slate-200 text-slate-600'
-                        }`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={(e) => {
-                            const nextRoles = e.target.checked
-                              ? [...permState.activeRoles, roleOpt]
-                              : permState.activeRoles.filter((r) => r !== roleOpt);
-                            setPermState({ ...permState, activeRoles: nextRoles });
-                          }}
-                        />
-                        <span className="capitalize">{roleOpt.replace('_', ' ')}</span>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div>
-                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600 block mb-2">
-                  Explicit Operational Permissions
-                </span>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto p-1">
-                  {permState.availablePermissions.map((perm) => {
-                    const checked = permState.customPermissions.includes(perm.key);
-                    return (
-                      <label
-                        key={perm.key}
-                        className={`flex items-center gap-2 p-2.5 rounded-xl border cursor-pointer ${
-                          checked
-                            ? 'bg-emerald-50/70 border-emerald-300 text-emerald-950'
-                            : 'bg-white border-slate-200 text-slate-700'
-                        }`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={(e) => {
-                            const nextPerms = e.target.checked
-                              ? [...permState.customPermissions, perm.key]
-                              : permState.customPermissions.filter((p) => p !== perm.key);
-                            setPermState({ ...permState, customPermissions: nextPerms });
-                          }}
-                        />
-                        <div>
-                          <span className="font-bold block">{perm.label}</span>
-                          <span className="font-mono text-[10px] text-slate-500">{perm.key}</span>
-                        </div>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="pt-3 flex justify-end gap-2 border-t border-slate-100">
-                <Button type="button" variant="outline" onClick={() => setIsPermissionsModalOpen(false)}>
-                  Cancel
-                </Button>
-                <Button type="button" isLoading={isSavingPerms} onClick={() => void handleSavePermissions()}>
-                  Save Access & Permissions
-                </Button>
-              </div>
-            </>
-          ) : null}
-        </div>
-      </Modal>
+        teacherName={`${selectedTeacher?.firstName || ''} ${selectedTeacher?.lastName || ''}`}
+        employeeCode={selectedTeacher?.employeeCode || ''}
+        allocationsSummary={(selectedTeacher?.allocations || []).map((al) => ({
+          id: al.id,
+          label: `${al.class?.name || 'Class'}${al.subject?.name ? ` — ${al.subject.name}` : ' (Class Teacher)'}`,
+        }))}
+        permState={permState}
+        setPermState={setPermState}
+        isLoading={isLoadingPerms}
+        isSaving={isSavingPerms}
+        errorMsg={permError}
+        onSave={() => void handleSavePermissions()}
+        onRevokeSessions={(userId, nameLabel) => void handleRevokeSessions(userId, nameLabel)}
+      />
     </PortalLayout>
   );
 }

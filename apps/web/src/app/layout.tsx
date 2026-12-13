@@ -1,9 +1,9 @@
 import type { Metadata } from 'next';
 import './globals.css';
 import { siteConfig } from '../config/site';
-import { WebsiteIntro } from '../components/public/WebsiteIntro';
 import { AcademicProvider } from '../contexts/AcademicContext';
 import { AuthProvider } from '../contexts/AuthContext';
+import { ParentChildProvider } from '../contexts/ParentChildContext';
 
 export const metadata: Metadata = {
   title: {
@@ -37,8 +37,9 @@ export default function RootLayout({
       <body className="min-h-screen flex flex-col font-sans bg-slate-50 text-slate-900">
         <AuthProvider>
           <AcademicProvider>
-            <WebsiteIntro />
-            {children}
+            <ParentChildProvider>
+              {children}
+            </ParentChildProvider>
           </AcademicProvider>
         </AuthProvider>
       </body>

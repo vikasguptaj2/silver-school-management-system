@@ -7,181 +7,386 @@ import { StatCard } from '../../components/ui/StatCard';
 import { Card, CardHeader, CardTitle } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
 import { Badge } from '../../components/ui/Badge';
+import { AcademicContextHeader } from '../../components/academic/AcademicContextHeader';
+import { useAuth } from '../../hooks/useAuth';
+import { useAcademicSession } from '../../hooks/useAcademicSession';
+import { useSiteConfig } from '../../hooks/useSiteConfig';
 import { api } from '../../lib/api';
-import { BookOpen, CalendarCheck, Users, Layers, AlertCircle } from 'lucide-react';
+import { formatDate } from '../../lib/utils';
+import {
+  Users,
+  BookOpen,
+  CalendarCheck,
+  Award,
+  Bell,
+  Clock,
+  CheckCircle2,
+  AlertCircle,
+  Calendar,
+  ArrowRight,
+  Layers,
+} from 'lucide-react';
 
-interface TeacherAllocation {
-  id: string;
-  academicSessionId?: string;
-  sectionId?: string;
-  classId: string;
-  class?: { id?: string; name?: string; stream?: string } | null;
-  subject?: { id?: string; name?: string; code?: string } | null;
-}
-
-interface TeacherProfileData {
-  id?: string;
-  firstName?: string;
-  lastName?: string;
-  employeeCode?: string;
-  specialization?: string;
-  allocations?: TeacherAllocation[];
+interface TeacherDashboardData {
+  session?: { id: string; name: string; status: string } | null;
+  schoolDate: string;
+  assignedClassesCount: number;
+  assignedStudentsCount: number;
+  attendancePendingSectionsCount: number;
+  sectionAttendanceToday: {
+    sectionId: string;
+    classOfferingId: string;
+    className: string;
+    streamName?: string | null;
+    sectionName: string;
+    enrolledCount: number;
+    markedTodayCount: number;
+    isCompleted: boolean;
+    isPending: boolean;
+  }[];
+  todayTimetableSlots: {
+    id: string;
+    periodName: string;
+    startTime: string;
+    endTime: string;
+    className: string;
+    sectionName: string;
+    subjectName?: string | null;
+    roomLabel?: string | null;
+  }[];
+  pendingExamSubjects: {
+    examSubjectId: string;
+    examId: string;
+    examName: string;
+    examStatus: string;
+    className: string;
+    subjectName: string;
+    targetStudentsCount: number;
+    pendingMarksCount: number;
+  }[];
+  homeworkSummary: {
+    totalCount: number;
+    recent: {
+      id: string;
+      title: string;
+      dueDate: string;
+      subjectName: string;
+      className: string;
+      sectionName: string;
+      submissionCount: number;
+    }[];
+  };
+  recentNotices: {
+    id: string;
+    title: string;
+    content: string;
+    category: string;
+    publishDate: string;
+    isImportant?: boolean;
+  }[];
 }
 
 export default function TeacherDashboardPage() {
-  const [profile, setProfile] = useState<TeacherProfileData | null>(null);
-  const [allocations, setAllocations] = useState<TeacherAllocation[]>([]);
-  const [studentsCount, setStudentsCount] = useState(0);
-  const [todayAttendanceStatus, setTodayAttendanceStatus] = useState<'Marked' | 'Pending'>('Pending');
+  const { user } = useAuth();
+  const siteConfig = useSiteConfig();
+  const { selectedSessionId, selectedSession, ensureSessionsLoaded } = useAcademicSession();
+  const [dashboard, setDashboard] = useState<TeacherDashboardData | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
-    async function loadTeacherData() {
+    void ensureSessionsLoaded();
+  }, [ensureSessionsLoaded]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      setIsLoading(true);
+      setLoadError(null);
       try {
-        const [meRes, stuRes] = await Promise.all([
-          api.auth.me(),
-          api.students.list({ limit: 100 }),
-        ]);
-
-        if (meRes.data?.profile) {
-          const prof = meRes.data.profile;
-          setProfile(prof);
-          const allocs = prof.allocations || [];
-          setAllocations(allocs);
-
-          // Calculate unique students taught
-          if (stuRes.data) {
-            setStudentsCount(stuRes.data.length);
-          }
-
-          // Check if today's attendance has been marked for any assigned class section
-          if (allocs.length > 0 && allocs[0].academicSessionId && allocs[0].sectionId) {
-            const today = new Date().toISOString().split('T')[0];
-            const attRes = await api.attendance.getRoster(
-              allocs[0].academicSessionId,
-              allocs[0].sectionId,
-              today
-            );
-            const rosterRows = Array.isArray(attRes.data) ? attRes.data : [];
-            if (rosterRows.some((row: { status?: string }) => row.status && row.status !== 'unmarked')) {
-              setTodayAttendanceStatus('Marked');
-            } else {
-              setTodayAttendanceStatus('Pending');
-            }
-          }
+        const res = await api.teachers.getDashboard(selectedSessionId || undefined, controller.signal);
+        if (!controller.signal.aborted && res.data) {
+          setDashboard(res.data as TeacherDashboardData);
         }
       } catch (err: unknown) {
-        const apiErr = err as { status?: number; message?: string };
-        if (apiErr?.status !== 403 && apiErr?.status !== 401) {
-          console.warn('Teacher profile unavailable:', apiErr?.message);
+        if (!controller.signal.aborted && (err as Error)?.name !== 'AbortError') {
+          setLoadError(err instanceof Error ? err.message : 'Unable to load faculty dashboard.');
         }
       } finally {
-        setIsLoading(false);
+        if (!controller.signal.aborted) setIsLoading(false);
       }
-    }
-    loadTeacherData();
-  }, []);
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [selectedSessionId]);
+
+  const greetingName = user?.fullName || user?.email?.split('@')[0] || 'Faculty Member';
 
   return (
     <PortalLayout
       role="teacher"
-      title={`Welcome, ${profile?.firstName || 'Faculty Member'}`}
-      subtitle={`Employee Code: ${profile?.employeeCode || 'Assigned Faculty'} • ${profile?.specialization || 'Academic Faculty'}`}
+      title={`Welcome, ${greetingName}`}
+      subtitle={`${siteConfig.shortName || siteConfig.name} — Faculty Daily Workspace (${selectedSession?.name || dashboard?.session?.name || 'Active Session'})`}
     >
-      {/* Metrics Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">
+      <AcademicContextHeader />
+
+      {loadError && (
+        <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{loadError}</span>
+        </div>
+      )}
+
+      {/* Daily Quick Actions */}
+      <div className="flex flex-wrap items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
+        <div className="text-xs">
+          <span className="font-bold text-slate-900">Daily Academic Controls</span>
+          <span className="text-slate-500 ml-2">
+            School Date: {dashboard?.schoolDate ? formatDate(dashboard.schoolDate) : 'Today'}
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Link href="/teacher/attendance">
+            <Button size="sm" className="gap-1.5 text-xs bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer">
+              <CalendarCheck className="w-3.5 h-3.5" /> Mark Attendance
+            </Button>
+          </Link>
+          <Link href="/teacher/results">
+            <Button size="sm" variant="outline" className="gap-1.5 text-xs cursor-pointer">
+              <Award className="w-3.5 h-3.5 text-indigo-600" /> Enter Exam Marks
+            </Button>
+          </Link>
+          <Link href="/teacher/academics-ops">
+            <Button size="sm" variant="outline" className="gap-1.5 text-xs cursor-pointer">
+              <Layers className="w-3.5 h-3.5 text-sky-600" /> Timetable &amp; Homework
+            </Button>
+          </Link>
+        </div>
+      </div>
+
+      {/* Accurate Session KPI Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <StatCard
-          title="Assigned Classes"
-          value={isLoading ? '...' : allocations.length}
-          description="Active teaching allocations"
+          title="Assigned Sections"
+          value={isLoading ? '...' : dashboard ? String(dashboard.assignedClassesCount) : 'Unavailable'}
+          description={`Session ${selectedSession?.name || dashboard?.session?.name || 'Active'}`}
           icon={<BookOpen className="w-5 h-5" />}
           color="indigo"
         />
         <StatCard
-          title="Total Students Taught"
-          value={isLoading ? '...' : studentsCount}
-          description="In your assigned classes"
+          title="Enrolled Students"
+          value={isLoading ? '...' : dashboard ? String(dashboard.assignedStudentsCount) : 'Unavailable'}
+          description="Across all assigned sections"
           icon={<Users className="w-5 h-5" />}
           color="sky"
         />
         <StatCard
-          title="Today's Attendance"
-          value={isLoading ? '...' : todayAttendanceStatus}
-          description={todayAttendanceStatus === 'Marked' ? 'Recorded for today' : 'Pending class marking'}
+          title="Attendance Pending Today"
+          value={
+            isLoading
+              ? '...'
+              : dashboard
+                ? String(dashboard.attendancePendingSectionsCount)
+                : 'Unavailable'
+          }
+          description={
+            dashboard && dashboard.assignedClassesCount > 0
+              ? `${dashboard.assignedClassesCount - dashboard.attendancePendingSectionsCount} of ${dashboard.assignedClassesCount} sections marked`
+              : 'Assigned sections awaiting attendance'
+          }
           icon={<CalendarCheck className="w-5 h-5" />}
-          color={todayAttendanceStatus === 'Marked' ? 'emerald' : 'amber'}
+          color={dashboard && dashboard.attendancePendingSectionsCount > 0 ? 'amber' : 'emerald'}
+        />
+        <StatCard
+          title="Pending Exam Subjects"
+          value={isLoading ? '...' : dashboard ? String(dashboard.pendingExamSubjects.length) : 'Unavailable'}
+          description="Marks entry / submission tasks"
+          icon={<Award className="w-5 h-5" />}
+          color={dashboard && dashboard.pendingExamSubjects.length > 0 ? 'rose' : 'emerald'}
         />
       </div>
 
-      {/* Dynamic Assigned Classes Cards */}
-      <Card className="border-slate-200">
-        <CardHeader className="flex flex-row items-center justify-between pb-3">
-          <CardTitle className="text-base flex items-center gap-2">
-            <Layers className="w-4 h-4 text-indigo-600" />
-            My Assigned Classes & Teaching Schedule
-          </CardTitle>
-          <span className="text-xs text-slate-500 font-semibold">
-            {allocations.length} Class Assignment{allocations.length === 1 ? '' : 's'}
-          </span>
-        </CardHeader>
-
-        {isLoading ? (
-          <div className="py-12 text-center text-slate-400">
-            <div className="w-8 h-8 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>
-            <p className="text-xs font-semibold">Loading assignments...</p>
-          </div>
-        ) : allocations.length === 0 ? (
-          <div className="p-8 text-center bg-slate-50 rounded-2xl border border-dashed border-slate-200 text-slate-500 space-y-2">
-            <AlertCircle className="w-10 h-10 text-amber-500 mx-auto" />
-            <h4 className="font-bold text-slate-800 text-sm">No Classes Assigned Yet</h4>
-            <p className="text-xs text-slate-500 max-w-md mx-auto">
-              You do not have any active class allocations. Please contact the school administration to have classes and subjects assigned to your profile.
-            </p>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {allocations.map((alloc) => (
-              <div
-                key={alloc.id}
-                className="p-5 rounded-2xl bg-white border border-slate-200 hover:border-indigo-300 hover:shadow-md transition-all space-y-3 flex flex-col justify-between"
-              >
-                <div>
-                  <div className="flex items-start justify-between gap-2">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {/* Left: Today's Attendance Checklist + Timetable */}
+        <div className="lg:col-span-7 space-y-6">
+          <Card className="p-0 overflow-hidden border-slate-200">
+            <CardHeader className="px-5 py-4 border-b border-slate-100 flex flex-row items-center justify-between">
+              <CardTitle className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <CalendarCheck className="w-4 h-4 text-emerald-600" />
+                Today&apos;s Attendance Status ({dashboard?.sectionAttendanceToday?.length || 0} Sections)
+              </CardTitle>
+              <Link href="/teacher/attendance" className="text-xs font-bold text-indigo-600 hover:underline flex items-center gap-1">
+                Open Register <ArrowRight className="w-3.5 h-3.5" />
+              </Link>
+            </CardHeader>
+            <div className="divide-y divide-slate-100 text-xs">
+              {isLoading ? (
+                <div className="p-6 text-center text-slate-400">Checking section registers...</div>
+              ) : !dashboard || dashboard.sectionAttendanceToday.length === 0 ? (
+                <div className="p-6 text-center text-slate-500">
+                  No active class sections assigned for {selectedSession?.name || 'this session'}.
+                </div>
+              ) : (
+                dashboard.sectionAttendanceToday.map((sec) => (
+                  <div key={sec.sectionId} className="px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-slate-50">
                     <div>
-                      <h4 className="font-bold text-slate-900 text-sm">
-                        {alloc.class?.name}
-                      </h4>
-                      <p className="text-[11px] text-slate-500 font-medium mt-0.5">
-                        Stream: {alloc.class?.stream || 'General'}
-                      </p>
+                      <strong className="text-slate-900 block">
+                        {sec.className} — Section {sec.sectionName}
+                        {sec.streamName && sec.streamName !== 'General' ? ` (${sec.streamName})` : ''}
+                      </strong>
+                      <span className="text-[11px] text-slate-500">
+                        {sec.markedTodayCount} / {sec.enrolledCount} students recorded today
+                      </span>
                     </div>
-                    <Badge variant="info" className="text-[10px]">
-                      {alloc.subject?.name || 'Class Teacher'}
+                    {sec.isCompleted ? (
+                      <Badge variant="success" className="gap-1">
+                        <CheckCircle2 className="w-3 h-3" /> Completed
+                      </Badge>
+                    ) : sec.markedTodayCount > 0 ? (
+                      <Badge variant="info">Partial</Badge>
+                    ) : (
+                      <Link href="/teacher/attendance">
+                        <Badge variant="warning" className="cursor-pointer">Pending</Badge>
+                      </Link>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </Card>
+
+          <Card className="p-0 overflow-hidden border-slate-200">
+            <CardHeader className="px-5 py-4 border-b border-slate-100 flex flex-row items-center justify-between">
+              <CardTitle className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <Calendar className="w-4 h-4 text-indigo-600" />
+                Today&apos;s Scheduled Periods ({dashboard?.todayTimetableSlots?.length || 0})
+              </CardTitle>
+              <Link href="/teacher/academics-ops" className="text-xs font-bold text-indigo-600 hover:underline flex items-center gap-1">
+                Full Schedule <ArrowRight className="w-3.5 h-3.5" />
+              </Link>
+            </CardHeader>
+            <div className="divide-y divide-slate-100 text-xs">
+              {isLoading ? (
+                <div className="p-6 text-center text-slate-400">Loading timetable slots...</div>
+              ) : !dashboard || dashboard.todayTimetableSlots.length === 0 ? (
+                <div className="p-6 text-center text-slate-500">No timetable periods scheduled for today.</div>
+              ) : (
+                dashboard.todayTimetableSlots.map((slot) => (
+                  <div key={slot.id} className="px-5 py-3.5 flex items-center justify-between gap-3">
+                    <div>
+                      <strong className="text-slate-900 block">
+                        {slot.periodName} • {slot.className} - Sec {slot.sectionName}
+                      </strong>
+                      <span className="text-[11px] text-slate-500">
+                        {slot.subjectName || 'General'}
+                        {slot.roomLabel ? ` • Room ${slot.roomLabel}` : ''}
+                      </span>
+                    </div>
+                    <Badge variant="default" className="font-mono">
+                      <Clock className="w-3 h-3 mr-1 inline" />
+                      {slot.startTime.slice(0, 5)}–{slot.endTime.slice(0, 5)}
                     </Badge>
                   </div>
+                ))
+              )}
+            </div>
+          </Card>
+        </div>
 
-                  <p className="text-xs text-slate-500 mt-2">
-                    Subject Code: <span className="font-mono font-semibold text-slate-700">{alloc.subject?.code || 'N/A'}</span>
-                  </p>
-                </div>
+        {/* Right: Pending Exam Marks, Homework & Scoped Notices */}
+        <div className="lg:col-span-5 space-y-6">
+          <Card className="p-0 overflow-hidden border-slate-200">
+            <CardHeader className="px-5 py-4 border-b border-slate-100 flex flex-row items-center justify-between">
+              <CardTitle className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <Award className="w-4 h-4 text-amber-600" />
+                Pending Exam Marks Entry
+              </CardTitle>
+              <Link href="/teacher/results" className="text-xs font-bold text-indigo-600 hover:underline">
+                Enter Marks
+              </Link>
+            </CardHeader>
+            <div className="divide-y divide-slate-100 text-xs">
+              {isLoading ? (
+                <div className="p-5 text-center text-slate-400">Checking pending exam subjects...</div>
+              ) : !dashboard || dashboard.pendingExamSubjects.length === 0 ? (
+                <div className="p-5 text-center text-slate-500">All assigned examination marks are up to date.</div>
+              ) : (
+                dashboard.pendingExamSubjects.slice(0, 5).map((item) => (
+                  <div key={item.examSubjectId} className="px-5 py-3 flex items-center justify-between gap-2">
+                    <div>
+                      <strong className="text-slate-900 block">
+                        {item.examName} — {item.className}
+                      </strong>
+                      <span className="text-[11px] text-slate-500">{item.subjectName}</span>
+                    </div>
+                    <Badge variant="warning">{item.pendingMarksCount} pending</Badge>
+                  </div>
+                ))
+              )}
+            </div>
+          </Card>
 
-                <div className="pt-3 border-t border-slate-100 flex items-center gap-2">
-                  <Link href="/teacher/attendance" className="flex-1">
-                    <Button size="sm" variant="outline" className="w-full text-xs py-1">
-                      Attendance
-                    </Button>
-                  </Link>
-                  <Link href="/teacher/results" className="flex-1">
-                    <Button size="sm" className="w-full text-xs py-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold">
-                      Enter Marks
-                    </Button>
-                  </Link>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </Card>
+          <Card className="p-0 overflow-hidden border-slate-200">
+            <CardHeader className="px-5 py-4 border-b border-slate-100 flex flex-row items-center justify-between">
+              <CardTitle className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <BookOpen className="w-4 h-4 text-sky-600" />
+                Recent Homework Assigned
+              </CardTitle>
+              <Link href="/teacher/academics-ops" className="text-xs font-bold text-indigo-600 hover:underline">
+                Manage
+              </Link>
+            </CardHeader>
+            <div className="divide-y divide-slate-100 text-xs">
+              {isLoading ? (
+                <div className="p-5 text-center text-slate-400">Loading homework...</div>
+              ) : !dashboard || dashboard.homeworkSummary.recent.length === 0 ? (
+                <div className="p-5 text-center text-slate-500">No homework published in this session yet.</div>
+              ) : (
+                dashboard.homeworkSummary.recent.map((hw) => (
+                  <div key={hw.id} className="px-5 py-3 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <strong className="text-slate-900 block truncate">{hw.title}</strong>
+                      <span className="text-[11px] text-slate-500">
+                        {hw.className} Sec {hw.sectionName} • {hw.subjectName} • Due {formatDate(hw.dueDate)}
+                      </span>
+                    </div>
+                    <Badge variant="info">{hw.submissionCount} submitted</Badge>
+                  </div>
+                ))
+              )}
+            </div>
+          </Card>
+
+          <Card className="p-0 overflow-hidden border-slate-200">
+            <CardHeader className="px-5 py-4 border-b border-slate-100">
+              <CardTitle className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <Bell className="w-4 h-4 text-indigo-600" />
+                Faculty &amp; School Circulars
+              </CardTitle>
+            </CardHeader>
+            <div className="divide-y divide-slate-100 text-xs">
+              {isLoading ? (
+                <div className="p-5 text-center text-slate-400">Loading notices...</div>
+              ) : !dashboard || dashboard.recentNotices.length === 0 ? (
+                <div className="p-5 text-center text-slate-500">No recent circulars posted.</div>
+              ) : (
+                dashboard.recentNotices.map((n) => (
+                  <div key={n.id} className="px-5 py-3 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <strong className="text-slate-900">{n.title}</strong>
+                      <Badge variant={n.isImportant ? 'danger' : 'default'}>{n.category}</Badge>
+                    </div>
+                    <p className="text-[11px] text-slate-500 line-clamp-2">{n.content}</p>
+                    <span className="text-[10px] text-slate-400 block">{formatDate(n.publishDate)}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          </Card>
+        </div>
+      </div>
     </PortalLayout>
   );
 }

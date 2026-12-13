@@ -38,8 +38,15 @@ export async function GET(req: NextRequest) {
     // Scoped admin date monitor
     requirePermission(actor, 'attendance.read');
     const values: unknown[] = [actor.schoolId, date];
-    const classFilter = classId ? 'AND co.class_id = $3' : '';
-    if (classId) values.push(classId);
+    let filterSql = '';
+    if (classId) {
+      values.push(classId);
+      filterSql += ` AND co.class_id = $${values.length}`;
+    }
+    if (academicSessionId) {
+      values.push(academicSessionId);
+      filterSql += ` AND se.academic_session_id = $${values.length}`;
+    }
 
     const res = await dbQuery(
       `SELECT a.id, a.attendance_date::text AS date, a.status, a.remarks, a.is_locked,
@@ -52,7 +59,7 @@ export async function GET(req: NextRequest) {
        JOIN public.class_offerings co ON co.id = se.class_offering_id
        JOIN public.classes c ON c.id = co.class_id
        JOIN public.sections sec ON sec.id = se.section_id
-       WHERE a.school_id = $1 AND a.attendance_date = $2::date ${classFilter}
+       WHERE a.school_id = $1 AND a.attendance_date = $2::date${filterSql}
        ORDER BY c.display_order ASC, st.first_name ASC`,
       values
     );

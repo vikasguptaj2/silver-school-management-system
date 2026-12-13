@@ -6,6 +6,7 @@ import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
 import { Badge } from '../../../components/ui/Badge';
 import { useAuth } from '../../../hooks/useAuth';
+import { useAcademicSession } from '../../../hooks/useAcademicSession';
 import { api } from '../../../lib/api';
 import { FileSpreadsheet, Download, Layers, AlertCircle } from 'lucide-react';
 
@@ -54,6 +55,12 @@ const REPORT_CATALOG: ReportCatalogItem[] = [
     permission: 'finance.read',
   },
   {
+    key: 'fee_matrix',
+    label: 'Annual Fee Matrix Summary',
+    description: 'Per-student billed, discounted, paid & balance summary across sessions',
+    permission: 'finance.read',
+  },
+  {
     key: 'reconciliation',
     label: 'UPI Reconciliation Exceptions',
     description: 'Gateway mismatch / pending payment exception queue',
@@ -63,19 +70,32 @@ const REPORT_CATALOG: ReportCatalogItem[] = [
 
 export default function AdminReportsPage() {
   const { user } = useAuth();
+  const { sessions, selectedSessionId: headerSessionId } = useAcademicSession();
+  const [onlinePaymentActivated, setOnlinePaymentActivated] = useState(false);
+
   const isFullAdmin =
     user?.activeRole === 'owner' ||
     user?.activeRole === 'admin' ||
     Boolean(user?.permissions?.includes('*'));
 
   const allowedReports = useMemo(
-    () => REPORT_CATALOG.filter((r) => isFullAdmin || Boolean(user?.permissions?.includes(r.permission))),
-    [isFullAdmin, user?.permissions]
+    () =>
+      REPORT_CATALOG.filter(
+        (r) =>
+          (r.key !== 'reconciliation' || onlinePaymentActivated) &&
+          (isFullAdmin || Boolean(user?.permissions?.includes(r.permission)))
+      ),
+    [isFullAdmin, user?.permissions, onlinePaymentActivated]
   );
 
-  const [selectedReport, setSelectedReport] = useState('');
-  const [sessions, setSessions] = useState<{ id: string; name: string; isCurrent?: boolean }[]>([]);
-  const [selectedSessionId, setSelectedSessionId] = useState('');
+  const [selectedReport, setSelectedReport] = useState(() => {
+    if (typeof window !== 'undefined') {
+      return new URLSearchParams(window.location.search).get('report') || '';
+    }
+    return '';
+  });
+  const [selectedSessionOverride, setSelectedSessionOverride] = useState<string | null>(null);
+  const selectedSessionId = selectedSessionOverride === null ? headerSessionId : selectedSessionOverride;
   const [reportData, setReportData] = useState<{
     title: string;
     schoolDate: string;
@@ -85,18 +105,24 @@ export default function AdminReportsPage() {
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const activeReport = selectedReport || allowedReports[0]?.key || '';
+  const activeReport = useMemo(() => {
+    if (selectedReport && allowedReports.some((r) => r.key === selectedReport)) {
+      return selectedReport;
+    }
+    return allowedReports[0]?.key || '';
+  }, [selectedReport, allowedReports]);
 
   useEffect(() => {
-    api.classes
-      .getSessions()
+    const controller = new AbortController();
+    api.health
+      .check()
       .then((res) => {
-        const list = (res.data || []) as { id: string; name: string; isCurrent?: boolean }[];
-        setSessions(list);
-        const def = list.find((s) => s.isCurrent) || list[0];
-        if (def) setSelectedSessionId(def.id);
+        if (!controller.signal.aborted && res.data?.integrations?.onlinePaymentActivated === true) {
+          setOnlinePaymentActivated(true);
+        }
       })
       .catch(() => {});
+    return () => controller.abort();
   }, []);
 
   const loadPreview = useCallback(async () => {
@@ -167,7 +193,7 @@ export default function AdminReportsPage() {
               <span className="font-bold text-slate-700">Academic Session:</span>
               <select
                 value={selectedSessionId}
-                onChange={(e) => setSelectedSessionId(e.target.value)}
+                onChange={(e) => setSelectedSessionOverride(e.target.value)}
                 className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-slate-50 text-slate-900"
               >
                 <option value="">All Academic Sessions</option>

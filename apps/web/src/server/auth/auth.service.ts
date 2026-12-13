@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { cookies } from 'next/headers';
-import { ERROR_CODES, isAdminPortalRole, resolvePortalPath, type LoginContext } from '@sdicusasa/shared';
+import { ERROR_CODES, isAdminPortalRole, resolvePortalPath, resolvePortalRole, type LoginContext } from '@sdicusasa/shared';
 import {
   assertAuthRuntimeConfigured,
   getCookieSecret,
@@ -45,13 +45,27 @@ function expireSessionCookieSafely(
   }
 }
 
-export const STAFF_ASSIGNABLE_ROLES = [
+export const STANDARD_STAFF_ROLES = [
   'teacher',
   'exam_officer',
   'admission_officer',
   'accountant',
-  'admin',
 ] as const;
+
+export const PRIVILEGED_STAFF_ROLES = ['admin'] as const;
+
+export const STAFF_ASSIGNABLE_ROLES = [
+  ...STANDARD_STAFF_ROLES,
+  ...PRIVILEGED_STAFF_ROLES,
+] as const;
+
+export function isFullAdminActor(actor: Pick<AuthenticatedActor, 'activeRole' | 'permissions'>): boolean {
+  return (
+    actor.activeRole === 'owner' ||
+    actor.activeRole === 'admin' ||
+    actor.permissions.has('*')
+  );
+}
 
 export const OPERATIONAL_PERMISSION_CATALOG = [
   { key: 'students.read', label: 'View Students' },
@@ -827,6 +841,22 @@ export async function adminRevokeSessionsForUser(params: {
   requestId: string;
 }): Promise<{ revokedCount: number }> {
   return withTransaction(async (client) => {
+    const callerIsFullAdmin = isFullAdminActor(params.actor);
+    if (!callerIsFullAdmin) {
+      const targetRoleRes = await client.query<{ role: string }>(
+        `SELECT role FROM public.school_memberships
+         WHERE school_id = $1 AND user_id = $2 AND status = 'active' AND revoked_at IS NULL`,
+        [params.actor.schoolId, params.targetUserId]
+      );
+      if (targetRoleRes.rows.some((r) => r.role === 'owner' || r.role === 'admin')) {
+        throw new DomainError({
+          code: ERROR_CODES.ACCESS_DENIED,
+          message: 'Only the school owner or full administrator can revoke administrator sessions.',
+          httpStatus: 403,
+        });
+      }
+    }
+
     const upd = await client.query<{ id: string }>(
       `UPDATE public.user_sessions
        SET revoked_at = now()
@@ -851,7 +881,11 @@ export async function adminRevokeSessionsForUser(params: {
   });
 }
 
-export async function getUserAccessProfile(schoolId: string, userId: string) {
+export async function getUserAccessProfile(
+  schoolId: string,
+  userId: string,
+  callerActor?: AuthenticatedActor
+) {
   const profRes = await dbQuery<{
     id: string;
     email: string;
@@ -901,6 +935,15 @@ export async function getUserAccessProfile(schoolId: string, userId: string) {
     [schoolId, userId]
   );
 
+  const callerCanAssignFullAdmin = callerActor ? isFullAdminActor(callerActor) : false;
+  const availableRoleOptions = callerCanAssignFullAdmin
+    ? STAFF_ASSIGNABLE_ROLES
+    : (['teacher'] as const);
+  const availablePermissions =
+    callerActor && !callerCanAssignFullAdmin
+      ? OPERATIONAL_PERMISSION_CATALOG.filter((p) => callerActor.permissions.has(p.key))
+      : OPERATIONAL_PERMISSION_CATALOG;
+
   return {
     userId: profile.id,
     email: profile.email,
@@ -911,8 +954,9 @@ export async function getUserAccessProfile(schoolId: string, userId: string) {
     activeRoles,
     customPermissions: Array.from(customPermissions),
     activeSessions: Number(sessRes.rows[0]?.active_sessions ?? 0),
-    availableRoleOptions: STAFF_ASSIGNABLE_ROLES,
-    availablePermissions: OPERATIONAL_PERMISSION_CATALOG,
+    canAssignAdminRole: callerCanAssignFullAdmin,
+    availableRoleOptions,
+    availablePermissions,
   };
 }
 
@@ -925,8 +969,8 @@ export async function updateStaffRolesAndPermissions(params: {
   requestId: string;
 }) {
   const validAssignable = new Set<string>(STAFF_ASSIGNABLE_ROLES);
-  const cleanedRoles = Array.from(new Set(params.roles.filter((r) => validAssignable.has(r))));
-  if (cleanedRoles.length === 0) {
+  const requestedValidRoles = Array.from(new Set(params.roles.filter((r) => validAssignable.has(r))));
+  if (requestedValidRoles.length === 0) {
     throw new DomainError({
       code: ERROR_CODES.VALIDATION_FAILED,
       message: 'At least one authorized staff or teacher role must remain assigned.',
@@ -936,6 +980,35 @@ export async function updateStaffRolesAndPermissions(params: {
 
   const validPermKeys = new Set<string>(OPERATIONAL_PERMISSION_CATALOG.map((p) => p.key));
   const cleanedPerms = Array.from(new Set(params.permissions.filter((p) => validPermKeys.has(p))));
+  const callerIsFullAdmin = isFullAdminActor(params.actor);
+
+  // Prevent privilege escalation: delegated staff cannot assign admin or roles/permissions they lack
+  if (!callerIsFullAdmin) {
+    if (requestedValidRoles.includes('admin')) {
+      throw new DomainError({
+        code: ERROR_CODES.ACCESS_DENIED,
+        message: 'Only the school owner or full administrator can assign Administrator privileges.',
+        httpStatus: 403,
+      });
+    }
+    if (requestedValidRoles.some((r) => r !== 'teacher')) {
+      throw new DomainError({
+        code: ERROR_CODES.ACCESS_DENIED,
+        message: 'Delegated staff cannot assign specialized office roles (Accountant, Admission Officer, Exam Officer).',
+        httpStatus: 403,
+      });
+    }
+    const disallowedPerms = cleanedPerms.filter((p) => !params.actor.permissions.has(p));
+    if (disallowedPerms.length > 0) {
+      throw new DomainError({
+        code: ERROR_CODES.ACCESS_DENIED,
+        message: `You cannot grant permissions beyond your own authority (${disallowedPerms.join(', ')}).`,
+        httpStatus: 403,
+      });
+    }
+  }
+
+  const cleanedRoles = requestedValidRoles;
 
   await withTransaction(async (client) => {
     const existingRes = await client.query<{ role: string; status: string }>(
@@ -943,6 +1016,14 @@ export async function updateStaffRolesAndPermissions(params: {
       [params.actor.schoolId, params.targetUserId]
     );
     const hasOwner = existingRes.rows.some((r) => r.role === 'owner' && r.status === 'active');
+    const hasAdmin = existingRes.rows.some((r) => r.role === 'admin' && r.status === 'active');
+    if ((hasOwner || hasAdmin) && !callerIsFullAdmin) {
+      throw new DomainError({
+        code: ERROR_CODES.ACCESS_DENIED,
+        message: 'Only the school owner or full administrator can modify an administrator account.',
+        httpStatus: 403,
+      });
+    }
     if (hasOwner && params.accountStatus && params.accountStatus !== 'active' && params.targetUserId === params.actor.userId) {
       throw new DomainError({
         code: ERROR_CODES.VALIDATION_FAILED,
@@ -995,13 +1076,27 @@ export async function updateStaffRolesAndPermissions(params: {
          WHERE school_id = $1 AND profile_id = $2`,
         [params.actor.schoolId, params.targetUserId, params.accountStatus === 'active' ? 'active' : params.accountStatus]
       );
-      if (params.accountStatus !== 'active') {
-        await client.query(
-          `UPDATE public.user_sessions SET revoked_at = now()
-           WHERE school_id = $1 AND user_id = $2 AND revoked_at IS NULL`,
-          [params.actor.schoolId, params.targetUserId]
-        );
-      }
+    }
+
+    // Invalidate affected sessions immediately when roles, permissions, or status are modified
+    const keepCallerSelfSession =
+      params.targetUserId === params.actor.userId &&
+      params.actor.sessionId &&
+      (!params.accountStatus || params.accountStatus === 'active') &&
+      (cleanedRoles.includes(params.actor.activeRole) || params.actor.activeRole === 'owner');
+
+    if (keepCallerSelfSession) {
+      await client.query(
+        `UPDATE public.user_sessions SET revoked_at = now()
+         WHERE school_id = $1 AND user_id = $2 AND id <> $3 AND revoked_at IS NULL`,
+        [params.actor.schoolId, params.targetUserId, params.actor.sessionId]
+      );
+    } else {
+      await client.query(
+        `UPDATE public.user_sessions SET revoked_at = now()
+         WHERE school_id = $1 AND user_id = $2 AND revoked_at IS NULL`,
+        [params.actor.schoolId, params.targetUserId]
+      );
     }
 
     await writeAuditLog(client, {
@@ -1016,7 +1111,7 @@ export async function updateStaffRolesAndPermissions(params: {
     });
   });
 
-  return getUserAccessProfile(params.actor.schoolId, params.targetUserId);
+  return getUserAccessProfile(params.actor.schoolId, params.targetUserId, params.actor);
 }
 
 export function serializeActorForClient(actor: AuthenticatedActor) {
@@ -1027,7 +1122,7 @@ export function serializeActorForClient(actor: AuthenticatedActor) {
     schoolCode: actor.schoolCode,
     email: actor.email,
     fullName: actor.fullName,
-    role: actor.activeRole === 'owner' ? 'admin' : actor.activeRole === 'guardian' ? 'parent' : actor.activeRole,
+    role: resolvePortalRole(actor.activeRole),
     activeRole: actor.activeRole,
     availableRoles: actor.availableRoles,
     permissions: Array.from(actor.permissions),

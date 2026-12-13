@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
+import { AdminWorkspaceTabs } from '../../../components/admin/AdminWorkspaceTabs';
 import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
 import { Badge } from '../../../components/ui/Badge';
 import { api } from '../../../lib/api';
@@ -55,6 +56,7 @@ export default function AdminContactInboxPage() {
 
   return (
     <PortalLayout role="admin" title="Contact & Inquiry Inbox" subtitle="Website Messages Submitted Through Public Contact Form">
+      <AdminWorkspaceTabs group="website" />
       {errorMsg && (
         <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />

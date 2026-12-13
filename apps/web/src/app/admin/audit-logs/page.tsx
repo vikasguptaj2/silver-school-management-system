@@ -1,12 +1,13 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import Link from 'next/link';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card } from '../../../components/ui/Card';
 import { Badge } from '../../../components/ui/Badge';
 import { Input } from '../../../components/ui/Input';
 import { api } from '../../../lib/api';
-import { ShieldCheck, RefreshCw, Activity, AlertTriangle, RotateCcw, Play, UserCheck } from 'lucide-react';
+import { ShieldCheck, RefreshCw, Activity, AlertTriangle, RotateCcw, Play, UserCheck, ArrowLeft } from 'lucide-react';
 import { Button } from '../../../components/ui/Button';
 
 interface AuditLogRow {
@@ -165,6 +166,16 @@ export default function AdminAuditLogsPage() {
       title="Immutable Security & Audit Trail"
       subtitle="Trace Financial Ledger Mutations, Outbox Workers, Provisioning Queue & Access Controls"
     >
+      <div className="mb-4 flex items-center justify-between gap-3">
+        <Link
+          href="/admin/settings"
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors shadow-xs"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+          Back to Settings
+        </Link>
+      </div>
+
       {/* Operations & Outbox Health Summary */}
       {opsHealth && (
         <Card className="p-5 border-slate-200 space-y-4">

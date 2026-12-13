@@ -7,6 +7,7 @@ import { StatCard } from '../../components/ui/StatCard';
 import { Card } from '../../components/ui/Card';
 import { Badge } from '../../components/ui/Badge';
 import { useAuth } from '../../hooks/useAuth';
+import { useParentChild } from '../../contexts/ParentChildContext';
 import { api } from '../../lib/api';
 import { formatDate, formatCurrency } from '../../lib/utils';
 import { CalendarCheck, Award, CreditCard, AlertCircle, Layers, Users, FileText } from 'lucide-react';
@@ -38,11 +39,11 @@ interface EnrollmentItem {
 export default function StudentDashboardPage() {
   const { user } = useAuth();
   const isParent = user?.role === 'parent' || user?.activeRole === 'guardian';
-  const [children, setChildren] = useState<{ studentId: string; firstName: string; lastName: string; admissionNumber?: string }[]>([]);
-  const [targetStudentId, setTargetStudentId] = useState<string>('');
+  const parentCtx = useParentChild();
+  const [studentSelfId, setStudentSelfId] = useState<string>('');
   const [student, setStudent] = useState<StudentProfileSummary | null>(null);
   const [enrollments, setEnrollments] = useState<EnrollmentItem[]>([]);
-  const [selectedSessionId, setSelectedSessionId] = useState<string>('');
+  const [studentSessionId, setStudentSessionId] = useState<string>('');
   const [attendanceSummary, setAttendanceSummary] = useState<{
     percentage: number | null;
     presentDays: number;
@@ -61,40 +62,26 @@ export default function StudentDashboardPage() {
   const [isLoading, setIsLoading] = useState(true);
   const dataGenRef = useRef(0);
 
+  const targetStudentId = isParent ? parentCtx.selectedChildId : studentSelfId;
+  const selectedSessionId = isParent ? parentCtx.selectedSessionId : studentSessionId;
+  const setSelectedSessionId = isParent ? parentCtx.setSelectedSessionId : setStudentSessionId;
+  const children = parentCtx.children;
+  const canReadAcademics = isParent ? parentCtx.canReadAcademics : true;
+  const canReadFees = isParent ? parentCtx.canReadFees : true;
+
   useEffect(() => {
-    if (!user) return;
+    if (!user || isParent) return;
     const controller = new AbortController();
     async function resolveTargetStudent() {
       try {
-        const queryStudentId =
-          typeof window !== 'undefined'
-            ? new URLSearchParams(window.location.search).get('studentId') || ''
-            : '';
-
-        if (isParent) {
-          const childRes = await api.guardians.myChildren(controller.signal);
-          const list = (childRes.data || []) as { studentId: string; firstName: string; lastName: string; admissionNumber?: string }[];
-          setChildren(list);
-          const resolved =
-            (queryStudentId && list.find((c) => c.studentId === queryStudentId)?.studentId) ||
-            list[0]?.studentId ||
-            '';
-          if (!resolved) {
-            setLoadError('No linked verified child profile found for this guardian account.');
-            setIsLoading(false);
-            return;
-          }
-          setTargetStudentId(resolved);
-        } else {
-          const meRes = await api.auth.me(controller.signal);
-          const resolved = meRes.data?.profile?.studentId || meRes.data?.user?.studentId || '';
-          if (!resolved) {
-            setLoadError('No linked student profile found for this account.');
-            setIsLoading(false);
-            return;
-          }
-          setTargetStudentId(resolved);
+        const meRes = await api.auth.me(controller.signal);
+        const resolved = meRes.data?.profile?.studentId || meRes.data?.user?.studentId || '';
+        if (!resolved) {
+          setLoadError('No linked student profile found for this account.');
+          setIsLoading(false);
+          return;
         }
+        setStudentSelfId(resolved);
       } catch (err: unknown) {
         if ((err as Error)?.name !== 'AbortError') {
           setLoadError(err instanceof Error ? err.message : 'Unable to resolve student profile.');
@@ -107,7 +94,11 @@ export default function StudentDashboardPage() {
   }, [user, isParent]);
 
   useEffect(() => {
-    if (!targetStudentId) return;
+    if (isParent && parentCtx.isLoadingChildren) return;
+    if (!targetStudentId) {
+      const t = setTimeout(() => setIsLoading(false), 0);
+      return () => clearTimeout(t);
+    }
     const gen = ++dataGenRef.current;
     const controller = new AbortController();
 
@@ -129,14 +120,20 @@ export default function StudentDashboardPage() {
               enrList[0]?.academic_session_id) ||
           '';
 
-        if (!selectedSessionId && activeSession) {
-          setSelectedSessionId(activeSession);
+        if (!isParent && !selectedSessionId && activeSession) {
+          setStudentSessionId(activeSession);
         }
 
         const [attRes, repRes, feeRes] = await Promise.allSettled([
-          api.attendance.getSummary(targetStudentId, activeSession || undefined, controller.signal),
-          api.results.getReportCards(targetStudentId, activeSession || undefined, controller.signal),
-          api.fees.getStudentStatement(targetStudentId, activeSession || undefined, controller.signal),
+          canReadAcademics
+            ? api.attendance.getSummary(targetStudentId, activeSession || undefined, controller.signal)
+            : Promise.resolve({ data: null }),
+          canReadAcademics
+            ? api.results.getReportCards(targetStudentId, activeSession || undefined, controller.signal)
+            : Promise.resolve({ data: [] }),
+          canReadFees
+            ? api.fees.getStudentStatement(targetStudentId, activeSession || undefined, controller.signal)
+            : Promise.resolve({ data: null }),
         ]);
 
         if (gen !== dataGenRef.current || controller.signal.aborted) return;
@@ -177,7 +174,7 @@ export default function StudentDashboardPage() {
 
     void loadStudentData();
     return () => controller.abort();
-  }, [targetStudentId, selectedSessionId]);
+  }, [targetStudentId, selectedSessionId, isParent, parentCtx.isLoadingChildren, canReadAcademics, canReadFees]);
 
   const currentEnrollment =
     enrollments.find((e) => e.academic_session_id === selectedSessionId) || enrollments[0];
@@ -209,10 +206,7 @@ export default function StudentDashboardPage() {
               <span>Child:</span>
               <select
                 value={targetStudentId}
-                onChange={(e) => {
-                  setSelectedSessionId('');
-                  setTargetStudentId(e.target.value);
-                }}
+                onChange={(e) => parentCtx.setSelectedChildId(e.target.value)}
                 aria-label="Select Child"
                 className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-slate-50 text-slate-800"
               >
@@ -348,29 +342,37 @@ export default function StudentDashboardPage() {
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <Link href={targetStudentId ? `/student/attendance?studentId=${targetStudentId}` : '/student/attendance'} className="p-4 rounded-xl bg-slate-50 border border-slate-200 hover:border-indigo-300 transition-all block">
-              <CalendarCheck className="w-5 h-5 text-emerald-600 mb-2" />
-              <strong className="block text-xs text-slate-900 font-bold">Attendance Register</strong>
-              <span className="text-[11px] text-slate-500">Day-wise log & summary</span>
-            </Link>
+            {canReadAcademics && (
+              <>
+                <Link href={targetStudentId ? `/student/attendance?studentId=${targetStudentId}${selectedSessionId ? `&academicSessionId=${selectedSessionId}` : ''}` : '/student/attendance'} className="p-4 rounded-xl bg-slate-50 border border-slate-200 hover:border-indigo-300 transition-all block">
+                  <CalendarCheck className="w-5 h-5 text-emerald-600 mb-2" />
+                  <strong className="block text-xs text-slate-900 font-bold">Attendance Register</strong>
+                  <span className="text-[11px] text-slate-500">Day-wise log &amp; summary</span>
+                </Link>
 
-            <Link href={targetStudentId ? `/student/results?studentId=${targetStudentId}` : '/student/results'} className="p-4 rounded-xl bg-slate-50 border border-slate-200 hover:border-indigo-300 transition-all block">
-              <Award className="w-5 h-5 text-indigo-600 mb-2" />
-              <strong className="block text-xs text-slate-900 font-bold">Exam Results</strong>
-              <span className="text-[11px] text-slate-500">Published report cards</span>
-            </Link>
+                <Link href={targetStudentId ? `/student/results?studentId=${targetStudentId}${selectedSessionId ? `&academicSessionId=${selectedSessionId}` : ''}` : '/student/results'} className="p-4 rounded-xl bg-slate-50 border border-slate-200 hover:border-indigo-300 transition-all block">
+                  <Award className="w-5 h-5 text-indigo-600 mb-2" />
+                  <strong className="block text-xs text-slate-900 font-bold">Exam Results</strong>
+                  <span className="text-[11px] text-slate-500">Published report cards</span>
+                </Link>
+              </>
+            )}
 
-            <Link href={targetStudentId ? `/student/fees?studentId=${targetStudentId}` : '/student/fees'} className="p-4 rounded-xl bg-slate-50 border border-slate-200 hover:border-indigo-300 transition-all block">
-              <CreditCard className="w-5 h-5 text-sky-600 mb-2" />
-              <strong className="block text-xs text-slate-900 font-bold">Fees & Razorpay UPI</strong>
-              <span className="text-[11px] text-slate-500">Pay dues & view receipts</span>
-            </Link>
+            {canReadFees && (
+              <Link href={targetStudentId ? `/student/fees?studentId=${targetStudentId}${selectedSessionId ? `&academicSessionId=${selectedSessionId}` : ''}` : '/student/fees'} className="p-4 rounded-xl bg-slate-50 border border-slate-200 hover:border-indigo-300 transition-all block">
+                <CreditCard className="w-5 h-5 text-sky-600 mb-2" />
+                <strong className="block text-xs text-slate-900 font-bold">Fees &amp; Receipts</strong>
+                <span className="text-[11px] text-slate-500">Fee dues &amp; official receipts</span>
+              </Link>
+            )}
 
-            <Link href={targetStudentId ? `/student/documents?studentId=${targetStudentId}` : '/student/documents'} className="p-4 rounded-xl bg-slate-50 border border-slate-200 hover:border-indigo-300 transition-all block">
-              <FileText className="w-5 h-5 text-violet-600 mb-2" />
-              <strong className="block text-xs text-slate-900 font-bold">Document Vault</strong>
-              <span className="text-[11px] text-slate-500">Verified permanent records</span>
-            </Link>
+            {canReadAcademics && (
+              <Link href={targetStudentId ? `/student/documents?studentId=${targetStudentId}${selectedSessionId ? `&academicSessionId=${selectedSessionId}` : ''}` : '/student/documents'} className="p-4 rounded-xl bg-slate-50 border border-slate-200 hover:border-indigo-300 transition-all block">
+                <FileText className="w-5 h-5 text-violet-600 mb-2" />
+                <strong className="block text-xs text-slate-900 font-bold">Document Vault</strong>
+                <span className="text-[11px] text-slate-500">Verified permanent records</span>
+              </Link>
+            )}
           </div>
         </Card>
       </div>

@@ -327,6 +327,11 @@ class ApiClient {
         method: 'POST',
         body: JSON.stringify(body),
       }),
+    bootstrapCatalog: (academicSessionId?: string) =>
+      this.request<ApiResponse<any>>('/classes', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'bootstrap_catalog', academicSessionId }),
+      }),
     createSection: (body: { classOfferingId: string; name: string; capacity?: number; roomNumber?: string }) =>
       this.request<ApiResponse<any>>('/classes/sections', {
         method: 'POST',
@@ -644,6 +649,11 @@ class ApiClient {
   };
 
   teachers = {
+    getDashboard: (academicSessionId?: string, signal?: AbortSignal) =>
+      this.request<ApiResponse<any>>(
+        `/teachers/dashboard${academicSessionId ? `?academicSessionId=${encodeURIComponent(academicSessionId)}` : ''}`,
+        { signal }
+      ),
     list: (params?: { search?: string; status?: string; limit?: number }, signal?: AbortSignal) => {
       const qs = new URLSearchParams();
       if (params?.search) qs.set('search', params.search);
@@ -1097,7 +1107,18 @@ class ApiClient {
   };
 
   certificates = {
-    list: (signal?: AbortSignal) => this.request<ApiResponse<any[]>>('/certificates', { signal }),
+    list: (
+      paramsOrSignal?: { studentId?: string } | AbortSignal,
+      signalArg?: AbortSignal
+    ) => {
+      const isSignal = paramsOrSignal instanceof AbortSignal;
+      const studentId = !isSignal && paramsOrSignal ? paramsOrSignal.studentId : undefined;
+      const signal = isSignal ? paramsOrSignal : signalArg;
+      return this.request<ApiResponse<any[]>>(
+        `/certificates${studentId ? `?studentId=${encodeURIComponent(studentId)}` : ''}`,
+        { signal }
+      );
+    },
     issue: (body: any) =>
       this.request<ApiResponse<any>>('/certificates', {
         method: 'POST',
@@ -1213,9 +1234,14 @@ class ApiClient {
       ),
     getAuditLogs: (limit = 50, signal?: AbortSignal) =>
       this.request<ApiResponse<any[]>>(`/admin/audit-logs?limit=${limit}`, { signal }),
+    listStaff: (signal?: AbortSignal) =>
+      this.request<ApiResponse<any[]>>('/admin/staff', { signal }),
     getOpsHealth: (signal?: AbortSignal) =>
       this.request<ApiResponse<any>>('/admin/ops-health', { signal }),
-    runOpsAction: (body: { action: 'process_due' | 'requeue_dead_letter'; eventId?: string }) =>
+    runOpsAction: (body: {
+      action: 'process_due' | 'requeue_dead_letter' | 'cleanup_media_dry_run' | 'cleanup_media';
+      eventId?: string;
+    }) =>
       this.request<ApiResponse<any>>('/admin/ops-health', {
         method: 'POST',
         body: JSON.stringify(body),

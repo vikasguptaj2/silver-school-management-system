@@ -5,6 +5,7 @@ import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
 import { Badge } from '../../../components/ui/Badge';
 import { useAuth } from '../../../hooks/useAuth';
+import { useParentChild } from '../../../contexts/ParentChildContext';
 import { api } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
 import { CalendarCheck, Users, Layers } from 'lucide-react';
@@ -43,39 +44,30 @@ interface AttendanceSummaryData {
 export default function StudentAttendancePage() {
   const { user } = useAuth();
   const isParent = user?.role === 'parent' || user?.activeRole === 'guardian';
-  const [children, setChildren] = useState<ChildItem[]>([]);
-  const [selectedStudentId, setSelectedStudentId] = useState<string>('');
+  const parentCtx = useParentChild();
+  const [studentSelfId, setStudentSelfId] = useState<string>('');
   const [enrollments, setEnrollments] = useState<EnrollmentOption[]>([]);
-  const [selectedSessionId, setSelectedSessionId] = useState<string>('');
+  const [studentSessionId, setStudentSessionId] = useState<string>('');
   const [summary, setSummary] = useState<AttendanceSummaryData | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
+  const children = parentCtx.children as ChildItem[];
+  const selectedStudentId = isParent ? parentCtx.selectedChildId : studentSelfId;
+  const selectedSessionId = isParent ? parentCtx.selectedSessionId : studentSessionId;
+  const setSelectedSessionId = isParent ? parentCtx.setSelectedSessionId : setStudentSessionId;
+  const canReadAcademics = isParent ? parentCtx.canReadAcademics : true;
+
   useEffect(() => {
-    if (!user) return;
+    if (!user || isParent) return;
     const controller = new AbortController();
     async function initIdentity() {
       try {
         const sp = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-        const queryStudentId = sp?.get('studentId') || '';
         const querySessionId = sp?.get('academicSessionId') || '';
-        if (querySessionId) {
-          setSelectedSessionId(querySessionId);
-        }
-
-        if (isParent) {
-          const childRes = await api.guardians.myChildren(controller.signal);
-          const list = (childRes.data || []) as ChildItem[];
-          setChildren(list);
-          const chosen =
-            (queryStudentId && list.find((c) => c.studentId === queryStudentId)?.studentId) ||
-            list[0]?.studentId ||
-            '';
-          setSelectedStudentId(chosen);
-        } else {
-          const meRes = await api.auth.me(controller.signal);
-          const stuId = meRes.data?.profile?.studentId || meRes.data?.user?.studentId || '';
-          setSelectedStudentId(stuId);
-        }
+        if (querySessionId) setStudentSessionId(querySessionId);
+        const meRes = await api.auth.me(controller.signal);
+        const stuId = meRes.data?.profile?.studentId || meRes.data?.user?.studentId || '';
+        setStudentSelfId(stuId);
       } catch (err) {
         if ((err as Error)?.name !== 'AbortError') {
           console.error('Failed to resolve student attendance context', err);
@@ -87,7 +79,14 @@ export default function StudentAttendancePage() {
   }, [user, isParent]);
 
   useEffect(() => {
-    if (!selectedStudentId) return;
+    if (isParent && parentCtx.isLoadingChildren) return;
+    if (!selectedStudentId || !canReadAcademics) {
+      const t = setTimeout(() => {
+        setSummary(null);
+        setIsLoading(false);
+      }, 0);
+      return () => clearTimeout(t);
+    }
     const controller = new AbortController();
     async function loadSessionsAndAttendance() {
       setIsLoading(true);
@@ -101,8 +100,8 @@ export default function StudentAttendancePage() {
             : enrList.find((e) => e.status === 'active')?.academic_session_id ||
               enrList[0]?.academic_session_id) || '';
 
-        if (effectiveSessionId !== selectedSessionId) {
-          setSelectedSessionId(effectiveSessionId);
+        if (!isParent && effectiveSessionId !== selectedSessionId) {
+          setStudentSessionId(effectiveSessionId);
         }
 
         const res = await api.attendance.getSummary(
@@ -121,7 +120,7 @@ export default function StudentAttendancePage() {
     }
     void loadSessionsAndAttendance();
     return () => controller.abort();
-  }, [selectedStudentId, selectedSessionId]);
+  }, [selectedStudentId, selectedSessionId, isParent, parentCtx.isLoadingChildren, canReadAcademics]);
 
   return (
     <PortalLayout
@@ -137,10 +136,7 @@ export default function StudentAttendancePage() {
               <span className="font-bold text-slate-700">Child:</span>
               <select
                 value={selectedStudentId}
-                onChange={(e) => {
-                  setSelectedSessionId('');
-                  setSelectedStudentId(e.target.value);
-                }}
+                onChange={(e) => parentCtx.setSelectedChildId(e.target.value)}
                 className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-slate-50 text-slate-900"
               >
                 {children.map((c) => (

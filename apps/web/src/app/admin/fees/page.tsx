@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card } from '../../../components/ui/Card';
 import { StatCard } from '../../../components/ui/StatCard';
@@ -10,9 +11,11 @@ import { Input } from '../../../components/ui/Input';
 import { Select } from '../../../components/ui/Select';
 import { Modal } from '../../../components/ui/Modal';
 import { OfficialReceiptModal, type OfficialReceiptData } from '../../../components/finance/OfficialReceiptModal';
+import { SearchableStudentPicker, type PickedStudentOption } from '../../../components/admin/SearchableStudentPicker';
 import { api } from '../../../lib/api';
 import { formatCurrency, formatDate } from '../../../lib/utils';
 import { useAcademicSession } from '../../../hooks/useAcademicSession';
+import { useSiteConfig } from '../../../hooks/useSiteConfig';
 import {
   CreditCard,
   CheckCircle,
@@ -23,11 +26,13 @@ import {
   Receipt,
   Eye,
   Layers,
-  BarChart3,
   Calendar,
   RotateCcw,
   Check,
   Edit2,
+  Wallet,
+  ArrowRight,
+  Printer,
 } from 'lucide-react';
 import {
   getAcademicMonthsForSession,
@@ -66,24 +71,38 @@ interface MonthlyFeeItem {
   recordedBy?: string;
 }
 
-interface MatrixMonthItem {
+interface StudentStatementCharge {
+  id: string;
+  academic_session_id: string;
+  session_name: string;
+  category_name: string;
+  period_key: string;
+  month_label?: string | null;
+  description_snapshot: string;
+  amountPaise: number;
+  discountPaise: number;
+  paidPaise: number;
+  balancePaise: number;
   status: string;
-  requiredFee: number;
-  receiptNumber?: string | null;
+  due_date: string;
 }
 
-interface MatrixRowItem {
-  student: {
-    id: string;
-    firstName: string;
-    lastName: string;
-    admissionNumber: string;
-    className: string;
+interface StudentStatementData {
+  studentId: string;
+  summary: {
+    totalDuePaise: number;
+    totalPaidPaise: number;
+    totalOutstandingPaise: number;
   };
-  months: MatrixMonthItem[];
-  totalDue: number;
-  totalPaid: number;
-  outstanding: number;
+  charges: StudentStatementCharge[];
+  payments: {
+    id: string;
+    method: string;
+    amountPaise: number;
+    status: string;
+    collection_date: string;
+    receipt_number?: string | null;
+  }[];
 }
 
 interface ClassSummaryRow {
@@ -141,8 +160,10 @@ interface ReconciliationData {
 }
 
 export default function AdminFeesPage() {
+  const siteConfig = useSiteConfig();
   const { sessions, selectedSessionId, selectedSession, isReadOnlySession } = useAcademicSession();
-  const [activeTab, setActiveTab] = useState<'monthly' | 'matrix' | 'tariffs' | 'classes' | 'closing' | 'reconciliation'>('monthly');
+  const [activeTab, setActiveTab] = useState<'collect' | 'dues' | 'tariffs' | 'receipts' | 'closing' | 'reconciliation'>('dues');
+  const [onlinePaymentActivated, setOnlinePaymentActivated] = useState(false);
 
   const initialSessionInfo = useMemo(
     () => parseAcademicSession(selectedSession),
@@ -195,9 +216,18 @@ export default function AdminFeesPage() {
     page: 1,
     limit: 50,
   });
-  const [matrixData, setMatrixData] = useState<MatrixRowItem[]>([]);
+  const [receiptsData, setReceiptsData] = useState<MonthlyFeeItem[]>([]);
   const [classSummary, setClassSummary] = useState<ClassSummaryRow[]>([]);
   const [structures, setStructures] = useState<FeeStructureItem[]>([]);
+
+  // Counter Collect Fees Tab State
+  const [counterStudentId, setCounterStudentId] = useState('');
+  const [counterStudentInfo, setCounterStudentInfo] = useState<PickedStudentOption | null>(null);
+  const [counterStatement, setCounterStatement] = useState<StudentStatementData | null>(null);
+  const [counterLoadingStatement, setCounterLoadingStatement] = useState(false);
+  const [selectedChargeIds, setSelectedChargeIds] = useState<string[]>([]);
+  const [counterCollectionDate, setCounterCollectionDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [counterRemarks, setCounterRemarks] = useState('');
 
   // Loading States
   const [isLoading, setIsLoading] = useState(true);
@@ -347,20 +377,46 @@ export default function AdminFeesPage() {
   }, [selectedSessionId, effectiveMonth, selectedClassIdFilter, selectedClassOfferingFilter, selectedStatus, searchQuery]);
 
   // 4. Load Secondary Tabs Data on-demand
-  const loadMatrixData = useCallback(async () => {
+  const loadReceiptsData = useCallback(async () => {
+    setIsLoading(true);
     try {
-      const res = await api.fees.getMonthlyMatrix({
+      const res = await api.fees.getMonthlyFees({
         academicSessionId: selectedSessionId || undefined,
+        month: effectiveMonth !== 'all' ? effectiveMonth : undefined,
         classId: selectedClassIdFilter,
         classOfferingId: selectedClassOfferingFilter,
+        status: 'paid',
         search: searchQuery.trim() || undefined,
-        limit: 50,
+        limit: 100,
       });
-      if (res.data) setMatrixData(res.data);
+      if (res.data) setReceiptsData(res.data.items || []);
     } catch (err) {
-      console.error('Failed to load matrix', err);
+      console.error('Failed to load fee receipts', err);
+    } finally {
+      setIsLoading(false);
     }
-  }, [selectedSessionId, selectedClassIdFilter, selectedClassOfferingFilter, searchQuery]);
+  }, [selectedSessionId, effectiveMonth, selectedClassIdFilter, selectedClassOfferingFilter, searchQuery]);
+
+  const loadCounterStatement = useCallback(async (studentId: string) => {
+    if (!studentId) {
+      setCounterStatement(null);
+      setSelectedChargeIds([]);
+      return;
+    }
+    setCounterLoadingStatement(true);
+    try {
+      const res = await api.fees.getStudentStatement(studentId, selectedSessionId || undefined);
+      const data = res.data as StudentStatementData | undefined;
+      setCounterStatement(data || null);
+      const pending = (data?.charges || []).filter((c) => c.balancePaise > 0).map((c) => c.id);
+      setSelectedChargeIds(pending);
+    } catch (err) {
+      console.error('Failed to load student statement', err);
+      setCounterStatement(null);
+    } finally {
+      setCounterLoadingStatement(false);
+    }
+  }, [selectedSessionId]);
 
   const loadClassSummary = useCallback(async () => {
     try {
@@ -375,6 +431,19 @@ export default function AdminFeesPage() {
   }, [selectedSessionId, effectiveMonth]);
 
   useEffect(() => {
+    const controller = new AbortController();
+    fetch('/api/v1/health', { signal: controller.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((body) => {
+        if (body?.data?.integrations?.onlinePaymentActivated === true) {
+          setOnlinePaymentActivated(true);
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
     const timer = setTimeout(() => {
       void loadMetadata();
     }, 0);
@@ -382,16 +451,35 @@ export default function AdminFeesPage() {
   }, [loadMetadata]);
 
   useEffect(() => {
+    if (!counterStudentId) return;
     const timer = setTimeout(() => {
-      void loadStats();
-      if (activeTab === 'monthly') void loadMonthlyFees();
-      if (activeTab === 'matrix') void loadMatrixData();
-      if (activeTab === 'classes') void loadClassSummary();
-      if (activeTab === 'closing') void loadClosing();
-      if (activeTab === 'reconciliation') void loadReconciliation();
+      void loadCounterStatement(counterStudentId);
     }, 0);
     return () => clearTimeout(timer);
-  }, [activeTab, loadStats, loadMonthlyFees, loadMatrixData, loadClassSummary, loadClosing, loadReconciliation]);
+  }, [counterStudentId, loadCounterStatement]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void loadStats();
+      if (activeTab === 'dues') void loadMonthlyFees();
+      if (activeTab === 'receipts') void loadReceiptsData();
+      if (activeTab === 'closing') {
+        void loadClosing();
+        void loadClassSummary();
+      }
+      if (activeTab === 'reconciliation' && onlinePaymentActivated) void loadReconciliation();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [
+    activeTab,
+    onlinePaymentActivated,
+    loadStats,
+    loadMonthlyFees,
+    loadReceiptsData,
+    loadClassSummary,
+    loadClosing,
+    loadReconciliation,
+  ]);
 
   // Action: Open Counter Cash Collection Dialog
   const handleOpenMarkPaid = (item: MonthlyFeeItem) => {
@@ -602,11 +690,55 @@ export default function AdminFeesPage() {
     }
   };
 
+  const handleSubmitCounterCollection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!counterStudentId || !counterStatement) return;
+    const chosen = counterStatement.charges.filter(
+      (c) => selectedChargeIds.includes(c.id) && c.balancePaise > 0
+    );
+    if (chosen.length === 0) {
+      alert('Select at least one pending fee charge to collect.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const idempotencyKey = `counter-${counterStudentId.slice(0, 8)}-${Date.now()}`;
+      const res = await api.fees.collectCash(
+        {
+          studentId: counterStudentId,
+          allocations: chosen.map((c) => ({
+            studentFeeId: c.id,
+            amountPaise: c.balancePaise,
+          })),
+          collectionDate: counterCollectionDate || new Date().toISOString().split('T')[0],
+          remarks: counterRemarks.trim() || undefined,
+        },
+        idempotencyKey
+      );
+      const rcptNo = res.data?.receiptNumber as string | undefined;
+      showToast(
+        rcptNo
+          ? `Cash collected cleanly! Official Receipt: ${rcptNo}`
+          : 'Counter cash payment recorded successfully.'
+      );
+      setCounterRemarks('');
+      await Promise.all([loadStats(), loadCounterStatement(counterStudentId), loadMonthlyFees()]);
+      if (rcptNo) {
+        void handleOpenOfficialReceipt(rcptNo);
+      }
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to record counter cash payment.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   return (
     <PortalLayout
       role="admin"
-      title="Fee Management & Monthly Accounts"
-      subtitle="Samudri Devi Inter College — Direct Collection & Dues Tracking (Classes 1–12)"
+      title="Fee Management & Counter Accounts"
+      subtitle={`${siteConfig.shortName || siteConfig.name} — Direct Cash Collection, Receipts & Fee Structure (Classes 1–12)`}
     >
       {/* Toast Notification */}
       {toastMessage && (
@@ -700,33 +832,36 @@ export default function AdminFeesPage() {
 
       {/* MAIN SYSTEMATIC CONTAINER */}
       <Card className="p-0 border-slate-200 shadow-xs overflow-hidden">
-        {/* Navigation Tabs */}
+        {/* Navigation Tabs (5 Core Workspaces) */}
         <div className="flex border-b border-slate-200 bg-slate-50 px-3 sm:px-6 pt-3 gap-2 sm:gap-6 overflow-x-auto no-scrollbar">
           <button
-            onClick={() => setActiveTab('monthly')}
+            type="button"
+            onClick={() => setActiveTab('collect')}
             className={`pb-3 px-1 text-xs font-bold transition-all cursor-pointer border-b-2 flex items-center gap-2 shrink-0 ${
-              activeTab === 'monthly'
+              activeTab === 'collect'
+                ? 'border-indigo-600 text-indigo-700 font-extrabold'
+                : 'border-transparent text-slate-500 hover:text-slate-900'
+            }`}
+          >
+            <Wallet className="w-4 h-4" />
+            <span>Collect Fees</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('dues')}
+            className={`pb-3 px-1 text-xs font-bold transition-all cursor-pointer border-b-2 flex items-center gap-2 shrink-0 ${
+              activeTab === 'dues'
                 ? 'border-indigo-600 text-indigo-700 font-extrabold'
                 : 'border-transparent text-slate-500 hover:text-slate-900'
             }`}
           >
             <Receipt className="w-4 h-4" />
-            <span>{effectiveMonth === 'all' ? 'Fee Ledger (All)' : `Monthly Dues (${effectiveMonth})`}</span>
+            <span>{effectiveMonth === 'all' ? 'Outstanding Dues' : `Outstanding Dues (${effectiveMonth})`}</span>
           </button>
 
           <button
-            onClick={() => setActiveTab('matrix')}
-            className={`pb-3 px-1 text-xs font-bold transition-all cursor-pointer border-b-2 flex items-center gap-2 shrink-0 ${
-              activeTab === 'matrix'
-                ? 'border-indigo-600 text-indigo-700 font-extrabold'
-                : 'border-transparent text-slate-500 hover:text-slate-900'
-            }`}
-          >
-            <Layers className="w-4 h-4" />
-            <span>12-Month Annual Matrix</span>
-          </button>
-
-          <button
+            type="button"
             onClick={() => setActiveTab('tariffs')}
             className={`pb-3 px-1 text-xs font-bold transition-all cursor-pointer border-b-2 flex items-center gap-2 shrink-0 ${
               activeTab === 'tariffs'
@@ -735,22 +870,24 @@ export default function AdminFeesPage() {
             }`}
           >
             <CreditCard className="w-4 h-4" />
-            <span>Class Fee Tariffs (1–12)</span>
+            <span>Fee Structure</span>
           </button>
 
           <button
-            onClick={() => setActiveTab('classes')}
+            type="button"
+            onClick={() => setActiveTab('receipts')}
             className={`pb-3 px-1 text-xs font-bold transition-all cursor-pointer border-b-2 flex items-center gap-2 shrink-0 ${
-              activeTab === 'classes'
+              activeTab === 'receipts'
                 ? 'border-indigo-600 text-indigo-700 font-extrabold'
                 : 'border-transparent text-slate-500 hover:text-slate-900'
             }`}
           >
-            <BarChart3 className="w-4 h-4" />
-            <span>Class Summary</span>
+            <Printer className="w-4 h-4" />
+            <span>Receipts</span>
           </button>
 
           <button
+            type="button"
             onClick={() => setActiveTab('closing')}
             className={`pb-3 px-1 text-xs font-bold transition-all cursor-pointer border-b-2 flex items-center gap-2 shrink-0 ${
               activeTab === 'closing'
@@ -759,26 +896,204 @@ export default function AdminFeesPage() {
             }`}
           >
             <DollarSign className="w-4 h-4" />
-            <span>Cash Closing</span>
+            <span>Daily Collection</span>
           </button>
 
-          <button
-            onClick={() => setActiveTab('reconciliation')}
-            className={`pb-3 px-1 text-xs font-bold transition-all cursor-pointer border-b-2 flex items-center gap-2 shrink-0 ${
-              activeTab === 'reconciliation'
-                ? 'border-indigo-600 text-indigo-700 font-extrabold'
-                : 'border-transparent text-slate-500 hover:text-slate-900'
-            }`}
-          >
-            <CheckCircle className="w-4 h-4" />
-            <span>UPI & Reconciliation</span>
-          </button>
+          {onlinePaymentActivated && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('reconciliation')}
+              className={`pb-3 px-1 text-xs font-bold transition-all cursor-pointer border-b-2 flex items-center gap-2 shrink-0 ${
+                activeTab === 'reconciliation'
+                  ? 'border-indigo-600 text-indigo-700 font-extrabold'
+                  : 'border-transparent text-slate-500 hover:text-slate-900'
+              }`}
+            >
+              <CheckCircle className="w-4 h-4" />
+              <span>UPI &amp; Reconciliation</span>
+            </button>
+          )}
         </div>
 
         {/* ========================================================================= */}
-        {/* TAB 1: MONTHLY FEES (PRIMARY WORKING SCREEN) */}
+        {/* TAB 1: COLLECT FEES (COUNTER MULTI-ITEM CASH WORKSPACE) */}
         {/* ========================================================================= */}
-        {activeTab === 'monthly' && (
+        {activeTab === 'collect' && (
+          <div className="p-4 sm:p-6 space-y-5 text-xs">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+              <div className="lg:col-span-5 space-y-3">
+                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">1. Find Student</h3>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Search by name or admission number in {stats.academicSessionName}.
+                    </p>
+                  </div>
+                  <SearchableStudentPicker
+                    label=""
+                    value={counterStudentId}
+                    academicSessionId={selectedSessionId || undefined}
+                    onChange={(id, stu) => {
+                      setCounterStudentId(id);
+                      setCounterStudentInfo(stu || null);
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="lg:col-span-7 space-y-4">
+                {!counterStudentId ? (
+                  <div className="p-10 rounded-2xl border border-dashed border-slate-200 bg-slate-50/70 text-center space-y-2">
+                    <Wallet className="w-9 h-9 text-slate-300 mx-auto" />
+                    <h4 className="font-bold text-sm text-slate-800">Select a Student to Collect Fees</h4>
+                    <p className="text-xs text-slate-500 max-w-md mx-auto">
+                      Pick a student on the left to inspect all unpaid fee obligations, select one or more charges, post a counter cash receipt, and print the official receipt immediately.
+                    </p>
+                  </div>
+                ) : counterLoadingStatement ? (
+                  <div className="py-12 text-center text-slate-400 font-semibold">
+                    Loading fee ledger for {counterStudentInfo ? `${counterStudentInfo.firstName} ${counterStudentInfo.lastName}` : 'student'}...
+                  </div>
+                ) : (
+                  <form onSubmit={handleSubmitCounterCollection} className="space-y-4">
+                    <div className="p-4 rounded-2xl bg-indigo-50/60 border border-indigo-100 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <p className="font-bold text-sm text-slate-900">
+                          {counterStudentInfo
+                            ? `${counterStudentInfo.firstName} ${counterStudentInfo.lastName}`
+                            : 'Selected Student'}
+                        </p>
+                        <p className="text-[11px] text-indigo-700 font-mono font-semibold">
+                          {counterStudentInfo?.admissionNumber}
+                          {counterStudentInfo?.class?.name ? ` • ${counterStudentInfo.class.name}` : ''}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-4 text-right">
+                        <div>
+                          <span className="text-[10px] text-slate-500 uppercase font-bold block">Total Paid</span>
+                          <span className="font-mono font-bold text-emerald-700">
+                            {formatCurrency((counterStatement?.summary?.totalPaidPaise || 0) / 100)}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[10px] text-slate-500 uppercase font-bold block">Outstanding</span>
+                          <span className="font-mono font-black text-rose-700 text-sm">
+                            {formatCurrency((counterStatement?.summary?.totalOutstandingPaise || 0) / 100)}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {(() => {
+                      const dueCharges = (counterStatement?.charges || []).filter((c) => c.balancePaise > 0);
+                      const selectedTotalPaise = dueCharges
+                        .filter((c) => selectedChargeIds.includes(c.id))
+                        .reduce((sum, c) => sum + c.balancePaise, 0);
+
+                      if (dueCharges.length === 0) {
+                        return (
+                          <div className="p-6 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-center font-semibold">
+                            All fee dues for this student in {stats.academicSessionName} are cleared!
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <>
+                          <div className="border border-slate-200 rounded-2xl overflow-hidden">
+                            <table className="w-full text-left border-collapse">
+                              <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[10px]">
+                                <tr>
+                                  <th className="py-2.5 px-3 w-8">Pay</th>
+                                  <th className="py-2.5 px-3">Fee Head / Period</th>
+                                  <th className="py-2.5 px-3">Due Date</th>
+                                  <th className="py-2.5 px-3 text-right">Balance</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100">
+                                {dueCharges.map((ch) => {
+                                  const checked = selectedChargeIds.includes(ch.id);
+                                  return (
+                                    <tr key={ch.id} className="hover:bg-slate-50">
+                                      <td className="py-2.5 px-3">
+                                        <input
+                                          type="checkbox"
+                                          checked={checked}
+                                          onChange={(e) => {
+                                            setSelectedChargeIds((prev) =>
+                                              e.target.checked
+                                                ? [...prev, ch.id]
+                                                : prev.filter((id) => id !== ch.id)
+                                            );
+                                          }}
+                                          className="rounded border-slate-300 text-indigo-600 cursor-pointer"
+                                        />
+                                      </td>
+                                      <td className="py-2.5 px-3">
+                                        <strong className="text-slate-900 block">
+                                          {ch.description_snapshot || ch.category_name}
+                                        </strong>
+                                        <span className="text-[11px] text-slate-500">
+                                          {ch.month_label || ch.period_key} • {ch.category_name}
+                                        </span>
+                                      </td>
+                                      <td className="py-2.5 px-3 text-slate-600">{formatDate(ch.due_date)}</td>
+                                      <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900">
+                                        {formatCurrency(ch.balancePaise / 100)}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <Input
+                              label="Receipt Collection Date"
+                              type="date"
+                              required
+                              value={counterCollectionDate}
+                              onChange={(e) => setCounterCollectionDate(e.target.value)}
+                            />
+                            <Input
+                              label="Counter Remarks (Optional)"
+                              placeholder="Paid by parent at office desk"
+                              value={counterRemarks}
+                              onChange={(e) => setCounterRemarks(e.target.value)}
+                            />
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-2xl bg-slate-900 text-white">
+                            <div>
+                              <span className="text-[11px] text-slate-300 block">Selected Total (Cash)</span>
+                              <span className="text-lg font-black font-mono">
+                                {formatCurrency(selectedTotalPaise / 100)}
+                              </span>
+                            </div>
+                            <Button
+                              type="submit"
+                              isLoading={isSubmitting}
+                              disabled={selectedTotalPaise <= 0 || isReadOnlySession}
+                              className="bg-emerald-500 hover:bg-emerald-600 text-white font-bold gap-2 cursor-pointer"
+                            >
+                              <Check className="w-4 h-4" /> Collect Cash &amp; Issue Receipt
+                            </Button>
+                          </div>
+                        </>
+                      );
+                    })()}
+                  </form>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ========================================================================= */}
+        {/* TAB 2: OUTSTANDING DUES (SESSION / MONTH / CLASS FEE LEDGER) */}
+        {/* ========================================================================= */}
+        {activeTab === 'dues' && (
           <div className="p-4 sm:p-6 space-y-4">
             {/* Filter Controls & Search */}
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
@@ -916,91 +1231,25 @@ export default function AdminFeesPage() {
         )}
 
         {/* ========================================================================= */}
-        {/* TAB 2: ANNUAL MATRIX (12 MONTHS PER STUDENT) */}
-        {/* ========================================================================= */}
-        {activeTab === 'matrix' && (
-          <div className="p-6 space-y-4">
-            <div className="overflow-x-auto border border-slate-200 rounded-2xl">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead className="bg-slate-100 text-slate-600 font-bold uppercase tracking-wider text-[10px] sticky top-0">
-                  <tr>
-                    <th className="py-3 px-3.5 sticky left-0 bg-slate-100 z-10 min-w-[180px]">Student / Adm No</th>
-                    <th className="py-3 px-3 text-center min-w-[70px]">Class</th>
-                    {sessionMonths.map((m) => (
-                      <th key={m.label} className="py-3 px-2 text-center min-w-[65px]" title={m.label}>
-                        {m.month.slice(0, 3)}
-                      </th>
-                    ))}
-                    <th className="py-3 px-3 text-right min-w-[85px]">Total Due</th>
-                    <th className="py-3 px-3 text-right min-w-[85px]">Paid</th>
-                    <th className="py-3 px-3 text-right min-w-[85px]">Outstanding</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {matrixData.map((row) => (
-                    <tr key={row.student.id} className="hover:bg-slate-50/80 transition-colors">
-                      <td className="py-3 px-3.5 sticky left-0 bg-white hover:bg-slate-50 z-10 border-r border-slate-100">
-                        <strong className="text-slate-900 block font-bold text-xs">
-                          {row.student.firstName} {row.student.lastName}
-                        </strong>
-                        <span className="font-mono text-[10px] text-indigo-600 font-bold">
-                          {row.student.admissionNumber}
-                        </span>
-                      </td>
-
-                      <td className="py-3 px-3 text-center font-semibold text-slate-700">
-                        {row.student.className}
-                      </td>
-
-                      {row.months.map((m, idx: number) => (
-                        <td key={idx} className="py-2 px-1 text-center">
-                          {m.status === 'paid' ? (
-                            <span
-                              title={`Paid: ${formatCurrency(m.requiredFee)} (Rec: ${m.receiptNumber || 'N/A'})`}
-                              className="inline-block w-full py-1 text-[10px] font-bold rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700"
-                            >
-                              ✓ Paid
-                            </span>
-                          ) : (
-                            <span
-                              title={`Due: ${formatCurrency(m.requiredFee)}`}
-                              className="inline-block w-full py-1 text-[10px] font-bold rounded-md bg-slate-50 border border-slate-200 text-slate-500"
-                            >
-                              ○ Due
-                            </span>
-                          )}
-                        </td>
-                      ))}
-
-                      <td className="py-3 px-3 text-right font-mono font-bold text-slate-800">
-                        {formatCurrency(row.totalDue)}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono font-bold text-emerald-700">
-                        {formatCurrency(row.totalPaid)}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono font-bold text-rose-700">
-                        {formatCurrency(row.outstanding)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-
-        {/* ========================================================================= */}
-        {/* TAB 3: CLASS FEE TARIFFS */}
+        {/* TAB 3: FEE STRUCTURE (CLASS FEE TARIFFS 1–12) */}
         {/* ========================================================================= */}
         {activeTab === 'tariffs' && (
           <div className="p-6 space-y-5">
-            <div>
-              <h3 className="text-sm font-bold text-slate-900">
-                Official Class Monthly Fee Tariffs (Classes 1 to 12)
-              </h3>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Authoritative monthly tuition amounts applicable to students in each academic grade.
-              </p>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Official Class Fee Structure (Classes 1 to 12)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Authoritative tuition amounts applicable to students in each academic grade.
+                </p>
+              </div>
+              <Link
+                href="/admin/setup"
+                className="text-xs font-bold text-indigo-700 hover:underline flex items-center gap-1"
+              >
+                Add Tariffs in School Setup <ArrowRight className="w-3.5 h-3.5" />
+              </Link>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -1040,48 +1289,120 @@ export default function AdminFeesPage() {
         )}
 
         {/* ========================================================================= */}
-        {/* TAB 5: CLASS COLLECTION SUMMARY */}
+        {/* TAB 4: RECEIPTS & COMPLETED PAYMENTS */}
         {/* ========================================================================= */}
-        {activeTab === 'classes' && (
-          <div className="p-6 space-y-4">
-            <div className="overflow-x-auto border border-slate-200 rounded-2xl">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead className="bg-slate-100 text-slate-600 font-bold uppercase tracking-wider text-[10px]">
-                  <tr>
-                    <th className="py-3.5 px-4">Academic Class</th>
-                    <th className="py-3.5 px-4 text-right">Expected (₹)</th>
-                    <th className="py-3.5 px-4 text-right">Collected (₹)</th>
-                    <th className="py-3.5 px-4 text-right">Outstanding (₹)</th>
-                    <th className="py-3.5 px-4 text-center">Paid Count</th>
-                    <th className="py-3.5 px-4 text-center">Due Count</th>
-                    <th className="py-3.5 px-4 text-right">Collection Rate</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {classSummary.map((c) => (
-                    <tr key={c.classOfferingId || c.classId} className="hover:bg-slate-50/80 transition-colors">
-                      <td className="py-3.5 px-4 font-bold text-slate-900">{c.className}</td>
-                      <td className="py-3.5 px-4 text-right font-mono font-bold text-slate-900">
-                        {formatCurrency(c.expected)}
-                      </td>
-                      <td className="py-3.5 px-4 text-right font-mono font-bold text-emerald-700">
-                        {formatCurrency(c.paid)}
-                      </td>
-                      <td className="py-3.5 px-4 text-right font-mono font-bold text-rose-700">
-                        {formatCurrency(c.due)}
-                      </td>
-                      <td className="py-3.5 px-4 text-center font-bold text-emerald-700">{c.paidCount}</td>
-                      <td className="py-3.5 px-4 text-center font-bold text-rose-700">{c.dueCount}</td>
-                      <td className="py-3.5 px-4 text-right font-bold text-indigo-700">{c.collectionRate}%</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+        {activeTab === 'receipts' && (
+          <div className="p-4 sm:p-6 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="w-full sm:w-72">
+                <Input
+                  placeholder="Search receipts by student or Adm No..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
+              </div>
+              <Link
+                href="/admin/reports?report=fees_collection"
+                className="text-xs font-bold text-indigo-700 hover:underline flex items-center gap-1"
+              >
+                Export Fee Collection Ledger in Reports <ArrowRight className="w-3.5 h-3.5" />
+              </Link>
             </div>
+
+            {isLoading ? (
+              <div className="py-16 text-center text-slate-400 text-xs font-semibold">Loading official receipts...</div>
+            ) : receiptsData.length === 0 ? (
+              <div className="py-16 text-center text-slate-500 bg-slate-50 rounded-2xl border border-dashed border-slate-200 text-xs">
+                No completed payment receipts matched the selected filters.
+              </div>
+            ) : (
+              <div className="overflow-x-auto border border-slate-200 rounded-2xl">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-slate-100 text-slate-600 font-bold uppercase tracking-wider text-[10px]">
+                    <tr>
+                      <th className="py-3.5 px-4">Receipt No</th>
+                      <th className="py-3.5 px-4">Student</th>
+                      <th className="py-3.5 px-4">Class</th>
+                      <th className="py-3.5 px-4">Period</th>
+                      <th className="py-3.5 px-4">Date</th>
+                      <th className="py-3.5 px-4 text-right">Amount</th>
+                      <th className="py-3.5 px-4 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {receiptsData.map((row) => (
+                      <tr key={row.id} className="hover:bg-slate-50/80 transition-colors">
+                        <td className="py-3 px-4 font-mono font-bold text-indigo-700">
+                          {row.receiptNumber || '—'}
+                        </td>
+                        <td className="py-3 px-4">
+                          <strong className="text-slate-900 block">{row.studentName}</strong>
+                          <span className="font-mono text-[10px] text-slate-500">{row.admissionNumber}</span>
+                        </td>
+                        <td className="py-3 px-4 font-semibold text-slate-700">{row.className}</td>
+                        <td className="py-3 px-4 text-slate-600">{row.monthLabel || row.month || 'Fee Charge'}</td>
+                        <td className="py-3 px-4 text-slate-600">
+                          {row.paymentDate ? formatDate(row.paymentDate) : '—'}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono font-bold text-emerald-700">
+                          {formatCurrency(row.requiredFee)}
+                        </td>
+                        <td className="py-3 px-4 text-right">
+                          <div className="flex items-center justify-end gap-1.5">
+                            {(row.receiptNumber || row.latestPaymentId) && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => {
+                                  const lookup = row.receiptNumber || row.latestPaymentId;
+                                  if (lookup) void handleOpenOfficialReceipt(lookup);
+                                }}
+                                className="text-xs gap-1 cursor-pointer"
+                              >
+                                <Printer className="w-3.5 h-3.5" /> View Receipt
+                              </Button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleOpenDetail(row)}
+                              className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-100 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                            >
+                              <Eye className="w-3.5 h-3.5" /> Details
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
+
+        {/* ========================================================================= */}
+        {/* TAB 5: DAILY COLLECTION (CASH CLOSING & CLASS SUMMARY) */}
+        {/* ========================================================================= */}
         {activeTab === 'closing' && (
-          <div className="p-6 space-y-5 text-xs">
+          <div className="p-6 space-y-6 text-xs">
+            <div className="p-4 rounded-2xl bg-indigo-50/60 border border-indigo-100 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Layers className="w-4 h-4 text-indigo-600 shrink-0" />
+                <div>
+                  <p className="font-bold text-slate-900">12-Month Fee Matrix &amp; Financial Statements</p>
+                  <p className="text-[11px] text-slate-600">
+                    Detailed annual student-by-month fee matrices and formula-safe CSV exports live in Reports.
+                  </p>
+                </div>
+              </div>
+              <Link
+                href="/admin/reports?report=fee_matrix"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs"
+              >
+                Open Fee Matrix Report <ArrowRight className="w-3.5 h-3.5" />
+              </Link>
+            </div>
+
             <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div>
                 <h4 className="text-sm font-bold text-slate-900">Daily Cash Drawer Reconciliation ({closingData?.targetDate})</h4>
@@ -1111,36 +1432,77 @@ export default function AdminFeesPage() {
               <Button type="submit" isLoading={isSubmitting}>Record Daily Closing</Button>
             </form>
 
-            <div className="overflow-x-auto border border-slate-200 rounded-2xl">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[10px]">
-                  <tr>
-                    <th className="py-3 px-4">Date</th>
-                    <th className="py-3 px-4 text-right">System Expected</th>
-                    <th className="py-3 px-4 text-right">Physical Declared</th>
-                    <th className="py-3 px-4 text-right">Variance</th>
-                    <th className="py-3 px-4">Notes</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {(closingData?.closings || []).map((c) => (
-                    <tr key={c.id}>
-                      <td className="py-3 px-4 font-bold">{c.closingDate}</td>
-                      <td className="py-3 px-4 text-right font-mono">{formatCurrency(c.systemCashPaise / 100)}</td>
-                      <td className="py-3 px-4 text-right font-mono">{formatCurrency(c.declaredCashPaise / 100)}</td>
-                      <td className={`py-3 px-4 text-right font-mono font-bold ${c.variancePaise === 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
-                        {formatCurrency(c.variancePaise / 100)}
-                      </td>
-                      <td className="py-3 px-4 text-slate-600">{c.notes || '—'}</td>
+            <div className="space-y-2">
+              <h4 className="text-sm font-bold text-slate-900">Recent Daily Cash Closings</h4>
+              <div className="overflow-x-auto border border-slate-200 rounded-2xl">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[10px]">
+                    <tr>
+                      <th className="py-3 px-4">Date</th>
+                      <th className="py-3 px-4 text-right">System Expected</th>
+                      <th className="py-3 px-4 text-right">Physical Declared</th>
+                      <th className="py-3 px-4 text-right">Variance</th>
+                      <th className="py-3 px-4">Notes</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {(closingData?.closings || []).map((c) => (
+                      <tr key={c.id}>
+                        <td className="py-3 px-4 font-bold">{c.closingDate}</td>
+                        <td className="py-3 px-4 text-right font-mono">{formatCurrency(c.systemCashPaise / 100)}</td>
+                        <td className="py-3 px-4 text-right font-mono">{formatCurrency(c.declaredCashPaise / 100)}</td>
+                        <td className={`py-3 px-4 text-right font-mono font-bold ${c.variancePaise === 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                          {formatCurrency(c.variancePaise / 100)}
+                        </td>
+                        <td className="py-3 px-4 text-slate-600">{c.notes || '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <h4 className="text-sm font-bold text-slate-900">Class-wise Collection Breakdown ({stats.academicSessionName})</h4>
+              <div className="overflow-x-auto border border-slate-200 rounded-2xl">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-slate-100 text-slate-600 font-bold uppercase tracking-wider text-[10px]">
+                    <tr>
+                      <th className="py-3.5 px-4">Academic Class</th>
+                      <th className="py-3.5 px-4 text-right">Expected (₹)</th>
+                      <th className="py-3.5 px-4 text-right">Collected (₹)</th>
+                      <th className="py-3.5 px-4 text-right">Outstanding (₹)</th>
+                      <th className="py-3.5 px-4 text-center">Paid Count</th>
+                      <th className="py-3.5 px-4 text-center">Due Count</th>
+                      <th className="py-3.5 px-4 text-right">Collection Rate</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {classSummary.map((c) => (
+                      <tr key={c.classOfferingId || c.classId} className="hover:bg-slate-50/80 transition-colors">
+                        <td className="py-3.5 px-4 font-bold text-slate-900">{c.className}</td>
+                        <td className="py-3.5 px-4 text-right font-mono font-bold text-slate-900">
+                          {formatCurrency(c.expected)}
+                        </td>
+                        <td className="py-3.5 px-4 text-right font-mono font-bold text-emerald-700">
+                          {formatCurrency(c.paid)}
+                        </td>
+                        <td className="py-3.5 px-4 text-right font-mono font-bold text-rose-700">
+                          {formatCurrency(c.due)}
+                        </td>
+                        <td className="py-3.5 px-4 text-center font-bold text-emerald-700">{c.paidCount}</td>
+                        <td className="py-3.5 px-4 text-center font-bold text-rose-700">{c.dueCount}</td>
+                        <td className="py-3.5 px-4 text-right font-bold text-indigo-700">{c.collectionRate}%</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         )}
 
-        {activeTab === 'reconciliation' && (
+        {onlinePaymentActivated && activeTab === 'reconciliation' && (
           <div className="p-6 space-y-5 text-xs">
             <div className="flex items-center justify-between">
               <div>

@@ -4,7 +4,8 @@ import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { Navbar } from '../components/layouts/Navbar';
 import { Footer } from '../components/layouts/Footer';
-import { siteConfig } from '../config/site';
+import { WebsiteIntro } from '../components/public/WebsiteIntro';
+import { useSiteConfig } from '../hooks/useSiteConfig';
 import { Button } from '../components/ui/Button';
 import { api } from '../lib/api';
 import {
@@ -23,9 +24,8 @@ import {
 } from 'lucide-react';
 
 export default function HomePage() {
-  const [latestNotice, setLatestNotice] = useState<string>(
-    'Admission registration for Session 2026–27 is now open for Classes 1 to 12.'
-  );
+  const siteConfig = useSiteConfig();
+  const [latestNotice, setLatestNotice] = useState<string | null>(null);
 
   useEffect(() => {
     async function loadLatestNotice() {
@@ -41,6 +41,7 @@ export default function HomePage() {
 
   return (
     <div className="flex flex-col min-h-screen bg-slate-50 text-slate-900 selection:bg-amber-100 selection:text-amber-900">
+      <WebsiteIntro />
       <Navbar />
 
       {/* ========================================================================= */}
@@ -214,7 +215,7 @@ export default function HomePage() {
                 Latest Notice
               </span>
               <span className="font-medium text-slate-800 truncate">
-                {latestNotice}
+                {latestNotice ?? `Admission registration for Session ${siteConfig.academicSession} is now open for Classes 1 to 12.`}
               </span>
             </div>
 

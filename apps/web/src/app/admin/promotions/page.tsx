@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
+import { AdminWorkspaceTabs } from '../../../components/admin/AdminWorkspaceTabs';
 import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
 import { Badge } from '../../../components/ui/Badge';
@@ -323,6 +324,7 @@ export default function AdminPromotionsPage() {
       title="Annual Promotion & Session Rollover"
       subtitle="Preview, Validate, and Prepare Multi-Year Enrollments Without Losing History"
     >
+      <AdminWorkspaceTabs group="academics" />
       {statusBanner && (
         <div
           className={`p-4 rounded-xl border text-xs font-semibold flex items-center gap-2 ${

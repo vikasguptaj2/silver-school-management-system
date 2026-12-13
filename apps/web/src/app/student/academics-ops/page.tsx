@@ -6,6 +6,7 @@ import { Card } from '../../../components/ui/Card';
 import { Badge } from '../../../components/ui/Badge';
 import { Button } from '../../../components/ui/Button';
 import { useAuth } from '../../../hooks/useAuth';
+import { useParentChild } from '../../../contexts/ParentChildContext';
 import { api } from '../../../lib/api';
 import { Calendar, BookOpen, Award, Send, CheckCircle2, Layers } from 'lucide-react';
 
@@ -43,10 +44,14 @@ interface HistoryEnrollmentOption {
 export default function StudentAcademicsOpsPage() {
   const { user } = useAuth();
   const isParent = user?.role === 'parent' || user?.activeRole === 'guardian';
-  const [children, setChildren] = useState<LinkedChildOption[]>([]);
-  const [selectedStudentId, setSelectedStudentId] = useState('');
+  const parentCtx = useParentChild();
   const [enrollments, setEnrollments] = useState<HistoryEnrollmentOption[]>([]);
-  const [selectedSessionId, setSelectedSessionId] = useState('');
+  const [studentSessionId, setStudentSessionId] = useState(() => {
+    if (typeof window !== 'undefined') {
+      return new URLSearchParams(window.location.search).get('academicSessionId') || '';
+    }
+    return '';
+  });
   const [slots, setSlots] = useState<Record<string, unknown>[]>([]);
   const [homework, setHomework] = useState<Record<string, unknown>[]>([]);
   const [certificates, setCertificates] = useState<Record<string, unknown>[]>([]);
@@ -55,37 +60,15 @@ export default function StudentAcademicsOpsPage() {
   const [submitNotice, setSubmitNotice] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
-  useEffect(() => {
-    async function init() {
-      if (!user) return;
-      const sp = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-      const queryStudentId = sp?.get('studentId') || '';
-      const querySessionId = sp?.get('academicSessionId') || '';
-      if (querySessionId) {
-        setSelectedSessionId(querySessionId);
-      }
-
-      if (isParent) {
-        try {
-          const res = await api.guardians.myChildren();
-          const list = (res.data || []) as LinkedChildOption[];
-          setChildren(list);
-          const chosen =
-            (queryStudentId && list.find((c) => c.studentId === queryStudentId)?.studentId) ||
-            list[0]?.studentId ||
-            '';
-          if (chosen) setSelectedStudentId(chosen);
-        } catch {}
-      } else {
-        setSelectedStudentId(user.studentId || '');
-      }
-    }
-    void init();
-  }, [user, isParent]);
+  const children = parentCtx.children as LinkedChildOption[];
+  const selectedStudentId = isParent ? parentCtx.selectedChildId : (user?.studentId || '');
+  const selectedSessionId = isParent ? parentCtx.selectedSessionId : studentSessionId;
+  const setSelectedSessionId = isParent ? parentCtx.setSelectedSessionId : setStudentSessionId;
+  const canReadAcademics = isParent ? parentCtx.canReadAcademics : true;
 
   const fetchAcademicOps = useCallback(
     async (signal?: AbortSignal) => {
-      if (!user || !selectedStudentId) return null;
+      if (!user || !selectedStudentId || !canReadAcademics) return null;
       const histRes = await api.students.getHistory(selectedStudentId, signal);
       const enrList = ((histRes.data as { enrollments?: HistoryEnrollmentOption[] })?.enrollments || []);
       const effectiveSessionId =
@@ -114,7 +97,7 @@ export default function StudentAcademicsOpsPage() {
           },
           signal
         ),
-        api.certificates.list(signal),
+        api.certificates.list({ studentId: selectedStudentId }, signal),
       ]);
       return {
         enrList,
@@ -124,31 +107,43 @@ export default function StudentAcademicsOpsPage() {
         certificates: (certRes.data || []) as Record<string, unknown>[],
       };
     },
-    [user, selectedStudentId, selectedSessionId, children]
+    [user, selectedStudentId, selectedSessionId, children, canReadAcademics]
   );
 
-  const applyAcademicOpsData = useCallback((result: NonNullable<Awaited<ReturnType<typeof fetchAcademicOps>>>) => {
-    setEnrollments(result.enrList);
-    if (result.effectiveSessionId) {
-      setSelectedSessionId(result.effectiveSessionId);
-    }
-    setSlots(result.slots);
-    setHomework(result.hwList);
-    setSubmissionDrafts((prev) => {
-      const next = { ...prev };
-      for (const h of result.hwList) {
-        const hid = String(h.id);
-        if (!(hid in next) && h.submissionText) {
-          next[hid] = String(h.submissionText);
-        }
+  const applyAcademicOpsData = useCallback(
+    (result: NonNullable<Awaited<ReturnType<typeof fetchAcademicOps>>>) => {
+      setEnrollments(result.enrList);
+      if (!isParent && result.effectiveSessionId) {
+        setStudentSessionId(result.effectiveSessionId);
       }
-      return next;
-    });
-    setCertificates(result.certificates);
-  }, []);
+      setSlots(result.slots);
+      setHomework(result.hwList);
+      setSubmissionDrafts((prev) => {
+        const next = { ...prev };
+        for (const h of result.hwList) {
+          const hid = String(h.id);
+          if (!(hid in next) && h.submissionText) {
+            next[hid] = String(h.submissionText);
+          }
+        }
+        return next;
+      });
+      setCertificates(result.certificates);
+    },
+    [isParent]
+  );
 
   useEffect(() => {
-    if (!user || !selectedStudentId) return;
+    if (isParent && parentCtx.isLoadingChildren) return;
+    if (!user || !selectedStudentId || !canReadAcademics) {
+      const t = setTimeout(() => {
+        setSlots([]);
+        setHomework([]);
+        setCertificates([]);
+        setIsLoading(false);
+      }, 0);
+      return () => clearTimeout(t);
+    }
     const controller = new AbortController();
     async function runLoad() {
       setIsLoading(true);
@@ -165,7 +160,7 @@ export default function StudentAcademicsOpsPage() {
     return () => {
       controller.abort();
     };
-  }, [user, selectedStudentId, fetchAcademicOps, applyAcademicOpsData]);
+  }, [user, selectedStudentId, isParent, parentCtx.isLoadingChildren, canReadAcademics, fetchAcademicOps, applyAcademicOpsData]);
 
   const activeEnrollment = enrollments.find((e) => e.academic_session_id === selectedSessionId) || null;
   const canSubmitHomework = !isParent && (!activeEnrollment || activeEnrollment.status === 'active');
@@ -199,10 +194,7 @@ export default function StudentAcademicsOpsPage() {
                 <button
                   key={c.studentId}
                   type="button"
-                  onClick={() => {
-                    setSelectedSessionId('');
-                    setSelectedStudentId(c.studentId);
-                  }}
+                  onClick={() => parentCtx.setSelectedChildId(c.studentId)}
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer ${
                     selectedStudentId === c.studentId
                       ? 'bg-indigo-600 text-white border-indigo-600'
