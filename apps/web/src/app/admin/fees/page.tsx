@@ -201,6 +201,7 @@ interface ReconciliationPaymentItem {
   amountPaise: number;
   gatewayFeePaise?: number;
   gatewayTaxPaise?: number;
+  estimatedNetProceedsPaise?: number | null;
   netSettlementPaise?: number | null;
   providerPaymentId?: string | null;
   utrNumber?: string | null;
@@ -217,7 +218,11 @@ interface ReconciliationData {
     grossPaise: number;
     gatewayFeePaise: number;
     gatewayTaxPaise: number;
+    estimatedNetProceedsBeforeRefundsPaise?: number;
+    estimatedNetProceedsAfterRefundsPaise?: number;
+    estimatedNetProceedsPaise?: number;
     netSettlementPaise: number;
+    isProviderBankSettlementVerified?: boolean;
     count: number;
     refundedConfirmedPaise: number;
     refundedPendingPaise: number;
@@ -1750,10 +1755,19 @@ export default function AdminFeesPage() {
                   </span>
                 </div>
                 <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200">
-                  <span className="text-[10px] uppercase font-bold text-emerald-700 block">Net Settlement (Est.)</span>
+                  <span className="text-[10px] uppercase font-bold text-emerald-700 block">
+                    Estimated Net Proceeds (After Confirmed Refunds)
+                  </span>
                   <strong className="text-base font-black font-mono text-emerald-800">
-                    {formatCurrency(reconData.upiSummary.netSettlementPaise / 100)}
+                    {formatCurrency(
+                      (reconData.upiSummary.estimatedNetProceedsAfterRefundsPaise ??
+                        reconData.upiSummary.netSettlementPaise - reconData.upiSummary.refundedConfirmedPaise) /
+                        100
+                    )}
                   </strong>
+                  <span className="text-[10px] text-emerald-700/90 block mt-0.5">
+                    Gross − Fee − Confirmed Refunds · Bank payouts verified separately in Razorpay Settlements
+                  </span>
                 </div>
                 <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-200">
                   <span className="text-[10px] uppercase font-bold text-amber-800 block">UPI Refunds (Settled / Pending)</span>
@@ -1954,7 +1968,7 @@ export default function AdminFeesPage() {
                       <th className="py-3 px-4">Student</th>
                       <th className="py-3 px-4">Method / Gateway Ref</th>
                       <th className="py-3 px-4 text-right">Gross (₹)</th>
-                      <th className="py-3 px-4 text-right">Fee / Net (₹)</th>
+                      <th className="py-3 px-4 text-right">Fee / Est. Proceeds (₹)</th>
                       <th className="py-3 px-4">Status</th>
                       <th className="py-3 px-4 text-right">Actions</th>
                     </tr>
@@ -1981,7 +1995,7 @@ export default function AdminFeesPage() {
                             <>
                               <span className="text-slate-500 block">Fee: {formatCurrency((p.gatewayFeePaise ?? 0) / 100)}</span>
                               <strong className="text-emerald-700">
-                                Net: {formatCurrency((p.netSettlementPaise ?? p.amountPaise - (p.gatewayFeePaise ?? 0)) / 100)}
+                                Est. Proceeds: {formatCurrency((p.estimatedNetProceedsPaise ?? p.netSettlementPaise ?? p.amountPaise - (p.gatewayFeePaise ?? 0)) / 100)}
                               </strong>
                             </>
                           ) : (

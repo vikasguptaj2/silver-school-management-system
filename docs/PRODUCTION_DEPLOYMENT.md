@@ -32,13 +32,13 @@
    - Keep `ENABLE_MEDIA_ORPHAN_CLEANUP=false` until orphan dry-runs have been verified in your isolated staging/demo environment; set `true` only once ready for scheduled cleanup.
 5. Financial Mode (Cash-First V1.0 / V1.1 vs Deferred V1.2 Razorpay UPI):
    - Keep `ENABLE_ONLINE_PAYMENT=false` for **V1.0 Demo** and **V1.1 Commercial Cash Release**. Counter cash billing, allocations, official receipts, cash closings, and audited reversals run without Razorpay keys.
-   - When activating **V1.2 Razorpay UPI** after merchant sign-off: set `NEXT_PUBLIC_RAZORPAY_KEY_ID` (`rzp_live_*` strictly for production; non-production rejects `rzp_live_*`), `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, and configure Razorpay Webhook URL to **`https://<your-school-domain>/api/webhooks/razorpay`** subscribing to `payment.captured`, `payment.failed`, and `refund.processed`.
+   - When activating **V1.2 Razorpay UPI** after legal counsel approval of policy pages and merchant sign-off: set `NEXT_PUBLIC_RAZORPAY_KEY_ID` (`rzp_live_*` strictly for production; non-production rejects `rzp_live_*`), `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, and configure Razorpay Webhook URL to **`https://<your-school-domain>/api/webhooks/razorpay`** subscribing to all five required events: `payment.captured`, `order.paid`, `payment.failed`, `refund.processed`, and `refund.failed`.
 
 ---
 
-## 3. Canonical Database Migrations (All 9 Ordered Files)
+## 3. Canonical Database Migrations (All 11 Ordered Files)
 
-Apply all **nine canonical migration files** in order on your isolated target Supabase project (never run `supabase/local_postgres_init.sql` or `supabase/seed.sql` against hosted/production Supabase):
+Apply all **eleven canonical migration files** in order on your isolated target Supabase project (never run `supabase/local_postgres_init.sql` or `supabase/seed.sql` against hosted/production Supabase):
 
 1. `supabase/migrations/202612080001_sms2_core_schema.sql`
 2. `supabase/migrations/202612080002_sms2_finance_media_ops.sql`
@@ -49,6 +49,8 @@ Apply all **nine canonical migration files** in order on your isolated target Su
 7. `supabase/migrations/202612130001_sms2_document_management.sql`
 8. `supabase/migrations/202612140001_sms2_data_api_lockdown.sql`
 9. `supabase/migrations/202612140002_sms2_security_boundary_audit.sql`
+10. `supabase/migrations/202612140003_sms2_razorpay_production_hardening.sql`
+11. `supabase/migrations/202612140004_sms2_refund_env_and_audit_integrity.sql`
 
 Remote Supabase CLI push example (Windows PowerShell 5.1; supports `--remote` when PAT is set or `--db-url $dbUrl` direct connection):
 
@@ -122,7 +124,7 @@ Before production launch or major annual upgrades, rehearse backup restoration i
 1. **Snapshot / Backup Export:** Confirm automated daily backups + PITR are active in Supabase Dashboard -> Database -> Backups, and export a manual logical verification backup (`pg_dump --format=custom --no-owner --no-acl --file=backup_staging.dump "$SOURCE_DB_URL"`).
 2. **Isolated Target Restore:** Create an empty disposable database (isolated local Postgres container or temporary staging Supabase project) with SSL configured, and restore (`pg_restore --no-owner --no-acl --dbname="$RECOVERY_DB_URL" backup_staging.dump`).
 3. **Verify Integrity & Row Parity:** Run migration/security checks and row-count queries against `$RECOVERY_DB_URL`:
-   - Confirm `supabase_migrations.schema_migrations` lists all 10 canonical versions (`202612080001` through `202612140003`).
+   - Confirm `supabase_migrations.schema_migrations` lists all 11 canonical versions (`202612080001` through `202612140004`).
    - Confirm all `public` tables have `relrowsecurity = true` (`verify-live-supabase.mjs` / `verify-local-db.mjs`).
    - Spot-check record parity across `schools`, `academic_sessions`, `students`, `student_enrollments`, `fee_payments`, `receipts`, `report_cards`, `media_assets`, and verify sample private document stream tokens and official fee receipt rendering against an isolated app instance pointed at `$RECOVERY_DB_URL`.
 4. **Tear Down Disposal Target:** Drop or delete the disposable recovery instance after recording the rehearsal date, duration, RTO/RPO, and verifier output in release notes.

@@ -76,9 +76,11 @@ export const REPORT_DEFINITIONS = {
       { key: 'sessionName', label: 'Academic Session' },
       { key: 'method', label: 'Payment Method' },
       { key: 'environment', label: 'Mode' },
-      { key: 'amountRupees', label: 'Gross Amount (INR)' },
+      { key: 'amountRupees', label: 'Gross Captured Amount (INR)' },
       { key: 'gatewayFeeRupees', label: 'Gateway Fee Incl. Tax (INR)' },
-      { key: 'netSettlementRupees', label: 'Net Settlement (INR)' },
+      { key: 'confirmedRefundRupees', label: 'Confirmed Refunds (INR)' },
+      { key: 'pendingRefundRupees', label: 'Pending Refunds (INR)' },
+      { key: 'netSettlementRupees', label: 'Estimated Net Proceeds (INR)' },
       { key: 'status', label: 'Payment Status' },
       { key: 'razorpayPaymentId', label: 'Gateway Ref' },
       { key: 'utrNumber', label: 'UTR / Bank Ref' },
@@ -358,6 +360,16 @@ function buildReportQuerySpec(key: ReportTypeKey, schoolId: string, sessionId: s
                  fp.amount_paise,
                  fp.gateway_fee_paise,
                  fp.net_settlement_paise,
+                 COALESCE((
+                   SELECT SUM(rf.amount_paise)
+                   FROM public.refunds rf
+                   WHERE rf.school_id = fp.school_id AND rf.payment_id = fp.id AND rf.status = 'confirmed'
+                 ), 0) AS confirmed_refund_paise,
+                 COALESCE((
+                   SELECT SUM(rf.amount_paise)
+                   FROM public.refunds rf
+                   WHERE rf.school_id = fp.school_id AND rf.payment_id = fp.id AND rf.status IN ('requested', 'pending', 'uncertain')
+                 ), 0) AS pending_refund_paise,
                  fp.status,
                  fp.provider_payment_id AS razorpay_payment_id,
                  fp.utr_number
@@ -386,10 +398,15 @@ function buildReportQuerySpec(key: ReportTypeKey, schoolId: string, sessionId: s
           environment: r.method === 'cash' ? 'counter' : r.environment,
           amountRupees: formatRupees(r.amount_paise),
           gatewayFeeRupees: r.method === 'upi' ? formatRupees(r.gateway_fee_paise) : '0.00',
+          confirmedRefundRupees: formatRupees(r.confirmed_refund_paise ?? 0),
+          pendingRefundRupees: formatRupees(r.pending_refund_paise ?? 0),
           netSettlementRupees:
             r.method === 'upi'
-              ? formatRupees(r.net_settlement_paise ?? r.amount_paise)
-              : formatRupees(r.amount_paise),
+              ? formatRupees(
+                  Number(r.net_settlement_paise ?? Number(r.amount_paise) - Number(r.gateway_fee_paise ?? 0)) -
+                    Number(r.confirmed_refund_paise ?? 0)
+                )
+              : formatRupees(Number(r.amount_paise) - Number(r.confirmed_refund_paise ?? 0)),
           status: r.status,
           razorpayPaymentId: r.razorpay_payment_id || '--',
           utrNumber: r.utr_number || '--',

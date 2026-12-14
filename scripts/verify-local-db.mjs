@@ -643,6 +643,86 @@ async function main() {
     });
     console.log('  PASS: RC-003 Data API write lockdown, self-read/job_runs temp-password/suspended & anon media boundary verified');
 
+    // 18. Migration 011 composite FK & Razorpay DB constraints verification (PostgreSQL backed)
+    await client.query('BEGIN');
+    try {
+      const stuRow = await client.query(`SELECT id FROM public.students WHERE school_id = $1 LIMIT 1`, [SCHOOL_A]);
+      assert(stuRow.rowCount === 1, 'Missing seed student for payment DB constraint checks');
+      const stuId = stuRow.rows[0].id;
+
+      const livePayRes = await client.query(
+        `INSERT INTO public.fee_payments (
+           school_id, student_id, method, environment, amount_paise, status, provider_payment_id, idempotency_key
+         ) VALUES ($1, $2, 'upi', 'live', 50000, 'posted', 'pay_db_inv_live_1', 'db-inv-live-1')
+         RETURNING id`,
+        [SCHOOL_A, stuId]
+      );
+      const livePayId = livePayRes.rows[0].id;
+
+      // Cross-environment refund (test refund on live payment) MUST fail at DB level via refunds_payment_env_fk
+      let blockedCrossEnvRefund = false;
+      await client.query('SAVEPOINT sp_mig011_fk');
+      try {
+        await client.query(
+          `INSERT INTO public.refunds (
+             school_id, payment_id, method, environment, amount_paise, reason, status, idempotency_key
+           ) VALUES ($1, $2, 'upi', 'test', 20000, 'Env mismatch check', 'pending', 'db-inv-ref-mismatch')`,
+          [SCHOOL_A, livePayId]
+        );
+      } catch {
+        blockedCrossEnvRefund = true;
+      } finally {
+        await client.query('ROLLBACK TO SAVEPOINT sp_mig011_fk');
+      }
+      assert(blockedCrossEnvRefund, 'Migration 011 FK failed to block test refund on live payment');
+
+      // Duplicate provider_payment_id in same environment MUST fail via fee_payments_provider_id_unique_idx
+      let blockedDupProvPay = false;
+      await client.query('SAVEPOINT sp_dup_prov_pay');
+      try {
+        await client.query(
+          `INSERT INTO public.fee_payments (
+             school_id, student_id, method, environment, amount_paise, status, provider_payment_id, idempotency_key
+           ) VALUES ($1, $2, 'upi', 'live', 50000, 'posted', 'pay_db_inv_live_1', 'db-inv-live-dup')`,
+          [SCHOOL_A, stuId]
+        );
+      } catch {
+        blockedDupProvPay = true;
+      } finally {
+        await client.query('ROLLBACK TO SAVEPOINT sp_dup_prov_pay');
+      }
+      assert(blockedDupProvPay, 'fee_payments_provider_id_unique_idx failed to block duplicate live provider payment');
+
+      // Duplicate provider_refund_id in same environment MUST fail via uq_refunds_provider_refund_env
+      await client.query(
+        `INSERT INTO public.refunds (
+           school_id, payment_id, method, environment, amount_paise, reason, status, provider_refund_id, idempotency_key
+         ) VALUES ($1, $2, 'upi', 'live', 20000, 'Valid refund #1', 'pending', 'rfnd_db_inv_unique', 'db-inv-ref-1')`,
+        [SCHOOL_A, livePayId]
+      );
+      let blockedDupProvRef = false;
+      await client.query('SAVEPOINT sp_dup_prov_ref');
+      try {
+        await client.query(
+          `INSERT INTO public.refunds (
+             school_id, payment_id, method, environment, amount_paise, reason, status, provider_refund_id, idempotency_key
+           ) VALUES ($1, $2, 'upi', 'live', 20000, 'Dup provider ref', 'pending', 'rfnd_db_inv_unique', 'db-inv-ref-2')`,
+          [SCHOOL_A, livePayId]
+        );
+      } catch {
+        blockedDupProvRef = true;
+      } finally {
+        await client.query('ROLLBACK TO SAVEPOINT sp_dup_prov_ref');
+      }
+      assert(blockedDupProvRef, 'uq_refunds_provider_refund_env failed to block duplicate provider_refund_id');
+
+      await client.query('ROLLBACK');
+      console.log('  PASS: Migration 011 refunds_payment_env_fk & Razorpay unique DB invariants verified');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    }
+
     console.log('\nAll PostgreSQL SMS 2.0 security & integrity checks passed!');
   } finally {
     client.release();

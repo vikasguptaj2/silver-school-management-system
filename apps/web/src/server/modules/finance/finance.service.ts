@@ -117,6 +117,204 @@ async function upsertReconciliationAlertTx(
   );
 }
 
+const REFUND_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function validateAuthoritativeProviderRefund(params: {
+  refundId: string;
+  schoolId: string;
+  expectedPaymentId: string | null;
+  expectedAmountPaise: number;
+  storedProviderRefundId?: string | null;
+  rpRefund: RazorpayRefundResult;
+}): { ok: true } | { ok: false; issueType: 'refund_provider_conflict' | 'amount_mismatch' | 'school_mismatch'; reason: string } {
+  const rpId = typeof params.rpRefund.id === 'string' ? params.rpRefund.id.trim() : '';
+  if (!rpId) {
+    return {
+      ok: false,
+      issueType: 'refund_provider_conflict',
+      reason: 'Provider refund entity is missing an authoritative refund identifier.',
+    };
+  }
+  if (params.storedProviderRefundId && rpId !== params.storedProviderRefundId) {
+    return {
+      ok: false,
+      issueType: 'refund_provider_conflict',
+      reason: `Provider refund ${rpId} conflicts with stored refund reference ${params.storedProviderRefundId}.`,
+    };
+  }
+  const noteSchoolId = typeof params.rpRefund.notes?.school_id === 'string' ? params.rpRefund.notes.school_id.trim() : '';
+  if (noteSchoolId && noteSchoolId !== params.schoolId) {
+    return {
+      ok: false,
+      issueType: 'school_mismatch',
+      reason: 'School identifier mismatch on provider refund notes.',
+    };
+  }
+  const noteRefundId = typeof params.rpRefund.notes?.refund_id === 'string' ? params.rpRefund.notes.refund_id.trim() : '';
+  if (noteRefundId && noteRefundId !== params.refundId) {
+    return {
+      ok: false,
+      issueType: 'refund_provider_conflict',
+      reason: `Provider refund notes.refund_id (${noteRefundId}) does not match internal refund ${params.refundId}.`,
+    };
+  }
+  if (params.rpRefund.payment_id && params.expectedPaymentId && params.rpRefund.payment_id !== params.expectedPaymentId) {
+    return {
+      ok: false,
+      issueType: 'refund_provider_conflict',
+      reason: `Provider refund payment_id (${params.rpRefund.payment_id}) does not match parent payment ${params.expectedPaymentId}.`,
+    };
+  }
+  if ((params.rpRefund.currency && params.rpRefund.currency !== 'INR') || Number(params.rpRefund.amount) !== params.expectedAmountPaise) {
+    return {
+      ok: false,
+      issueType: 'amount_mismatch',
+      reason: `Refund amount or currency mismatch: expected ${params.expectedAmountPaise} INR, received ${params.rpRefund.amount} ${params.rpRefund.currency || 'INR'}.`,
+    };
+  }
+  return { ok: true };
+}
+
+async function findSiblingRefundByProviderId(
+  client: Pick<PoolClient, 'query'> | null,
+  params: { providerRefundId: string; environment: RazorpayEnvironment; excludeRefundId: string }
+): Promise<string | null> {
+  const sql = `SELECT id FROM public.refunds WHERE provider_refund_id = $1 AND environment = $2 AND id <> $3 LIMIT 1`;
+  const vals = [params.providerRefundId, params.environment, params.excludeRefundId];
+  const res = client ? await client.query<{ id: string }>(sql, vals) : await dbQuery<{ id: string }>(sql, vals);
+  return res.rows[0]?.id ?? null;
+}
+
+type ProviderRefundSyncCorrelation =
+  | { outcome: 'resolved'; rpRefund: RazorpayRefundResult }
+  | { outcome: 'not_found' }
+  | { outcome: 'ambiguous' | 'quarantined'; issueType: string; reason: string };
+
+async function correlateProviderRefundForSync(
+  refRow: {
+    id: string;
+    school_id: string;
+    payment_id: string;
+    environment: RazorpayEnvironment;
+    amount_paise: string;
+    provider_refund_id: string | null;
+    provider_payment_id: string | null;
+  },
+  source: 'manual_refresh' | 'cron_reconcile'
+): Promise<ProviderRefundSyncCorrelation> {
+  const openConflictAlert = async (
+    issueType: 'refund_provider_conflict' | 'refund_ambiguous_identity' | 'amount_mismatch' | 'school_mismatch',
+    reason: string,
+    extra: Record<string, unknown> = {},
+    candidateProviderRefundId?: string | null,
+    capturedAmountPaise: number | null = null
+  ) => {
+    await withTransaction(async (client) => {
+      await upsertReconciliationAlertTx(client, {
+        schoolId: refRow.school_id,
+        environment: refRow.environment,
+        providerPaymentId: refRow.provider_payment_id || candidateProviderRefundId || refRow.id,
+        paymentId: refRow.payment_id,
+        refundId: refRow.id,
+        expectedAmountPaise: Number(refRow.amount_paise),
+        capturedAmountPaise,
+        issueType,
+        details: { source, reason, ...extra },
+      });
+    });
+  };
+
+  const verifySingleCandidate = async (candidate: RazorpayRefundResult): Promise<ProviderRefundSyncCorrelation> => {
+    const siblingOwner = await findSiblingRefundByProviderId(null, {
+      providerRefundId: candidate.id,
+      environment: refRow.environment,
+      excludeRefundId: refRow.id,
+    });
+    if (siblingOwner) {
+      const reason = `Provider refund ${candidate.id} is already assigned to internal refund ${siblingOwner}.`;
+      await openConflictAlert('refund_provider_conflict', reason, {
+        providerRefundId: candidate.id,
+        conflictingRefundId: siblingOwner,
+      }, candidate.id, Number(candidate.amount));
+      return { outcome: 'quarantined', issueType: 'refund_provider_conflict', reason };
+    }
+
+    const valid = validateAuthoritativeProviderRefund({
+      refundId: refRow.id,
+      schoolId: refRow.school_id,
+      expectedPaymentId: refRow.provider_payment_id,
+      expectedAmountPaise: Number(refRow.amount_paise),
+      storedProviderRefundId: refRow.provider_refund_id,
+      rpRefund: candidate,
+    });
+    if (!valid.ok) {
+      await openConflictAlert(
+        valid.issueType,
+        valid.reason,
+        { providerRefundId: candidate.id },
+        candidate.id,
+        Number.isFinite(Number(candidate.amount)) ? Number(candidate.amount) : null
+      );
+      return { outcome: 'quarantined', issueType: valid.issueType, reason: valid.reason };
+    }
+
+    return { outcome: 'resolved', rpRefund: candidate };
+  };
+
+  if (refRow.provider_refund_id) {
+    const rpRefund = await fetchRazorpayRefund(refRow.provider_refund_id);
+    return verifySingleCandidate(rpRefund);
+  }
+
+  if (!refRow.provider_payment_id) {
+    return { outcome: 'not_found' };
+  }
+
+  const list = await fetchRazorpayPaymentRefunds(refRow.provider_payment_id);
+  const noteMatches = list.filter(
+    (item) => typeof item.notes?.refund_id === 'string' && item.notes.refund_id.trim() === refRow.id
+  );
+
+  if (noteMatches.length > 1) {
+    const reason = 'Provider returned multiple refunds carrying the same internal refund_id note.';
+    await openConflictAlert('refund_ambiguous_identity', reason, {
+      candidateProviderRefundIds: noteMatches.map((m) => m.id),
+    });
+    return { outcome: 'ambiguous', issueType: 'refund_ambiguous_identity', reason };
+  }
+
+  if (noteMatches.length === 1) {
+    return verifySingleCandidate(noteMatches[0]!);
+  }
+
+  // Strictly forbid payment_id + amount_paise / list.length === 1 fallback matching.
+  // If any unowned provider refunds exist without matching notes.refund_id, quarantine for manual review.
+  if (list.length > 0) {
+    const siblingRes = await dbQuery<{ provider_refund_id: string }>(
+      `SELECT provider_refund_id
+       FROM public.refunds
+       WHERE school_id = $1 AND payment_id = $2 AND environment = $3 AND id <> $4 AND provider_refund_id IS NOT NULL`,
+      [refRow.school_id, refRow.payment_id, refRow.environment, refRow.id]
+    );
+    const ownedIds = new Set(siblingRes.rows.map((r) => r.provider_refund_id));
+    const unowned = list.filter((item) => !ownedIds.has(item.id));
+    if (unowned.length > 0) {
+      const reason =
+        'Provider returned unmapped refund(s) without authoritative notes.refund_id; automatic amount matching is disabled pending manual review.';
+      await openConflictAlert(
+        'refund_ambiguous_identity',
+        reason,
+        { candidateProviderRefundIds: unowned.map((u) => u.id) },
+        unowned[0]?.id ?? null,
+        unowned.length === 1 && Number.isFinite(Number(unowned[0]!.amount)) ? Number(unowned[0]!.amount) : null
+      );
+      return { outcome: 'ambiguous', issueType: 'refund_ambiguous_identity', reason };
+    }
+  }
+
+  return { outcome: 'not_found' };
+}
+
 export interface AllocationInput {
   studentFeeId: string;
   amountPaise: number;
@@ -710,6 +908,13 @@ async function finalizeConfirmedRefundTx(
   const payment = payRes.rows[0]!;
 
   if (refundRow.status === 'confirmed') {
+    if (params.providerRefundId && refundRow.provider_refund_id && params.providerRefundId !== refundRow.provider_refund_id) {
+      throw new DomainError({
+        code: ERROR_CODES.VERSION_CONFLICT,
+        message: 'Refund is already confirmed with a different provider refund identifier.',
+        httpStatus: 409,
+      });
+    }
     return {
       refundId: refundRow.id,
       status: 'confirmed' as const,
@@ -717,6 +922,22 @@ async function finalizeConfirmedRefundTx(
       paymentStatus: payment.status,
       alreadyConfirmed: true,
     };
+  }
+
+  if (!['requested', 'pending', 'uncertain'].includes(refundRow.status)) {
+    throw new DomainError({
+      code: ERROR_CODES.VERSION_CONFLICT,
+      message: `Cannot confirm refund from status '${refundRow.status}'.`,
+      httpStatus: 409,
+    });
+  }
+
+  if (params.providerRefundId && refundRow.provider_refund_id && params.providerRefundId !== refundRow.provider_refund_id) {
+    throw new DomainError({
+      code: ERROR_CODES.VERSION_CONFLICT,
+      message: 'Provider refund identifier conflicts with previously assigned refund reference.',
+      httpStatus: 409,
+    });
   }
 
   const priorConfirmedRes = await client.query<{ confirmed_paise: string }>(
@@ -737,6 +958,20 @@ async function finalizeConfirmedRefundTx(
       : 'partially_refunded';
 
   const resolvedProviderRefundId = params.providerRefundId ?? refundRow.provider_refund_id ?? null;
+  if (resolvedProviderRefundId) {
+    const conflictingOwner = await findSiblingRefundByProviderId(client, {
+      providerRefundId: resolvedProviderRefundId,
+      environment: refundRow.environment,
+      excludeRefundId: refundRow.id,
+    });
+    if (conflictingOwner) {
+      throw new DomainError({
+        code: ERROR_CODES.VERSION_CONFLICT,
+        message: `Provider refund ${resolvedProviderRefundId} is already assigned to another refund record.`,
+        httpStatus: 409,
+      });
+    }
+  }
 
   await client.query(
     `UPDATE public.refunds
@@ -1323,16 +1558,19 @@ export async function refreshUpiPaymentStatus(params: {
       };
     }
 
-    let rpRefund: RazorpayRefundResult | null = null;
-    if (refRow.provider_refund_id) {
-      rpRefund = await fetchRazorpayRefund(refRow.provider_refund_id);
-    } else if (refRow.provider_payment_id) {
-      const list = await fetchRazorpayPaymentRefunds(refRow.provider_payment_id);
-      rpRefund =
-        list.find((item) => item.notes?.refund_id === refRow.id) ??
-        list.find((item) => item.amount === Number(refRow.amount_paise) && list.length === 1) ??
-        null;
+    const correlation = await correlateProviderRefundForSync(refRow, 'manual_refresh');
+    if (correlation.outcome === 'ambiguous' || correlation.outcome === 'quarantined') {
+      return {
+        target: 'refund',
+        refundId: refRow.id,
+        status: refRow.status,
+        providerRefundId: refRow.provider_refund_id,
+        providerStatus: correlation.issueType,
+        quarantined: true,
+        message: correlation.reason,
+      };
     }
+    const rpRefund = correlation.outcome === 'resolved' ? correlation.rpRefund : null;
 
     if (!rpRefund) {
       return {
@@ -1731,28 +1969,67 @@ export async function processRazorpayWebhookRaw(params: {
       }
       let resolvedRefund: WebhookRefundRow | null = null;
 
-      if (eventType.startsWith('refund.') && (lookupRefundId || lookupPaymentId)) {
-        const refRes = await client.query<WebhookRefundRow>(
-          `SELECT r.id, r.school_id, r.payment_id, r.method, r.environment, r.amount_paise::text,
-                  r.status, r.idempotency_key, fp.provider_payment_id
-           FROM public.refunds r
-           JOIN public.fee_payments fp ON fp.id = r.payment_id AND fp.school_id = r.school_id
-           WHERE ($1::text IS NOT NULL AND r.provider_refund_id = $1)
-              OR ($2::text IS NOT NULL AND r.id::text = $2)
-              OR ($3::text IS NOT NULL AND fp.provider_payment_id = $3 AND r.amount_paise = $4 AND r.status IN ('requested', 'pending', 'uncertain'))
-           ORDER BY (r.provider_refund_id = $1) DESC NULLS LAST, r.requested_at ASC
-           LIMIT 1 FOR UPDATE OF r`,
-          [
-            lookupRefundId,
-            refundEntity?.notes?.refund_id ?? null,
-            lookupPaymentId,
-            refundEntity?.amount ?? -1,
-          ]
-        );
-        resolvedRefund = refRes.rows[0] ?? null;
+      interface WebhookRefundCandidateRow extends WebhookRefundRow {
+        provider_refund_id: string | null;
+      }
+      interface WebhookParentPaymentRow {
+        id: string;
+        school_id: string;
+        environment: RazorpayEnvironment;
+        provider_payment_id: string;
       }
 
-      const authoritativeSchoolId = resolvedAttempt?.school_id ?? resolvedRefund?.school_id ?? null;
+      const rawNoteRefundId =
+        typeof refundEntity?.notes?.refund_id === 'string' && refundEntity.notes.refund_id.trim()
+          ? refundEntity.notes.refund_id.trim()
+          : null;
+      const validNoteRefundId = rawNoteRefundId && REFUND_UUID_REGEX.test(rawNoteRefundId) ? rawNoteRefundId : null;
+      const noteRefundIdMalformed = Boolean(rawNoteRefundId && !validNoteRefundId);
+
+      let resolvedRefundCandidate: WebhookRefundCandidateRow | null = null;
+      let ambiguousRefundCandidates: WebhookRefundCandidateRow[] = [];
+      let resolvedRefundParentPayment: WebhookParentPaymentRow | null = null;
+
+      if (eventType.startsWith('refund.')) {
+        if (lookupPaymentId) {
+          const parentPayRes = await client.query<WebhookParentPaymentRow>(
+            `SELECT id, school_id, environment, provider_payment_id
+             FROM public.fee_payments
+             WHERE provider_payment_id = $1 AND environment = $2
+             LIMIT 1`,
+            [lookupPaymentId, gatewayEnv]
+          );
+          resolvedRefundParentPayment = parentPayRes.rows[0] ?? null;
+        }
+
+        if (lookupRefundId || validNoteRefundId) {
+          const refRes = await client.query<WebhookRefundCandidateRow>(
+            `SELECT r.id, r.school_id, r.payment_id, r.method, r.environment, r.amount_paise::text,
+                    r.status, r.idempotency_key, r.provider_refund_id, fp.provider_payment_id
+             FROM public.refunds r
+             JOIN public.fee_payments fp ON fp.id = r.payment_id AND fp.school_id = r.school_id
+             WHERE ($1::text IS NOT NULL AND r.provider_refund_id = $1 AND r.environment = $3)
+                OR ($2::uuid IS NOT NULL AND r.id = $2)
+             ORDER BY (r.provider_refund_id = $1) DESC NULLS LAST, r.requested_at ASC
+             FOR UPDATE OF r`,
+            [lookupRefundId, validNoteRefundId, gatewayEnv]
+          );
+          if (refRes.rows.length > 1) {
+            ambiguousRefundCandidates = refRes.rows;
+          } else {
+            resolvedRefundCandidate = refRes.rows[0] ?? null;
+            resolvedRefund = resolvedRefundCandidate;
+          }
+        }
+      }
+
+      const candidateSchoolIds = new Set(ambiguousRefundCandidates.map((c) => c.school_id));
+      const authoritativeSchoolId =
+        resolvedAttempt?.school_id ??
+        resolvedRefund?.school_id ??
+        resolvedRefundParentPayment?.school_id ??
+        (candidateSchoolIds.size === 1 ? ambiguousRefundCandidates[0]!.school_id : null) ??
+        null;
 
       const insertEvt = await client.query<{ id: string }>(
         `INSERT INTO public.payment_webhook_events (
@@ -1774,7 +2051,19 @@ export async function processRazorpayWebhookRaw(params: {
            SET processing_state = 'quarantined', error_message = $2, quarantine_reason = $2,
                details_json = $3::jsonb, processed_at = now()
            WHERE id = $1`,
-          [webhookRowId, reason, JSON.stringify({ eventType, gatewayEnv, lookupOrderId, lookupPaymentId, lookupRefundId })]
+          [
+            webhookRowId,
+            reason,
+            JSON.stringify({
+              eventType,
+              gatewayEnv,
+              lookupOrderId,
+              lookupPaymentId,
+              lookupRefundId,
+              rawNoteRefundId,
+              candidateRefundIds: ambiguousRefundCandidates.map((c) => c.id),
+            }),
+          ]
         );
         if (authoritativeSchoolId && issueType && providerPayId) {
           await upsertReconciliationAlertTx(client, {
@@ -1784,10 +2073,21 @@ export async function processRazorpayWebhookRaw(params: {
             providerOrderId: lookupOrderId,
             intentId: resolvedAttempt?.intent_id ?? null,
             refundId: resolvedRefund?.id ?? null,
-            expectedAmountPaise: resolvedAttempt ? Number(resolvedAttempt.amount_paise) : resolvedRefund ? Number(resolvedRefund.amount_paise) : null,
+            expectedAmountPaise: resolvedAttempt
+              ? Number(resolvedAttempt.amount_paise)
+              : resolvedRefund
+                ? Number(resolvedRefund.amount_paise)
+                : null,
             capturedAmountPaise: paymentEntity?.amount ?? refundEntity?.amount ?? null,
             issueType,
-            details: { eventId, eventType, reason },
+            details: {
+              eventId,
+              eventType,
+              reason,
+              providerRefundId: lookupRefundId,
+              noteRefundId: rawNoteRefundId,
+              candidateRefundIds: ambiguousRefundCandidates.map((c) => c.id),
+            },
           });
         }
         return { quarantined: true, reason, eventId };
@@ -1906,47 +2206,102 @@ export async function processRazorpayWebhookRaw(params: {
         return { processed: true, eventId, eventType };
       }
 
-      if (eventType === 'refund.processed') {
+      if (eventType === 'refund.processed' || eventType === 'refund.failed') {
         if (!refundEntity) {
-          return quarantine('Missing refund entity on refund.processed webhook.');
+          return quarantine(`Missing refund entity on ${eventType} webhook.`);
         }
-        if (!resolvedRefund) {
-          return quarantine('Unknown internal refund record for refund.processed webhook.');
+        if (ambiguousRefundCandidates.length > 1) {
+          return quarantine(
+            'Ambiguous refund webhook: provider_refund_id and notes.refund_id point to different internal refunds.',
+            'refund_ambiguous_identity',
+            refundEntity.payment_id || refundEntity.id
+          );
         }
-        if (resolvedRefund.environment !== gatewayEnv) {
-          return quarantine('Environment mismatch on refund.processed webhook.', 'env_mismatch', refundEntity.payment_id || refundEntity.id);
+        if (!resolvedRefundCandidate) {
+          return quarantine(
+            `No authoritative internal refund matched provider_refund_id or notes.refund_id on ${eventType} webhook; refusing amount-based matching.`,
+            'refund_ambiguous_identity',
+            refundEntity.payment_id || refundEntity.id
+          );
+        }
+        const alertProviderPayId =
+          resolvedRefundCandidate.provider_payment_id || refundEntity.payment_id || refundEntity.id;
+        if (noteRefundIdMalformed) {
+          return quarantine(
+            'Malformed notes.refund_id on refund webhook payload.',
+            'refund_provider_conflict',
+            alertProviderPayId
+          );
         }
         if (
-          (refundEntity.currency && refundEntity.currency !== 'INR') ||
-          Number(refundEntity.amount) !== Number(resolvedRefund.amount_paise)
+          resolvedRefundParentPayment &&
+          (resolvedRefundParentPayment.id !== resolvedRefundCandidate.payment_id ||
+            resolvedRefundParentPayment.school_id !== resolvedRefundCandidate.school_id)
         ) {
-          return quarantine('Amount or currency mismatch on refund.processed webhook.', 'amount_mismatch', refundEntity.payment_id || refundEntity.id);
+          return quarantine(
+            'Parent payment ownership mismatch on refund webhook.',
+            'refund_provider_conflict',
+            alertProviderPayId
+          );
+        }
+        if (resolvedRefundCandidate.environment !== gatewayEnv) {
+          return quarantine(
+            `Environment mismatch on ${eventType} webhook.`,
+            'env_mismatch',
+            refundEntity.payment_id || refundEntity.id
+          );
         }
 
-        await finalizeConfirmedRefundTx(client, {
-          schoolId: resolvedRefund.school_id,
-          refundId: resolvedRefund.id,
-          actorId: null,
-          actorRole: 'system_webhook',
-          providerRefundId: refundEntity.id,
-          providerStatus: 'processed',
-          providerPayload: refundEntity,
-          requestId: params.requestId,
+        const refundValidity = validateAuthoritativeProviderRefund({
+          refundId: resolvedRefundCandidate.id,
+          schoolId: resolvedRefundCandidate.school_id,
+          expectedPaymentId: resolvedRefundCandidate.provider_payment_id,
+          expectedAmountPaise: Number(resolvedRefundCandidate.amount_paise),
+          storedProviderRefundId: resolvedRefundCandidate.provider_refund_id,
+          rpRefund: refundEntity,
         });
-
-        await client.query(
-          `UPDATE public.payment_webhook_events SET processing_state = 'processed', processed_at = now() WHERE id = $1`,
-          [webhookRowId]
-        );
-        return { processed: true, eventId, eventType };
-      }
-
-      if (eventType === 'refund.failed') {
-        if (!refundEntity || !resolvedRefund) {
-          return quarantine('Unknown refund entity on refund.failed webhook.');
+        if (!refundValidity.ok) {
+          return quarantine(refundValidity.reason, refundValidity.issueType, alertProviderPayId);
         }
-        if (resolvedRefund.environment !== gatewayEnv) {
-          return quarantine('Environment mismatch on refund.failed webhook.', 'env_mismatch', refundEntity.payment_id || refundEntity.id);
+
+        const siblingOwner = await findSiblingRefundByProviderId(client, {
+          providerRefundId: refundEntity.id,
+          environment: gatewayEnv,
+          excludeRefundId: resolvedRefundCandidate.id,
+        });
+        if (siblingOwner) {
+          return quarantine(
+            `Provider refund ${refundEntity.id} is already assigned to sibling refund ${siblingOwner}.`,
+            'refund_provider_conflict',
+            alertProviderPayId
+          );
+        }
+
+        if (eventType === 'refund.processed') {
+          await finalizeConfirmedRefundTx(client, {
+            schoolId: resolvedRefundCandidate.school_id,
+            refundId: resolvedRefundCandidate.id,
+            actorId: null,
+            actorRole: 'system_webhook',
+            providerRefundId: refundEntity.id,
+            providerStatus: 'processed',
+            providerPayload: refundEntity,
+            requestId: params.requestId,
+          });
+
+          await client.query(
+            `UPDATE public.payment_webhook_events SET processing_state = 'processed', processed_at = now() WHERE id = $1`,
+            [webhookRowId]
+          );
+          return { processed: true, eventId, eventType };
+        }
+
+        if (resolvedRefundCandidate.status === 'confirmed' || resolvedRefundCandidate.status === 'reversed') {
+          return quarantine(
+            `Received refund.failed webhook after refund was already ${resolvedRefundCandidate.status}.`,
+            'refund_provider_conflict',
+            alertProviderPayId
+          );
         }
 
         await client.query(
@@ -1959,7 +2314,7 @@ export async function processRazorpayWebhookRaw(params: {
                updated_at = now()
            WHERE id = $1`,
           [
-            resolvedRefund.id,
+            resolvedRefundCandidate.id,
             refundEntity.id,
             'Razorpay webhook reported refund.failed; student fee ledger left unchanged.',
             JSON.stringify(refundEntity),
@@ -1967,24 +2322,28 @@ export async function processRazorpayWebhookRaw(params: {
         );
 
         await upsertReconciliationAlertTx(client, {
-          schoolId: resolvedRefund.school_id,
+          schoolId: resolvedRefundCandidate.school_id,
           environment: gatewayEnv,
-          providerPaymentId: resolvedRefund.provider_payment_id || refundEntity.payment_id || refundEntity.id,
-          paymentId: resolvedRefund.payment_id,
-          refundId: resolvedRefund.id,
-          expectedAmountPaise: Number(resolvedRefund.amount_paise),
+          providerPaymentId: alertProviderPayId,
+          paymentId: resolvedRefundCandidate.payment_id,
+          refundId: resolvedRefundCandidate.id,
+          expectedAmountPaise: Number(resolvedRefundCandidate.amount_paise),
           capturedAmountPaise: 0,
           issueType: 'refund_failed',
           details: { eventId, providerRefundId: refundEntity.id },
         });
 
         await completeIdempotencyKey(client, {
-          schoolId: resolvedRefund.school_id,
+          schoolId: resolvedRefundCandidate.school_id,
           scope: 'payment.refund',
-          key: resolvedRefund.idempotency_key,
+          key: resolvedRefundCandidate.idempotency_key,
           status: 'failed',
           responseStatus: 422,
-          responseBody: { refundId: resolvedRefund.id, status: 'failed', providerRefundId: refundEntity.id },
+          responseBody: {
+            refundId: resolvedRefundCandidate.id,
+            status: 'failed',
+            providerRefundId: refundEntity.id,
+          },
         });
 
         await client.query(
@@ -3147,26 +3506,45 @@ export async function listReconciliationsAndPayments(actor: AuthenticatedActor) 
   ]);
 
   const agg = upiAggRes.rows[0];
+  const grossPaise = Number(agg?.upi_gross_paise ?? 0);
+  const gatewayFeePaise = Number(agg?.upi_fee_paise ?? 0);
+  const gatewayTaxPaise = Number(agg?.upi_tax_paise ?? 0);
+  const estimatedNetBeforeRefundsPaise = Number(agg?.upi_net_paise ?? 0);
+  const refundedConfirmedPaise = Number(agg?.upi_refunded_confirmed_paise ?? 0);
+  const refundedPendingPaise = Number(agg?.upi_refunded_pending_paise ?? 0);
+  const estimatedNetAfterRefundsPaise = estimatedNetBeforeRefundsPaise - refundedConfirmedPaise;
 
   return {
     reconciliations: reconsRes.rows,
     pendingIntents: intentsRes.rows.map((i) => ({ ...i, amountPaise: Number(i.amount_paise) })),
-    recentPayments: paymentsRes.rows.map((p) => ({
-      ...p,
-      amountPaise: Number(p.amount_paise),
-      gatewayFeePaise: Number(p.gateway_fee_paise ?? 0),
-      gatewayTaxPaise: Number(p.gateway_tax_paise ?? 0),
-      netSettlementPaise: p.net_settlement_paise !== null ? Number(p.net_settlement_paise) : null,
-    })),
+    recentPayments: paymentsRes.rows.map((p) => {
+      const gwFee = Number(p.gateway_fee_paise ?? 0);
+      const estNetProceeds =
+        p.net_settlement_paise !== null
+          ? Number(p.net_settlement_paise)
+          : Number(p.amount_paise) - gwFee;
+      return {
+        ...p,
+        amountPaise: Number(p.amount_paise),
+        gatewayFeePaise: gwFee,
+        gatewayTaxPaise: Number(p.gateway_tax_paise ?? 0),
+        estimatedNetProceedsPaise: estNetProceeds,
+        netSettlementPaise: p.net_settlement_paise !== null ? Number(p.net_settlement_paise) : null,
+      };
+    }),
     refunds: refundsRes.rows.map((r) => ({ ...r, amountPaise: Number(r.amount_paise) })),
     upiSummary: {
-      grossPaise: Number(agg?.upi_gross_paise ?? 0),
-      gatewayFeePaise: Number(agg?.upi_fee_paise ?? 0),
-      gatewayTaxPaise: Number(agg?.upi_tax_paise ?? 0),
-      netSettlementPaise: Number(agg?.upi_net_paise ?? 0),
+      grossPaise,
+      gatewayFeePaise,
+      gatewayTaxPaise,
+      estimatedNetProceedsBeforeRefundsPaise: estimatedNetBeforeRefundsPaise,
+      estimatedNetProceedsAfterRefundsPaise: estimatedNetAfterRefundsPaise,
+      estimatedNetProceedsPaise: estimatedNetBeforeRefundsPaise,
+      netSettlementPaise: estimatedNetBeforeRefundsPaise,
+      isProviderBankSettlementVerified: false,
       count: Number(agg?.upi_count ?? 0),
-      refundedConfirmedPaise: Number(agg?.upi_refunded_confirmed_paise ?? 0),
-      refundedPendingPaise: Number(agg?.upi_refunded_pending_paise ?? 0),
+      refundedConfirmedPaise,
+      refundedPendingPaise,
     },
   };
 }
@@ -3440,21 +3818,12 @@ export async function reconcileStaleUpiPaymentsJob(schoolIdFilter?: string) {
     }
 
     try {
-      let rpRefund: RazorpayRefundResult | null = null;
-      if (refRow.provider_refund_id) {
-        rpRefund = await fetchRazorpayRefund(refRow.provider_refund_id);
-      } else if (refRow.provider_payment_id) {
-        const list = await fetchRazorpayPaymentRefunds(refRow.provider_payment_id);
-        rpRefund =
-          list.find((item) => item.notes?.refund_id === refRow.id) ??
-          list.find((item) => item.amount === Number(refRow.amount_paise) && list.length === 1) ??
-          null;
-      }
-
-      if (!rpRefund) {
+      const correlation = await correlateProviderRefundForSync(refRow, 'cron_reconcile');
+      if (correlation.outcome !== 'resolved') {
         uncertainSkipped++;
         continue;
       }
+      const rpRefund = correlation.rpRefund;
 
       if (rpRefund.status === 'processed') {
         await withTransaction(

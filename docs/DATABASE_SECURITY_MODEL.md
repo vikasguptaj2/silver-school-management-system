@@ -28,6 +28,7 @@ Hosted Supabase connection strings (`postgres` via `:5432` or `:6543` Supavisor)
   - Tightens `job_runs_admin_read` to require `m.revoked_at IS NULL`, `p.status = 'active'`, `p.must_change_password = false`, and `sch.status = 'active'`.
   - Tightens `teachers_read`, `teacher_allocations_read`, `guardians_read`, `student_guardians_read`, and `payment_intents_read` so temporary-password, suspended, or deactivated accounts receive zero rows over Supabase Data API.
   - Restricts `anon` SELECT on `public.media_assets` strictly to active schools and explicit public categories (`public_website`, `gallery_image`, `notice_attachment`, `event_cover`).
+- **Financial & Refund Environment Integrity (`202612140003` & `202612140004`):** Enforces `(provider_refund_id, environment)` uniqueness, deduplicated open reconciliation alerts (`uq_payment_reconciliations_open_issue`), and composite foreign-key parity `refunds_payment_env_fk` `(school_id, payment_id, environment) -> fee_payments(school_id, id, environment)`.
 - **Verified Expiring Document Delivery:** Private documents (`delivery_mode = 'authenticated'`) require `/api/v1/media/[id]/access` short-lived HMAC-signed stream URLs (`DOCUMENT_ACCESS_TTL_SECONDS = 120`, `Cache-Control: private, no-store`). See [DOCUMENT_MANAGEMENT_ARCHITECTURE.md](./DOCUMENT_MANAGEMENT_ARCHITECTURE.md).
 - **Single Compact Session Authority:** Browser sessions use one HttpOnly `sms_session` cookie (`~200` bytes) backed by `public.user_sessions`. Supabase browser JWTs (`sb-*-auth-token*`) are never persisted or accepted as fallbacks.
 

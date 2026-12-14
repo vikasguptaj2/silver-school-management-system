@@ -913,22 +913,38 @@ function executeSimSql(sqlText: string, params: unknown[] = []) {
     return { rows: r ? [{ ...r, amount_paise: String(r.amount_paise) }] : [], rowCount: r ? 1 : 0 };
   }
 
-  if (s.includes('FROM public.refunds r') && s.includes('OR ($2::text IS NOT NULL')) {
-    const [provRefId, noteRefId, provPayId, amt] = params as [string | null, string | null, string | null, number];
-    const r = db.refunds.find((x) => {
-      const p = db.feePayments.find((fp) => fp.id === x.payment_id);
-      return (
-        (provRefId && x.provider_refund_id === provRefId) ||
-        (noteRefId && x.id === noteRefId) ||
-        (provPayId && p?.provider_payment_id === provPayId && x.amount_paise === amt && ['requested', 'pending', 'uncertain'].includes(x.status))
-      );
-    });
-    if (!r) return { rows: [], rowCount: 0 };
-    const p = db.feePayments.find((fp) => fp.id === r.payment_id);
+  if (s.startsWith('SELECT id, school_id, environment, provider_payment_id FROM public.fee_payments WHERE provider_payment_id = $1')) {
+    const [provPayId, env] = params as [string, string];
+    const p = db.feePayments.find((x) => x.provider_payment_id === provPayId && x.environment === env);
     return {
-      rows: [{ ...r, amount_paise: String(r.amount_paise), provider_payment_id: p?.provider_payment_id ?? null }],
-      rowCount: 1,
+      rows: p ? [{ id: p.id, school_id: p.school_id, environment: p.environment, provider_payment_id: p.provider_payment_id }] : [],
+      rowCount: p ? 1 : 0,
     };
+  }
+
+  if (s.startsWith('SELECT id FROM public.refunds WHERE provider_refund_id = $1 AND environment = $2 AND id <> $3')) {
+    const [provRefId, env, exclId] = params as [string, string, string];
+    const r = db.refunds.find((x) => x.provider_refund_id === provRefId && x.environment === env && x.id !== exclId);
+    return { rows: r ? [{ id: r.id }] : [], rowCount: r ? 1 : 0 };
+  }
+
+  if (s.startsWith('SELECT provider_refund_id FROM public.refunds WHERE school_id = $1 AND payment_id = $2')) {
+    const [schoolId, paymentId, env, exclId] = params as [string, string, string, string];
+    const rows = db.refunds
+      .filter((x) => x.school_id === schoolId && x.payment_id === paymentId && x.environment === env && x.id !== exclId && x.provider_refund_id)
+      .map((x) => ({ provider_refund_id: x.provider_refund_id! }));
+    return { rows, rowCount: rows.length };
+  }
+
+  if (s.includes('FROM public.refunds r') && s.includes('OR ($2::uuid IS NOT NULL AND r.id = $2)')) {
+    const [provRefId, noteRefId, env] = params as [string | null, string | null, string];
+    const rows = db.refunds
+      .filter((x) => (provRefId && x.provider_refund_id === provRefId && x.environment === env) || (noteRefId && x.id === noteRefId))
+      .map((r) => {
+        const p = db.feePayments.find((fp) => fp.id === r.payment_id);
+        return { ...r, amount_paise: String(r.amount_paise), provider_payment_id: p?.provider_payment_id ?? null };
+      });
+    return { rows, rowCount: rows.length };
   }
 
   if (s.startsWith('SELECT r.id, r.school_id, r.payment_id, r.method, r.environment, r.amount_paise::text')) {
@@ -1932,9 +1948,18 @@ describe('Razorpay UPI & Cash ERP 28-Scenario Production Suite', () => {
 
     let refundBehavior: 'pending' | 'failed_wh' | 'timeout' | 'processed' = 'pending';
     let rzpRefundSeq = 0;
-    globalThis.fetch = vi.fn(async (url: RequestInfo | URL) => {
+    let lastRequestedNoteRefundId = '';
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
       const u = String(url);
       if (u.endsWith('/refund') && !u.endsWith('/refunds')) {
+        if (typeof init?.body === 'string') {
+          try {
+            const parsedBody = JSON.parse(init.body) as { notes?: { refund_id?: string } };
+            if (parsedBody.notes?.refund_id) lastRequestedNoteRefundId = parsedBody.notes.refund_id;
+          } catch {
+            // ignore
+          }
+        }
         if (refundBehavior === 'timeout') {
           throw new DOMException('Timed out', 'AbortError');
         }
@@ -1960,6 +1985,11 @@ describe('Razorpay UPI & Cash ERP 28-Scenario Production Suite', () => {
                 amount: 60_000,
                 currency: 'INR',
                 status: 'processed',
+                notes: {
+                  school_id: SCHOOL_ID,
+                  payment_id: payId,
+                  refund_id: lastRequestedNoteRefundId,
+                },
               },
             ],
           }),
@@ -2186,5 +2216,265 @@ describe('Razorpay UPI & Cash ERP 28-Scenario Production Suite', () => {
     const adminOverview = await listReconciliationsAndPayments(makeActor());
     expect(adminOverview.upiSummary).toBeDefined();
     expect(Array.isArray(adminOverview.refunds)).toBe(true);
+  });
+
+  it('Scenarios 29-32: blocks payment_id+amount refund fallback, quarantines ambiguous/conflicting refund identities, and isolates equal-value partial refunds', async () => {
+    const admin = makeActor();
+    const payId = crypto.randomUUID();
+    sim.db.feePayments.push({
+      id: payId,
+      school_id: SCHOOL_ID,
+      student_id: STUDENT_1_ID,
+      payer_profile_id: STUDENT_1_USER_ID,
+      intent_id: null,
+      method: 'upi',
+      environment: 'test',
+      amount_paise: 100_000,
+      unallocated_paise: 0,
+      status: 'posted',
+      provider_payment_id: 'pay_eq_refunds',
+      provider_order_id: 'order_eq_refunds',
+      gateway_fee_paise: 2000,
+      gateway_tax_paise: 300,
+      net_settlement_paise: 98_000,
+      utr_number: 'UTR-EQ-001',
+      upi_vpa: 'parent@upi',
+      collected_by: null,
+      collection_date: '2026-04-12',
+      posted_at: new Date(),
+      idempotency_key: 'upi:pay_eq_refunds',
+      remarks: null,
+    });
+    sim.db.paymentAllocations.push({
+      id: crypto.randomUUID(),
+      school_id: SCHOOL_ID,
+      payment_id: payId,
+      student_fee_id: FEE_1_ID,
+      amount_paise: 100_000,
+      is_reversal: false,
+      reverses_allocation_id: null,
+      posted_at: new Date(),
+    });
+    sim.db.studentFees[0]!.paid_paise = 100_000;
+    sim.db.studentFees[0]!.status = 'paid';
+
+    // Two concurrent/timed-out equal-value ₹400 refunds (provider_refund_id still null)
+    globalThis.fetch = vi.fn(async () => {
+      throw new DOMException('Timed out', 'AbortError');
+    }) as typeof fetch;
+
+    const r1 = (await refundOrReversePayment({
+      actor: admin,
+      paymentId: payId,
+      amountPaise: 40_000,
+      reason: 'Equal refund #1',
+      idempotencyKey: 'eq-ref-1',
+      requestId: 'req-eq-1',
+    })) as { refundId: string; status: string };
+    const r2 = (await refundOrReversePayment({
+      actor: admin,
+      paymentId: payId,
+      amountPaise: 40_000,
+      reason: 'Equal refund #2',
+      idempotencyKey: 'eq-ref-2',
+      requestId: 'req-eq-2',
+    })) as { refundId: string; status: string };
+    expect(r1.status).toBe('uncertain');
+    expect(r2.status).toBe('uncertain');
+
+    // 29a: Provider returns single refund WITHOUT notes.refund_id (list.length === 1 + matching amount 40_000).
+    // Manual refresh MUST refuse to guess and quarantine as refund_ambiguous_identity!
+    globalThis.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: 'rfnd_missing_notes',
+              payment_id: 'pay_eq_refunds',
+              amount: 40_000,
+              currency: 'INR',
+              status: 'processed',
+            },
+          ],
+        }),
+        { status: 200 }
+      )
+    ) as typeof fetch;
+
+    const refreshRes = await refreshUpiPaymentStatus({
+      actor: admin,
+      refundId: r1.refundId,
+      requestId: 'req-eq-refresh',
+    });
+    expect(refreshRes).toMatchObject({
+      target: 'refund',
+      refundId: r1.refundId,
+      status: 'uncertain',
+      quarantined: true,
+      providerStatus: 'refund_ambiguous_identity',
+    });
+    expect(sim.db.studentFees[0]!.paid_paise).toBe(100_000);
+    expect(sim.db.reconciliations.some((r) => r.issue_type === 'refund_ambiguous_identity')).toBe(true);
+
+    // 29b: Scheduled cron ALSO refuses to guess without authoritative notes.refund_id
+    const cronRes1 = await reconcileStaleUpiPaymentsJob(SCHOOL_ID);
+    expect(cronRes1.refundsConfirmed).toBe(0);
+    expect(cronRes1.uncertainSkipped).toBe(2);
+    expect(sim.db.studentFees[0]!.paid_paise).toBe(100_000);
+
+    // 30: Out-of-order refund.processed webhook WITHOUT notes.refund_id or matching provider_refund_id MUST quarantine cleanly (with authoritative school_id)
+    const ambigWh = signWebhook({
+      event: 'refund.processed',
+      payload: {
+        refund: {
+          entity: {
+            id: 'rfnd_unmapped_wh',
+            payment_id: 'pay_eq_refunds',
+            amount: 40_000,
+            currency: 'INR',
+            status: 'processed',
+          },
+        },
+      },
+    });
+    const whOut = await processRazorpayWebhookRaw({
+      rawBody: ambigWh.rawBody,
+      signature: ambigWh.signature,
+      eventId: 'evt_ambig_wh_1',
+      requestId: 'req-ambig-wh',
+    });
+    expect(whOut).toMatchObject({ quarantined: true });
+    expect(sim.db.webhookEvents.at(-1)?.processing_state).toBe('quarantined');
+    expect(sim.db.webhookEvents.at(-1)?.school_id).toBe(SCHOOL_ID);
+    expect(sim.db.studentFees[0]!.paid_paise).toBe(100_000);
+
+    // 31: Authoritative notes.refund_id confirms ONLY r2 cleanly; then conflicting provider_refund_id claiming r1 is rejected!
+    const validR2Wh = signWebhook({
+      event: 'refund.processed',
+      payload: {
+        refund: {
+          entity: {
+            id: 'rfnd_authoritative_r2',
+            payment_id: 'pay_eq_refunds',
+            amount: 40_000,
+            currency: 'INR',
+            status: 'processed',
+            notes: { refund_id: r2.refundId, school_id: SCHOOL_ID },
+          },
+        },
+      },
+    });
+    const r2Processed = await processRazorpayWebhookRaw({
+      rawBody: validR2Wh.rawBody,
+      signature: validR2Wh.signature,
+      eventId: 'evt_auth_r2',
+      requestId: 'req-auth-r2',
+    });
+    expect(r2Processed).toMatchObject({ processed: true });
+    expect(sim.db.refunds.find((r) => r.id === r2.refundId)?.status).toBe('confirmed');
+    expect(sim.db.refunds.find((r) => r.id === r1.refundId)?.status).toBe('uncertain');
+    expect(sim.db.studentFees[0]!.paid_paise).toBe(60_000);
+
+    // Conflicting webhook re-using rfnd_authoritative_r2 while claiming notes.refund_id = r1.refundId MUST quarantine!
+    const conflictWh = signWebhook({
+      event: 'refund.processed',
+      payload: {
+        refund: {
+          entity: {
+            id: 'rfnd_authoritative_r2',
+            payment_id: 'pay_eq_refunds',
+            amount: 40_000,
+            currency: 'INR',
+            status: 'processed',
+            notes: { refund_id: r1.refundId, school_id: SCHOOL_ID },
+          },
+        },
+      },
+    });
+    const conflictOut = await processRazorpayWebhookRaw({
+      rawBody: conflictWh.rawBody,
+      signature: conflictWh.signature,
+      eventId: 'evt_conflict_r1_r2',
+      requestId: 'req-conflict',
+    });
+    expect(conflictOut).toMatchObject({ quarantined: true });
+    expect(sim.db.refunds.find((r) => r.id === r1.refundId)?.status).toBe('uncertain');
+    expect(sim.db.studentFees[0]!.paid_paise).toBe(60_000);
+
+    // 32: Malformed notes.refund_id webhook also quarantines safely without crashing ::uuid
+    const malformedWh = signWebhook({
+      event: 'refund.processed',
+      payload: {
+        refund: {
+          entity: {
+            id: 'rfnd_authoritative_r2',
+            payment_id: 'pay_eq_refunds',
+            amount: 40_000,
+            currency: 'INR',
+            status: 'processed',
+            notes: { refund_id: 'not-a-valid-uuid' },
+          },
+        },
+      },
+    });
+    const malformedOut = await processRazorpayWebhookRaw({
+      rawBody: malformedWh.rawBody,
+      signature: malformedWh.signature,
+      eventId: 'evt_malformed_note',
+      requestId: 'req-malformed',
+    });
+    expect(malformedOut).toMatchObject({ quarantined: true });
+
+    // Cron now confirms r1 cleanly once Razorpay returns authoritative notes.refund_id = r1.refundId (and ignores owned rfnd_authoritative_r2!)
+    globalThis.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: 'rfnd_authoritative_r2',
+              payment_id: 'pay_eq_refunds',
+              amount: 40_000,
+              currency: 'INR',
+              status: 'processed',
+              notes: { refund_id: r2.refundId },
+            },
+            {
+              id: 'rfnd_authoritative_r1',
+              payment_id: 'pay_eq_refunds',
+              amount: 40_000,
+              currency: 'INR',
+              status: 'processed',
+              notes: { refund_id: r1.refundId, school_id: SCHOOL_ID },
+            },
+          ],
+        }),
+        { status: 200 }
+      )
+    ) as typeof fetch;
+
+    const cronRes2 = await reconcileStaleUpiPaymentsJob(SCHOOL_ID);
+    expect(cronRes2.refundsConfirmed).toBe(1);
+    expect(sim.db.refunds.find((r) => r.id === r1.refundId)?.status).toBe('confirmed');
+    expect(sim.db.refunds.find((r) => r.id === r1.refundId)?.provider_refund_id).toBe('rfnd_authoritative_r1');
+    expect(sim.db.studentFees[0]!.paid_paise).toBe(20_000);
+    expect(sim.db.feePayments.find((p) => p.id === payId)?.status).toBe('partially_refunded');
+
+    // Teacher actor cannot trigger refunds or reconciliation actions
+    const teacher = makeActor({
+      activeRole: 'teacher',
+      availableRoles: ['teacher'],
+      permissions: new Set(['attendance.mark', 'academics.read']),
+      teacherId: crypto.randomUUID(),
+    });
+    await expect(
+      refundOrReversePayment({
+        actor: teacher,
+        paymentId: payId,
+        amountPaise: 10_000,
+        reason: 'Unauthorized teacher attempt',
+        idempotencyKey: 'teacher-ref-block',
+        requestId: 'req-teach-ref',
+      })
+    ).rejects.toMatchObject({ httpStatus: 403 });
   });
 });

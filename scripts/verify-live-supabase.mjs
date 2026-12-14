@@ -297,7 +297,136 @@ async function main() {
       }
     }
 
-    console.log('\n6. Core Record Counts & Account Provisioning Coverage (Read-Only):');
+    console.log('\n6. Migration 010/011 Financial & Constraint Compatibility Audit (Read-Only):');
+    const [
+      envDistRes,
+      dupProviderPayRes,
+      dupProviderRefundRes,
+      dupOrderRes,
+      refundEnvMismatchRes,
+      checksRes,
+      fkRes,
+    ] = await Promise.all([
+      client.query(
+        `SELECT 'fee_payments' AS tbl, environment, status, count(*)::int AS cnt
+         FROM public.fee_payments
+         GROUP BY environment, status
+         UNION ALL
+         SELECT 'payment_intents', environment, status, count(*)::int
+         FROM public.payment_intents
+         GROUP BY environment, status
+         UNION ALL
+         SELECT 'refunds', environment, status, count(*)::int
+         FROM public.refunds
+         GROUP BY environment, status
+         UNION ALL
+         SELECT 'payment_reconciliations', environment, state, count(*)::int
+         FROM public.payment_reconciliations
+         GROUP BY environment, state
+         ORDER BY 1, 2, 3`
+      ),
+      client.query(
+        `SELECT provider_payment_id, environment, count(*)::int AS cnt
+         FROM public.fee_payments
+         WHERE provider_payment_id IS NOT NULL
+         GROUP BY provider_payment_id, environment
+         HAVING count(*) > 1`
+      ),
+      client.query(
+        `SELECT provider_refund_id, environment, count(*)::int AS cnt
+         FROM public.refunds
+         WHERE provider_refund_id IS NOT NULL
+         GROUP BY provider_refund_id, environment
+         HAVING count(*) > 1`
+      ),
+      client.query(
+        `SELECT provider_order_id, count(*)::int AS cnt
+         FROM public.payment_attempts
+         GROUP BY provider_order_id
+         HAVING count(*) > 1`
+      ),
+      client.query(
+        `SELECT count(*)::int AS mismatch_cnt
+         FROM public.refunds r
+         JOIN public.fee_payments fp ON fp.id = r.payment_id AND fp.school_id = r.school_id
+         WHERE r.environment IS DISTINCT FROM fp.environment`
+      ),
+      client.query(
+        `SELECT c.conrelid::regclass::text AS table_name,
+                c.conname AS constraint_name,
+                pg_get_constraintdef(c.oid) AS definition
+         FROM pg_constraint c
+         WHERE c.connamespace = 'public'::regnamespace
+           AND c.contype = 'c'
+           AND c.conrelid::regclass::text IN ('fee_payments', 'payment_intents', 'refunds', 'student_fees', 'payment_reconciliations')
+         ORDER BY 1, 2`
+      ),
+      client.query(
+        `SELECT count(*)::int AS fk_cnt
+         FROM pg_constraint
+         WHERE conrelid = 'public.refunds'::regclass
+           AND conname = 'refunds_payment_env_fk'`
+      ),
+    ]);
+
+    for (const row of envDistRes.rows) {
+      console.log(`   [${row.tbl}] env=${row.environment} state=${row.status}: ${row.cnt}`);
+    }
+    if (dupProviderPayRes.rows.length > 0) {
+      certificationFailures.push(
+        `Duplicate fee_payments (provider_payment_id, environment): ${dupProviderPayRes.rows.map((r) => `${r.provider_payment_id}/${r.environment}(${r.cnt})`).join(', ')}`
+      );
+    }
+    if (dupProviderRefundRes.rows.length > 0) {
+      certificationFailures.push(
+        `Duplicate refunds (provider_refund_id, environment): ${dupProviderRefundRes.rows.map((r) => `${r.provider_refund_id}/${r.environment}(${r.cnt})`).join(', ')}`
+      );
+    }
+    if (dupOrderRes.rows.length > 0) {
+      certificationFailures.push(
+        `Duplicate payment_attempts provider_order_id: ${dupOrderRes.rows.map((r) => `${r.provider_order_id}(${r.cnt})`).join(', ')}`
+      );
+    }
+    const envMismatchCnt = Number(refundEnvMismatchRes.rows[0]?.mismatch_cnt ?? 0);
+    console.log(`   Refund-vs-Payment environment mismatches : ${envMismatchCnt}`);
+    if (envMismatchCnt > 0) {
+      certificationFailures.push(
+        `Found ${envMismatchCnt} refund(s) whose environment disagrees with parent fee_payments.environment.`
+      );
+    }
+
+    const requiredCheckPatterns = [
+      { table: 'fee_payments', pattern: /\bamount_paise\b/i, label: 'fee_payments.amount_paise CHECK' },
+      { table: 'fee_payments', pattern: /\bcurrency\b/i, label: 'fee_payments.currency CHECK' },
+      { table: 'fee_payments', pattern: /\bmethod\b/i, label: 'fee_payments.method CHECK' },
+      { table: 'fee_payments', pattern: /\bstatus\b/i, label: 'fee_payments.status CHECK' },
+      { table: 'refunds', pattern: /\bamount_paise\b/i, label: 'refunds.amount_paise CHECK' },
+      { table: 'refunds', pattern: /\bmethod\b/i, label: 'refunds.method CHECK' },
+      { table: 'refunds', pattern: /\bstatus\b/i, label: 'refunds.status CHECK' },
+      { table: 'refunds', pattern: /\benvironment\b/i, label: 'refunds.environment CHECK' },
+      { table: 'payment_intents', pattern: /\bamount_paise\b/i, label: 'payment_intents.amount_paise CHECK' },
+      { table: 'payment_intents', pattern: /\bstatus\b/i, label: 'payment_intents.status CHECK' },
+      { table: 'student_fees', pattern: /discount_paise/i, label: 'student_fees balance CHECK' },
+    ];
+    for (const req of requiredCheckPatterns) {
+      const ok = checksRes.rows.some(
+        (r) =>
+          String(r.table_name).replace(/^public\./, '') === req.table &&
+          req.pattern.test(String(r.definition))
+      );
+      if (!ok) {
+        certificationFailures.push(`Missing required financial invariant constraint: ${req.label}`);
+      }
+    }
+    const hasRefundEnvFk = Number(fkRes.rows[0]?.fk_cnt ?? 0) > 0;
+    console.log(`   refunds_payment_env_fk constraint present: ${hasRefundEnvFk ? 'YES' : 'NO'}`);
+    if (!hasRefundEnvFk) {
+      certificationFailures.push(
+        'Missing composite foreign key refunds_payment_env_fk (apply Migration 011).'
+      );
+    }
+
+    console.log('\n7. Core Record Counts & Account Provisioning Coverage (Read-Only):');
     const countsRes = await client.query(
       `SELECT 'schools' AS entity, count(*)::int AS cnt FROM public.schools
        UNION ALL SELECT 'profiles', count(*)::int FROM public.profiles

@@ -838,33 +838,66 @@ describe('Three Login Options Role Validation, Temp Credentials & Razorpay Defer
     expect(isOnlinePaymentActivated()).toBe(false);
   });
 
-  it('verifies Migration 010 Razorpay hardening invariants and Merchant/Runbook deliverables', () => {
+  it('verifies Migration 010/011 Razorpay hardening invariants, CSV proceeds labels, and Merchant/Runbook deliverables', () => {
     const repoRootDir = path.resolve(process.cwd(), '..', '..');
-    const migPath = path.join(
+    const mig10Path = path.join(
       repoRootDir,
       'supabase',
       'migrations',
       '202612140003_sms2_razorpay_production_hardening.sql'
+    );
+    const mig11Path = path.join(
+      repoRootDir,
+      'supabase',
+      'migrations',
+      '202612140004_sms2_refund_env_and_audit_integrity.sql'
     );
     const runbookPath = path.join(
       repoRootDir,
       'docs',
       'PAYMENT_STATE_MACHINE_AND_RAZORPAY_RUNBOOK.md'
     );
+    const prodDocPath = path.join(repoRootDir, 'docs', 'PRODUCTION_DEPLOYMENT.md');
 
-    const migSql = fs.readFileSync(migPath, 'utf8');
-    expect(migSql).toContain("status IN ('requested', 'pending', 'confirmed', 'failed', 'reversed', 'uncertain')");
-    expect(migSql).toContain('gateway_fee_paise');
-    expect(migSql).toContain('gateway_tax_paise');
-    expect(migSql).toContain('net_settlement_paise');
-    expect(migSql).toContain('uq_refunds_provider_refund_env');
-    expect(migSql).toContain('uq_payment_reconciliations_open_issue');
+    const mig10Sql = fs.readFileSync(mig10Path, 'utf8');
+    expect(mig10Sql).toContain("status IN ('requested', 'pending', 'confirmed', 'failed', 'reversed', 'uncertain')");
+    expect(mig10Sql).toContain('gateway_fee_paise');
+    expect(mig10Sql).toContain('gateway_tax_paise');
+    expect(mig10Sql).toContain('net_settlement_paise');
+    expect(mig10Sql).toContain('uq_refunds_provider_refund_env');
+    expect(mig10Sql).toContain('uq_payment_reconciliations_open_issue');
+
+    const mig11Sql = fs.readFileSync(mig11Path, 'utf8');
+    expect(mig11Sql).toContain('fee_payments_school_id_env_unique');
+    expect(mig11Sql).toContain('refunds_payment_env_fk');
 
     const runbook = fs.readFileSync(runbookPath, 'utf8');
+    expect(runbook).toContain('/api/webhooks/razorpay');
     expect(runbook).toContain('payment.captured');
     expect(runbook).toContain('order.paid');
     expect(runbook).toContain('payment.failed');
     expect(runbook).toContain('refund.processed');
     expect(runbook).toContain('refund.failed');
+    expect(runbook).toContain('5 seconds');
+    expect(runbook).toContain('24–48 hour overlap');
+    expect(runbook).toContain('RAZORPAY_PREVIOUS_WEBHOOK_SECRET');
+    expect(runbook).toContain('Estimated Net Proceeds');
+
+    const prodDoc = fs.readFileSync(prodDocPath, 'utf8');
+    expect(prodDoc).toContain('order.paid');
+    expect(prodDoc).toContain('refund.failed');
+    expect(prodDoc).toContain('202612140004_sms2_refund_env_and_audit_integrity.sql');
+
+    // CSV columns must label calculated proceeds clearly and never present them as settled bank payouts
+    const colLabels = REPORT_DEFINITIONS.fees_collection.columns.map((c) => c.label);
+    expect(colLabels).toContain('Estimated Net Proceeds (INR)');
+    expect(colLabels).toContain('Confirmed Refunds (INR)');
+    expect(colLabels).toContain('Pending Refunds (INR)');
+    expect(colLabels).not.toContain('Net Settlement (INR)');
+
+    // Previous academic-year billing periods (e.g. '2025-26') remain valid alongside active periods
+    const prevNorm = normalizePeriodKeyForSession('2025–26', 'April');
+    expect(prevNorm.periodKey).toBe('2025-04');
+    expect(isStructureCompatibleWithPeriod('monthly', prevNorm.periodKey)).toBe(true);
   });
 });

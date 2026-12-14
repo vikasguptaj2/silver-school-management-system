@@ -59,7 +59,7 @@ pnpm dlx supabase migration list --db-url $dbUrl
 pnpm dlx supabase db push --db-url $dbUrl
 ```
 
-Apply all **nine canonical migration files in exact order** (`supabase/migrations/...`, never `local_postgres_init.sql`):
+Apply all **eleven canonical migration files in exact order** (`supabase/migrations/...`, never `local_postgres_init.sql`):
 1. `202612080001_sms2_core_schema.sql`
 2. `202612080002_sms2_finance_media_ops.sql`
 3. `202612080003_sms2_rls_and_functions.sql`
@@ -69,6 +69,8 @@ Apply all **nine canonical migration files in exact order** (`supabase/migration
 7. `202612130001_sms2_document_management.sql`
 8. `202612140001_sms2_data_api_lockdown.sql`
 9. `202612140002_sms2_security_boundary_audit.sql`
+10. `202612140003_sms2_razorpay_production_hardening.sql`
+11. `202612140004_sms2_refund_env_and_audit_integrity.sql`
 
 Verify live connectivity, migration sync, TLS verification, Data API privilege lockdown, and RLS coverage:
 
