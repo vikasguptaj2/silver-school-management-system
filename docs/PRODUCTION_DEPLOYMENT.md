@@ -83,12 +83,14 @@ node scripts/verify-live-supabase.mjs
    - **Package Manager (`pnpm@11.24.0`):** Because `pnpm-lock.yaml` uses `lockfileVersion: '9.0'` with pnpm 11 `packageManagerDependencies` and `allowBuilds`, set **`ENABLE_EXPERIMENTAL_COREPACK=1`** in Vercel Environment Variables and select **Node.js Version: `22.x`** in Vercel Project Settings -> Build & Deployment.
    - Set **every** required server variable in Vercel -> Project -> Settings -> Environment Variables (never commit `.env*` files):
      - `ENABLE_EXPERIMENTAL_COREPACK=1` (ensures Vercel uses `pnpm@11.24.0` from `packageManager`)
-     - `APP_ENV` (`staging` / `demo` / `production`), `NEXT_PUBLIC_APP_URL` (exact deployed HTTPS origin, required for CSRF origin checks and secure cookies)
-     - `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `DATABASE_URL` (Supabase Transaction Pooler `:6543`), `DATABASE_SSL_MODE=verify-full`
+     - `APP_ENV` (`staging` for the current isolated hosted demonstration, or `production` for commercial go-live), `NEXT_PUBLIC_APP_URL` (exact deployed HTTPS origin, required for CSRF origin checks and secure cookies)
+     - `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `DATABASE_URL` (Supabase Transaction Pooler `:6543` — **authoritative**: Vercel's native Supabase integration variables `POSTGRES_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` do not replace `DATABASE_URL` or `SUPABASE_SECRET_KEY`), `DATABASE_SSL_MODE=verify-full`
+     - Check redacted variable parity anytime via `node scripts/verify-env-redacted.mjs`.
      - `DATABASE_SSL_CA`: Paste the **full PEM content** of `prod-ca-2021.crt` (starting with `-----BEGIN CERTIFICATE-----`) directly in Vercel; do **not** put Windows-specific file paths in Vercel environment variables.
      - `CLOUDINARY_CLOUD_NAME`, `NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`, `CLOUDINARY_UPLOAD_FOLDER`, `CLOUDINARY_FOLDER_MODE`
      - `AUTH_COOKIE_SECRET` (>= 32 random chars), `CRON_SECRET` (>= 32 random chars, never `NEXT_PUBLIC_*`)
-     - `ENABLE_MEDIA_ORPHAN_CLEANUP=false`, `ENABLE_ONLINE_PAYMENT=false` (deferred Razorpay; cash billing remains active)
+     - `ENABLE_MEDIA_ORPHAN_CLEANUP=false`, `ENABLE_ONLINE_PAYMENT=false` (cash-only default; enable `true` only after completing [PAYMENT_STATE_MACHINE_AND_RAZORPAY_RUNBOOK.md](./PAYMENT_STATE_MACHINE_AND_RAZORPAY_RUNBOOK.md) checklist)
+     - Commercial Razorpay UPI activation in `production` requires `APP_ENV=production`, `DEMO_MODE=false`, `NEXT_PUBLIC_DEMO_MODE=false`, live `NEXT_PUBLIC_RAZORPAY_KEY_ID=rzp_live_*`, live `RAZORPAY_KEY_SECRET`, and `RAZORPAY_WEBHOOK_SECRET` configured for events `payment.captured`, `order.paid`, `payment.failed`, `refund.processed`, `refund.failed`.
 2. **Vercel Hobby vs Pro Cron Schedule (`apps/web/vercel.json`)**:
    - Vercel Hobby enforces **once-daily maximum frequency** per cron job. `apps/web/vercel.json` is configured with daily expressions:
      - `/api/cron/outbox` -> `0 20 * * *` (daily at 20:00 UTC / 01:30 AM IST; processes bounded outbox batches up to 200 items within an 8.5s serverless budget and runs orphan media inspection in dry-run mode when `ENABLE_MEDIA_ORPHAN_CLEANUP=false`)
@@ -120,7 +122,17 @@ Before production launch or major annual upgrades, rehearse backup restoration i
 1. **Snapshot / Backup Export:** Confirm automated daily backups + PITR are active in Supabase Dashboard -> Database -> Backups, and export a manual logical verification backup (`pg_dump --format=custom --no-owner --no-acl --file=backup_staging.dump "$SOURCE_DB_URL"`).
 2. **Isolated Target Restore:** Create an empty disposable database (isolated local Postgres container or temporary staging Supabase project) with SSL configured, and restore (`pg_restore --no-owner --no-acl --dbname="$RECOVERY_DB_URL" backup_staging.dump`).
 3. **Verify Integrity & Row Parity:** Run migration/security checks and row-count queries against `$RECOVERY_DB_URL`:
-   - Confirm `supabase_migrations.schema_migrations` lists all 9 canonical versions (`202612080001` through `202612140002`).
+   - Confirm `supabase_migrations.schema_migrations` lists all 10 canonical versions (`202612080001` through `202612140003`).
    - Confirm all `public` tables have `relrowsecurity = true` (`verify-live-supabase.mjs` / `verify-local-db.mjs`).
    - Spot-check record parity across `schools`, `academic_sessions`, `students`, `student_enrollments`, `fee_payments`, `receipts`, `report_cards`, `media_assets`, and verify sample private document stream tokens and official fee receipt rendering against an isolated app instance pointed at `$RECOVERY_DB_URL`.
 4. **Tear Down Disposal Target:** Drop or delete the disposable recovery instance after recording the rehearsal date, duration, RTO/RPO, and verifier output in release notes.
+
+---
+
+## 8. Commercial Razorpay UPI Go-Live Reference
+
+Refer to [PAYMENT_STATE_MACHINE_AND_RAZORPAY_RUNBOOK.md](./PAYMENT_STATE_MACHINE_AND_RAZORPAY_RUNBOOK.md) and [DATABASE_SECURITY_MODEL.md](./DATABASE_SECURITY_MODEL.md) for:
+- Payment/Refund state machines & async `refund.processed` / `refund.failed` handling
+- Public website merchant compliance URLs (`/privacy`, `/terms`, `/refund-policy`, `/about`, `/contact`)
+- Webhook configuration, secret rotation (`RAZORPAY_PREVIOUS_WEBHOOK_SECRET`), and Test Mode verification script (`scripts/verify-razorpay-testmode.mjs`)
+- Staging `NOBYPASSRLS` (`sms_app_runtime`) database user transition steps prior to production cutover

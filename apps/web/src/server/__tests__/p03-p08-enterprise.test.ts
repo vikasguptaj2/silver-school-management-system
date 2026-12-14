@@ -16,6 +16,13 @@ const mockState = vi.hoisted(() => ({
   paymentAmountPaise: 100000,
   alreadyRefundedPaise: 60000,
   paymentStatus: 'partially_refunded',
+  lastRefund: null as {
+    id: string;
+    paymentId: string;
+    amountPaise: number;
+    reason: string;
+    idempotencyKey: string;
+  } | null,
   allocationRows: [
     { id: 'alloc-1', student_fee_id: 'sf-1', reversible_paise: '40000' },
   ] as Array<{ id: string; student_fee_id: string; reversible_paise: string }>,
@@ -114,6 +121,7 @@ vi.mock('../db/pool', async (importOriginal) => {
           {
             id: String(params[0]),
             method: 'cash',
+            environment: 'test',
             amount_paise: String(mockState.paymentAmountPaise),
             status: mockState.paymentStatus,
             provider_payment_id: null,
@@ -128,7 +136,41 @@ vi.mock('../db/pool', async (importOriginal) => {
         rowCount: 1,
       };
     }
+    if (text.includes('FROM public.refunds') && text.includes('confirmed_paise')) {
+      return {
+        rows: [{ confirmed_paise: String(mockState.alreadyRefundedPaise) }],
+        rowCount: 1,
+      };
+    }
+    if (text.includes('FROM public.refunds') && text.includes('FOR UPDATE')) {
+      const ref = mockState.lastRefund;
+      return {
+        rows: ref
+          ? [
+              {
+                id: ref.id,
+                payment_id: ref.paymentId,
+                method: 'cash',
+                environment: 'test',
+                amount_paise: String(ref.amountPaise),
+                reason: ref.reason,
+                status: 'requested',
+                idempotency_key: ref.idempotencyKey,
+                provider_refund_id: null,
+              },
+            ]
+          : [],
+        rowCount: ref ? 1 : 0,
+      };
+    }
     if (text.includes('INSERT INTO public.refunds')) {
+      mockState.lastRefund = {
+        id: 'ref-1',
+        paymentId: String(params[1]),
+        amountPaise: Number(params[4]),
+        reason: String(params[5]),
+        idempotencyKey: String(params[7]),
+      };
       return { rows: [{ id: 'ref-1' }], rowCount: 1 };
     }
     if (text.includes('FROM public.payment_allocations') && text.includes('is_reversal = false')) {
@@ -195,6 +237,7 @@ describe('P03–P08 Enterprise Controls (Timetable, Homework, Finance Refunds, C
     mockState.paymentAmountPaise = 100000;
     mockState.alreadyRefundedPaise = 60000;
     mockState.paymentStatus = 'partially_refunded';
+    mockState.lastRefund = null;
     mockState.allocationRows = [{ id: 'alloc-1', student_fee_id: 'sf-1', reversible_paise: '40000' }];
     mockState.feeStatementRows = [];
     mockState.attachmentStatus = 'verified';

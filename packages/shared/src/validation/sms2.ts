@@ -179,6 +179,28 @@ export const upiPaymentVerifySchema = z.object({
   razorpaySignature: z.string().trim().min(16).max(256),
 });
 
+export const upiStatusRefreshSchema = z
+  .object({
+    intentId: uuidSchema.optional(),
+    paymentId: uuidSchema.optional(),
+    refundId: uuidSchema.optional(),
+    razorpayOrderId: z.string().trim().min(5).max(128).optional(),
+    razorpayPaymentId: z.string().trim().min(5).max(128).optional(),
+  })
+  .refine(
+    (val) =>
+      Boolean(
+        val.intentId ||
+          val.paymentId ||
+          val.refundId ||
+          val.razorpayOrderId ||
+          val.razorpayPaymentId
+      ),
+    {
+      message: 'At least one payment, intent, refund, or Razorpay reference is required.',
+    }
+  );
+
 export const refundCreateSchema = z.object({
   paymentId: uuidSchema,
   amountPaise: positivePaiseSchema,

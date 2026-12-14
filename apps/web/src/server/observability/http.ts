@@ -93,8 +93,24 @@ export function enforceSameOriginCsrf(req: NextRequest): void {
     allowedOrigins.add(`http://${host}`);
     allowedOrigins.add(`https://${host}`);
   }
+  const forwardedHost = req.headers.get('x-forwarded-host')?.split(',')[0]?.trim();
+  if (forwardedHost && /^[a-zA-Z0-9.-]+(?::\d+)?$/.test(forwardedHost)) {
+    allowedOrigins.add(`http://${forwardedHost}`);
+    allowedOrigins.add(`https://${forwardedHost}`);
+  }
 
-  const candidateOrigin = origin || (referer ? new URL(referer).origin : null);
+  let candidateOrigin: string | null = origin;
+  if (!candidateOrigin && referer) {
+    try {
+      candidateOrigin = new URL(referer).origin;
+    } catch {
+      throw new DomainError({
+        code: ERROR_CODES.ACCESS_DENIED,
+        message: 'Origin verification failed.',
+        httpStatus: 403,
+      });
+    }
+  }
   if (candidateOrigin && !allowedOrigins.has(candidateOrigin)) {
     throw new DomainError({
       code: ERROR_CODES.ACCESS_DENIED,

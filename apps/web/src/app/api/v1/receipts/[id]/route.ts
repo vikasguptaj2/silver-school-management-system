@@ -41,10 +41,17 @@ export async function GET(
           student_id: string;
           amount_paise: string | number;
           method: string;
+          environment: string;
           status: string;
           collection_date: string;
           remarks: string | null;
           provider_payment_id: string | null;
+          provider_order_id: string | null;
+          utr_number: string | null;
+          upi_vpa: string | null;
+          gateway_fee_paise: string | number | null;
+          gateway_tax_paise: string | number | null;
+          net_settlement_paise: string | number | null;
           admission_number: string;
           first_name: string;
           last_name: string;
@@ -62,10 +69,17 @@ export async function GET(
                   fp.student_id,
                   fp.amount_paise,
                   fp.method,
+                  fp.environment,
                   fp.status,
                   fp.collection_date::text,
                   fp.remarks,
                   fp.provider_payment_id,
+                  fp.provider_order_id,
+                  fp.utr_number,
+                  fp.upi_vpa,
+                  fp.gateway_fee_paise,
+                  fp.gateway_tax_paise,
+                  fp.net_settlement_paise,
                   st.admission_number,
                   st.first_name,
                   st.last_name,
@@ -104,13 +118,13 @@ export async function GET(
           month_label: string | null;
         }>(
           `SELECT pa.student_fee_id,
-                  pa.allocated_paise,
+                  pa.amount_paise AS allocated_paise,
                   sf.description_snapshot,
                   sf.period_key,
                   sf.month_label
            FROM public.payment_allocations pa
            JOIN public.student_fees sf ON sf.id = pa.student_fee_id AND sf.school_id = pa.school_id
-           WHERE pa.school_id = $1 AND pa.payment_id = $2
+           WHERE pa.school_id = $1 AND pa.payment_id = $2 AND pa.is_reversal = false
            ORDER BY sf.due_date ASC`,
           [actor.schoolId, found.payment_id]
         );
@@ -127,10 +141,17 @@ export async function GET(
         paymentId: row.payment_id,
         paymentStatus: row.status,
         method: row.method,
+        environment: row.environment,
         collectionDate: row.collection_date,
         amountPaise: Number(row.amount_paise || 0),
         remarks: row.remarks,
         razorpayPaymentId: row.provider_payment_id,
+        razorpayOrderId: row.provider_order_id,
+        utrNumber: row.utr_number,
+        upiVpa: row.upi_vpa,
+        gatewayFeePaise: Number(row.gateway_fee_paise || 0),
+        gatewayTaxPaise: Number(row.gateway_tax_paise || 0),
+        netSettlementPaise: row.net_settlement_paise !== null ? Number(row.net_settlement_paise) : null,
         school: {
           name: row.school_name,
           code: row.school_code,

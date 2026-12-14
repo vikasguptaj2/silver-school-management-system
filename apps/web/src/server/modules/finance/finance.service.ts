@@ -23,16 +23,99 @@ import {
   writeAuditLog,
 } from '../../db/pool';
 import {
+  RazorpayProviderError,
+  type RazorpayEnvironment,
+  type RazorpayPaymentFetchResult,
+  type RazorpayRefundResult,
   createRazorpayOrder,
   createRazorpayRefund,
+  fetchRazorpayOrder,
+  fetchRazorpayOrderByReceipt,
   fetchRazorpayOrderPayments,
   fetchRazorpayPayment,
+  fetchRazorpayPaymentRefunds,
+  fetchRazorpayRefund,
+  getActiveRazorpayEnvironment,
   verifyRazorpayCheckoutSignature,
   verifyRazorpayWebhookSignature,
 } from '../../integrations/razorpay';
 import { DomainError } from '../../observability/http';
 import { getSchoolLocalDateIso } from '../../utils/school-date';
 import { resolveSessionYearCode } from '../academics/session-year';
+
+function extractUpiSettlementMetrics(p: Partial<RazorpayPaymentFetchResult>) {
+  const gatewayFeePaise = typeof p.fee === 'number' && Number.isInteger(p.fee) && p.fee >= 0 ? p.fee : 0;
+  const gatewayTaxPaise = typeof p.tax === 'number' && Number.isInteger(p.tax) && p.tax >= 0 ? p.tax : 0;
+  const netSettlementPaise =
+    typeof p.fee === 'number' && typeof p.amount === 'number' && Number.isInteger(p.amount)
+      ? Math.max(0, p.amount - gatewayFeePaise)
+      : null;
+  const acq = p.acquirer_data ?? {};
+  const rawRrn =
+    typeof acq.rrn === 'string' && acq.rrn.trim()
+      ? acq.rrn.trim()
+      : typeof acq.upi_transaction_id === 'string' && acq.upi_transaction_id.trim()
+        ? acq.upi_transaction_id.trim()
+        : null;
+  const upiVpa = typeof p.vpa === 'string' && p.vpa.trim() ? p.vpa.trim() : null;
+  return { gatewayFeePaise, gatewayTaxPaise, netSettlementPaise, utrNumber: rawRrn, upiVpa };
+}
+
+async function upsertReconciliationAlertTx(
+  client: PoolClient,
+  params: {
+    schoolId: string;
+    environment: RazorpayEnvironment;
+    providerPaymentId: string;
+    providerOrderId?: string | null;
+    paymentId?: string | null;
+    intentId?: string | null;
+    refundId?: string | null;
+    expectedAmountPaise?: number | null;
+    capturedAmountPaise?: number | null;
+    gatewayFeePaise?: number;
+    gatewayTaxPaise?: number;
+    netSettlementPaise?: number | null;
+    issueType: string;
+    details?: Record<string, unknown>;
+  }
+): Promise<void> {
+  await client.query(
+    `INSERT INTO public.payment_reconciliations (
+       school_id, environment, provider_payment_id, provider_order_id, payment_id, intent_id, refund_id,
+       expected_amount_paise, captured_amount_paise, gateway_fee_paise, gateway_tax_paise, net_settlement_paise,
+       issue_type, state, details_json
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE($12, 0), $13, 'open', $14::jsonb)
+     ON CONFLICT (school_id, environment, provider_payment_id, issue_type) WHERE state = 'open'
+     DO UPDATE SET
+       provider_order_id = COALESCE(EXCLUDED.provider_order_id, public.payment_reconciliations.provider_order_id),
+       payment_id = COALESCE(EXCLUDED.payment_id, public.payment_reconciliations.payment_id),
+       intent_id = COALESCE(EXCLUDED.intent_id, public.payment_reconciliations.intent_id),
+       refund_id = COALESCE(EXCLUDED.refund_id, public.payment_reconciliations.refund_id),
+       expected_amount_paise = COALESCE(EXCLUDED.expected_amount_paise, public.payment_reconciliations.expected_amount_paise),
+       captured_amount_paise = COALESCE(EXCLUDED.captured_amount_paise, public.payment_reconciliations.captured_amount_paise),
+       gateway_fee_paise = GREATEST(public.payment_reconciliations.gateway_fee_paise, EXCLUDED.gateway_fee_paise),
+       gateway_tax_paise = GREATEST(public.payment_reconciliations.gateway_tax_paise, EXCLUDED.gateway_tax_paise),
+       details_json = EXCLUDED.details_json,
+       updated_at = now()`,
+    [
+      params.schoolId,
+      params.environment,
+      params.providerPaymentId,
+      params.providerOrderId ?? null,
+      params.paymentId ?? null,
+      params.intentId ?? null,
+      params.refundId ?? null,
+      params.expectedAmountPaise ?? null,
+      params.capturedAmountPaise ?? null,
+      params.gatewayFeePaise ?? 0,
+      params.gatewayTaxPaise ?? 0,
+      params.netSettlementPaise ?? null,
+      params.issueType,
+      JSON.stringify(params.details ?? {}),
+    ]
+  );
+}
 
 export interface AllocationInput {
   studentFeeId: string;
@@ -46,7 +129,7 @@ export async function getStudentFeeStatement(params: {
 }) {
   await assertStudentFinanceAccess(params.actor, params.studentId);
 
-  const { chargesRows, paymentsRows } = await withRlsTransaction(
+  const { chargesRows, paymentsRows, pendingIntentRows } = await withRlsTransaction(
     { userId: params.actor.userId, role: 'authenticated' },
     async (client) => {
       const chargesRes = await client.query<{
@@ -83,16 +166,19 @@ export async function getStudentFeeStatement(params: {
       const paymentsRes = await client.query<{
         id: string;
         method: string;
+        environment: string;
         amount_paise: string;
         status: string;
         collection_date: string;
         posted_at: Date;
         receipt_id: string | null;
         receipt_number: string | null;
+        provider_payment_id: string | null;
+        utr_number: string | null;
         remarks: string | null;
       }>(
-        `SELECT fp.id, fp.method, fp.amount_paise::text, fp.status, fp.collection_date::text,
-                fp.posted_at, r.id AS receipt_id, r.receipt_number, fp.remarks
+        `SELECT fp.id, fp.method, fp.environment, fp.amount_paise::text, fp.status, fp.collection_date::text,
+                fp.posted_at, r.id AS receipt_id, r.receipt_number, fp.provider_payment_id, fp.utr_number, fp.remarks
          FROM public.fee_payments fp
          LEFT JOIN public.receipts r ON r.payment_id = fp.id
          WHERE fp.school_id = $1 AND fp.student_id = $2
@@ -114,7 +200,27 @@ export async function getStudentFeeStatement(params: {
           : [params.actor.schoolId, params.studentId]
       );
 
-      return { chargesRows: chargesRes.rows, paymentsRows: paymentsRes.rows };
+      const intentsRes = await client.query<{
+        id: string;
+        amount_paise: string;
+        environment: string;
+        status: string;
+        reservation_expires_at: Date | null;
+        last_error_code: string | null;
+        last_error_message: string | null;
+        created_at: Date;
+      }>(
+        `SELECT pi.id, pi.amount_paise::text, pi.environment, pi.status, pi.reservation_expires_at,
+                pi.last_error_code, pi.last_error_message, pi.created_at
+         FROM public.payment_intents pi
+         WHERE pi.school_id = $1 AND pi.student_id = $2
+           AND pi.status IN ('order_pending', 'checkout_pending', 'authorized', 'uncertain', 'failed')
+         ORDER BY pi.created_at DESC
+         LIMIT 8`,
+        [params.actor.schoolId, params.studentId]
+      );
+
+      return { chargesRows: chargesRes.rows, paymentsRows: paymentsRes.rows, pendingIntentRows: intentsRes.rows };
     }
   );
 
@@ -157,6 +263,16 @@ export async function getStudentFeeStatement(params: {
       ...p,
       amountPaise: Number(p.amount_paise),
     })),
+    pendingIntents: pendingIntentRows.map((i) => ({
+      id: i.id,
+      amountPaise: Number(i.amount_paise),
+      environment: i.environment,
+      status: i.status,
+      reservationExpiresAt: i.reservation_expires_at,
+      lastErrorCode: i.last_error_code,
+      lastErrorMessage: i.last_error_message,
+      createdAt: i.created_at,
+    })),
   };
 }
 
@@ -174,6 +290,11 @@ async function lockAndPostAllocationsTx(
     allocations: AllocationInput[];
     providerPaymentId?: string | null;
     providerOrderId?: string | null;
+    gatewayFeePaise?: number;
+    gatewayTaxPaise?: number;
+    netSettlementPaise?: number | null;
+    utrNumber?: string | null;
+    upiVpa?: string | null;
     collectionDate?: string;
     idempotencyKey: string;
     remarks?: string;
@@ -241,14 +362,21 @@ async function lockAndPostAllocationsTx(
 
   const paymentStatus = conflictDetected ? 'suspense_review' : 'posted';
   const unallocatedPaise = conflictDetected ? params.totalPaymentPaise : 0;
+  const gatewayFeePaise = params.gatewayFeePaise ?? 0;
+  const gatewayTaxPaise = params.gatewayTaxPaise ?? 0;
+  const resolvedNetSettlementPaise =
+    params.method === 'upi'
+      ? (params.netSettlementPaise ?? (gatewayFeePaise > 0 ? Math.max(0, params.totalPaymentPaise - gatewayFeePaise) : null))
+      : params.totalPaymentPaise;
 
   const effectiveCollectionDate = params.collectionDate || getSchoolLocalDateIso();
   const payRes = await client.query<{ id: string; posted_at: Date }>(
     `INSERT INTO public.fee_payments (
        school_id, student_id, payer_profile_id, intent_id, method, environment,
        amount_paise, unallocated_paise, status, provider_payment_id, provider_order_id,
+       gateway_fee_paise, gateway_tax_paise, net_settlement_paise, utr_number, upi_vpa,
        collected_by, collection_date, idempotency_key, remarks
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::date, $14, $15)
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18::date, $19, $20)
      RETURNING id, posted_at`,
     [
       params.schoolId,
@@ -262,6 +390,11 @@ async function lockAndPostAllocationsTx(
       paymentStatus,
       params.providerPaymentId ?? null,
       params.providerOrderId ?? null,
+      gatewayFeePaise,
+      gatewayTaxPaise,
+      resolvedNetSettlementPaise,
+      params.utrNumber ?? null,
+      params.upiVpa ?? null,
       params.collectedBy,
       effectiveCollectionDate,
       params.idempotencyKey,
@@ -303,13 +436,32 @@ async function lockAndPostAllocationsTx(
       });
     }
   } else {
+    if (params.intentId) {
+      for (const item of sorted) {
+        await client.query(
+          `UPDATE public.student_fees
+           SET reserved_paise = GREATEST(0, reserved_paise - $2), updated_at = now()
+           WHERE id = $1`,
+          [item.studentFeeId, item.amountPaise]
+        );
+      }
+    }
     // PAY-10: Capture received when balance conflicted (e.g. concurrent cash) -> open reconciliation item
-    await client.query(
-      `INSERT INTO public.payment_reconciliations (
-         school_id, provider_payment_id, provider_order_id, expected_amount_paise, captured_amount_paise, issue_type, state
-       ) VALUES ($1, $2, $3, $4, $4, 'concurrent_balance_conflict', 'open')`,
-      [params.schoolId, params.providerPaymentId || paymentId, params.providerOrderId ?? null, params.totalPaymentPaise]
-    );
+    await upsertReconciliationAlertTx(client, {
+      schoolId: params.schoolId,
+      environment: params.environment,
+      providerPaymentId: params.providerPaymentId || paymentId,
+      providerOrderId: params.providerOrderId ?? null,
+      paymentId,
+      intentId: params.intentId ?? null,
+      expectedAmountPaise: params.totalPaymentPaise,
+      capturedAmountPaise: params.totalPaymentPaise,
+      gatewayFeePaise,
+      gatewayTaxPaise,
+      netSettlementPaise: resolvedNetSettlementPaise,
+      issueType: 'concurrent_balance_conflict',
+      details: { reason: 'Charge already settled or cancelled before UPI capture completed.' },
+    });
   }
 
   const receiptYear = await resolveSessionYearCode(params.schoolId, {
@@ -328,8 +480,14 @@ async function lockAndPostAllocationsTx(
     studentName: `${stu.first_name} ${stu.last_name}`,
     admissionNumber: stu.admission_number,
     method: params.method,
+    environment: params.environment,
     amountPaise: params.totalPaymentPaise,
     status: paymentStatus,
+    providerPaymentId: params.providerPaymentId ?? null,
+    providerOrderId: params.providerOrderId ?? null,
+    utrNumber: params.utrNumber ?? null,
+    gatewayFeePaise,
+    gatewayTaxPaise,
     allocations: allocationSnapshot,
     postedAt: payRes.rows[0]!.posted_at,
   };
@@ -348,7 +506,13 @@ async function lockAndPostAllocationsTx(
     resourceType: 'fee_payment',
     resourceId: paymentId,
     requestId: params.requestId,
-    changes: { amountPaise: params.totalPaymentPaise, receiptNumber },
+    changes: {
+      amountPaise: params.totalPaymentPaise,
+      receiptNumber,
+      environment: params.environment,
+      gatewayFeePaise,
+      utrNumber: params.utrNumber ?? null,
+    },
   });
 
   await enqueueOutboxEvent(client, {
@@ -366,6 +530,324 @@ async function lockAndPostAllocationsTx(
     amountPaise: params.totalPaymentPaise,
     receipt: receiptSnapshot,
   };
+}
+
+async function postVerifiedUpiPaymentTx(
+  client: PoolClient,
+  params: {
+    schoolId: string;
+    studentId: string;
+    payerProfileId: string | null;
+    intentId: string;
+    environment: RazorpayEnvironment;
+    amountPaise: number;
+    requestedAllocations: AllocationInput[];
+    providerOrderId: string;
+    providerPayment: RazorpayPaymentFetchResult;
+    source: 'checkout_verify' | 'webhook' | 'reconciliation' | 'manual_refresh';
+    webhookEventId?: string | null;
+    requestId?: string;
+  }
+) {
+  const metrics = extractUpiSettlementMetrics(params.providerPayment);
+
+  // Check if webhook or verification already posted this providerPaymentId cleanly (PAY-04)
+  const existingPay = await client.query<{
+    id: string;
+    receipt_number: string | null;
+    status: string;
+    gateway_fee_paise: string;
+    utr_number: string | null;
+  }>(
+    `SELECT fp.id, r.receipt_number, fp.status, fp.gateway_fee_paise::text, fp.utr_number
+     FROM public.fee_payments fp
+     LEFT JOIN public.receipts r ON r.payment_id = fp.id
+     WHERE fp.provider_payment_id = $1 AND fp.environment = $2
+     LIMIT 1 FOR UPDATE OF fp`,
+    [params.providerPayment.id, params.environment]
+  );
+
+  if (existingPay.rows[0]) {
+    const existing = existingPay.rows[0];
+    if ((Number(existing.gateway_fee_paise) === 0 && metrics.gatewayFeePaise > 0) || (!existing.utr_number && metrics.utrNumber)) {
+      await client.query(
+        `UPDATE public.fee_payments
+         SET gateway_fee_paise = CASE WHEN gateway_fee_paise = 0 THEN $2 ELSE gateway_fee_paise END,
+             gateway_tax_paise = CASE WHEN gateway_tax_paise = 0 THEN $3 ELSE gateway_tax_paise END,
+             net_settlement_paise = COALESCE(net_settlement_paise, $4),
+             utr_number = COALESCE(utr_number, $5),
+             upi_vpa = COALESCE(upi_vpa, $6)
+         WHERE id = $1`,
+        [
+          existing.id,
+          metrics.gatewayFeePaise,
+          metrics.gatewayTaxPaise,
+          metrics.netSettlementPaise,
+          metrics.utrNumber,
+          metrics.upiVpa,
+        ]
+      );
+    }
+
+    await client.query(
+      `UPDATE public.payment_intents
+       SET status = CASE WHEN status IN ('posted', 'suspense_review', 'refunded') THEN status ELSE $2 END,
+           updated_by_source = $3,
+           updated_at = now()
+       WHERE id = $1`,
+      [params.intentId, existing.status === 'suspense_review' ? 'suspense_review' : 'posted', params.source]
+    );
+
+    return {
+      paymentId: existing.id,
+      receiptNumber: existing.receipt_number,
+      status: existing.status,
+      amountPaise: params.amountPaise,
+      alreadyPosted: true,
+    };
+  }
+
+  const posted = await lockAndPostAllocationsTx(client, {
+    schoolId: params.schoolId,
+    studentId: params.studentId,
+    payerProfileId: params.payerProfileId,
+    collectedBy: null,
+    intentId: params.intentId,
+    method: 'upi',
+    environment: params.environment,
+    totalPaymentPaise: params.amountPaise,
+    allocations: params.requestedAllocations,
+    providerPaymentId: params.providerPayment.id,
+    providerOrderId: params.providerOrderId,
+    gatewayFeePaise: metrics.gatewayFeePaise,
+    gatewayTaxPaise: metrics.gatewayTaxPaise,
+    netSettlementPaise: metrics.netSettlementPaise,
+    utrNumber: metrics.utrNumber,
+    upiVpa: metrics.upiVpa,
+    idempotencyKey: `upi:${params.providerPayment.id}`,
+    requestId: params.requestId,
+    allowSuspenseOnConflict: true,
+  });
+
+  await client.query(
+    `UPDATE public.payment_attempts
+     SET provider_payment_id = $2,
+         provider_status = 'captured',
+         provider_payload = $3::jsonb,
+         webhook_event_id = COALESCE($4, webhook_event_id),
+         updated_at = now()
+     WHERE intent_id = $1 AND provider_order_id = $5`,
+    [
+      params.intentId,
+      params.providerPayment.id,
+      JSON.stringify(params.providerPayment),
+      params.webhookEventId ?? null,
+      params.providerOrderId,
+    ]
+  );
+
+  await client.query(
+    `UPDATE public.payment_intents
+     SET status = $2,
+         last_error_code = NULL,
+         last_error_message = NULL,
+         updated_by_source = $3,
+         updated_at = now()
+     WHERE id = $1`,
+    [params.intentId, posted.status === 'suspense_review' ? 'suspense_review' : 'posted', params.source]
+  );
+
+  return posted;
+}
+
+async function finalizeConfirmedRefundTx(
+  client: PoolClient,
+  params: {
+    schoolId: string;
+    refundId: string;
+    actorId: string | null;
+    actorRole: string;
+    providerRefundId?: string | null;
+    providerStatus?: string | null;
+    providerPayload?: unknown;
+    requestId?: string;
+  }
+) {
+  const refRes = await client.query<{
+    id: string;
+    payment_id: string;
+    method: 'cash' | 'upi';
+    environment: RazorpayEnvironment;
+    amount_paise: string;
+    reason: string;
+    status: string;
+    idempotency_key: string;
+    provider_refund_id: string | null;
+  }>(
+    `SELECT id, payment_id, method, environment, amount_paise::text, reason, status, idempotency_key, provider_refund_id
+     FROM public.refunds
+     WHERE id = $1 AND school_id = $2
+     FOR UPDATE`,
+    [params.refundId, params.schoolId]
+  );
+  const refundRow = refRes.rows[0];
+  if (!refundRow) {
+    throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Refund record not found.', httpStatus: 404 });
+  }
+
+  const payRes = await client.query<{
+    id: string;
+    method: 'cash' | 'upi';
+    amount_paise: string;
+    status: string;
+  }>(
+    `SELECT id, method, amount_paise::text, status
+     FROM public.fee_payments
+     WHERE id = $1 AND school_id = $2
+     FOR UPDATE`,
+    [refundRow.payment_id, params.schoolId]
+  );
+  const payment = payRes.rows[0]!;
+
+  if (refundRow.status === 'confirmed') {
+    return {
+      refundId: refundRow.id,
+      status: 'confirmed' as const,
+      providerRefundId: refundRow.provider_refund_id,
+      paymentStatus: payment.status,
+      alreadyConfirmed: true,
+    };
+  }
+
+  const priorConfirmedRes = await client.query<{ confirmed_paise: string }>(
+    `SELECT COALESCE(SUM(amount_paise), 0)::text AS confirmed_paise
+     FROM public.refunds
+     WHERE school_id = $1 AND payment_id = $2 AND status = 'confirmed' AND id <> $3`,
+    [params.schoolId, payment.id, refundRow.id]
+  );
+  const priorConfirmedPaise = Number(priorConfirmedRes.rows[0]?.confirmed_paise ?? 0);
+  const refundAmountPaise = Number(refundRow.amount_paise);
+  const fullPaymentPaise = Number(payment.amount_paise);
+
+  const newPayStatus =
+    priorConfirmedPaise + refundAmountPaise >= fullPaymentPaise
+      ? payment.method === 'cash'
+        ? 'reversed'
+        : 'refunded'
+      : 'partially_refunded';
+
+  const resolvedProviderRefundId = params.providerRefundId ?? refundRow.provider_refund_id ?? null;
+
+  await client.query(
+    `UPDATE public.refunds
+     SET status = 'confirmed',
+         provider_refund_id = COALESCE($2, provider_refund_id),
+         provider_status = COALESCE($3, provider_status),
+         provider_payload = CASE WHEN $4::jsonb IS NOT NULL THEN $4::jsonb ELSE provider_payload END,
+         failure_reason = NULL,
+         confirmed_at = COALESCE(confirmed_at, now()),
+         updated_at = now()
+     WHERE id = $1`,
+    [
+      refundRow.id,
+      resolvedProviderRefundId,
+      params.providerStatus ?? (refundRow.method === 'cash' ? 'cash_confirmed' : 'processed'),
+      params.providerPayload ? JSON.stringify(params.providerPayload) : null,
+    ]
+  );
+
+  await client.query(`UPDATE public.fee_payments SET status = $2 WHERE id = $1`, [payment.id, newPayStatus]);
+
+  // Reverse allocations back onto student_fees non-destructively (never DELETE!),
+  // subtracting previously confirmed partial reversals so cumulative partial refunds
+  // advance cleanly across all allocated charges.
+  let remainingToReverse = refundAmountPaise;
+  const allocs = await client.query<{ id: string; student_fee_id: string; reversible_paise: string }>(
+    `SELECT pa.id,
+            pa.student_fee_id,
+            GREATEST(
+              0,
+              pa.amount_paise - COALESCE((
+                SELECT SUM(rev.amount_paise)
+                FROM public.payment_allocations rev
+                WHERE rev.school_id = pa.school_id
+                  AND rev.reverses_allocation_id = pa.id
+                  AND rev.is_reversal = true
+              ), 0)
+            )::text AS reversible_paise
+     FROM public.payment_allocations pa
+     WHERE pa.school_id = $1
+       AND pa.payment_id = $2
+       AND pa.is_reversal = false
+     ORDER BY pa.posted_at DESC`,
+    [params.schoolId, payment.id]
+  );
+
+  for (const al of allocs.rows) {
+    if (remainingToReverse <= 0) break;
+    const reversiblePaise = Number(al.reversible_paise);
+    if (reversiblePaise <= 0) continue;
+    const revAmount = Math.min(remainingToReverse, reversiblePaise);
+    await client.query(
+      `INSERT INTO public.payment_allocations (school_id, payment_id, student_fee_id, amount_paise, is_reversal, reverses_allocation_id)
+       VALUES ($1, $2, $3, $4, true, $5)`,
+      [params.schoolId, payment.id, al.student_fee_id, revAmount, al.id]
+    );
+    await client.query(
+      `UPDATE public.student_fees
+       SET paid_paise = GREATEST(0, paid_paise - $2),
+           status = CASE
+             WHEN GREATEST(0, paid_paise - $2) >= GREATEST(0, amount_paise - discount_paise) THEN 'paid'
+             WHEN GREATEST(0, paid_paise - $2) = 0 THEN 'due'
+             ELSE 'partial'
+           END,
+           version = version + 1,
+           updated_at = now()
+       WHERE id = $1`,
+      [al.student_fee_id, revAmount]
+    );
+    remainingToReverse -= revAmount;
+  }
+
+  await client.query(
+    `UPDATE public.payment_reconciliations
+     SET state = 'resolved',
+         resolution_note = COALESCE(resolution_note, 'Resolved automatically when refund settled cleanly.'),
+         resolved_at = now(),
+         updated_at = now()
+     WHERE school_id = $1 AND refund_id = $2 AND state = 'open'`,
+    [params.schoolId, refundRow.id]
+  );
+
+  await writeAuditLog(client, {
+    schoolId: params.schoolId,
+    actorId: params.actorId,
+    actorRole: params.actorRole,
+    operation: 'payment.refund_confirmed',
+    resourceType: 'refund',
+    resourceId: refundRow.id,
+    requestId: params.requestId,
+    reason: refundRow.reason,
+    changes: { amountPaise: refundAmountPaise, providerRefundId: resolvedProviderRefundId, paymentStatus: newPayStatus },
+  });
+
+  const body = {
+    refundId: refundRow.id,
+    status: 'confirmed' as const,
+    providerRefundId: resolvedProviderRefundId,
+    paymentStatus: newPayStatus,
+  };
+
+  await completeIdempotencyKey(client, {
+    schoolId: params.schoolId,
+    scope: 'payment.refund',
+    key: refundRow.idempotency_key,
+    status: 'completed',
+    responseStatus: 200,
+    responseBody: body,
+  });
+
+  return body;
 }
 
 export async function collectCashPayment(params: {
@@ -448,6 +930,15 @@ export async function createUpiPaymentOrder(params: {
 }) {
   await assertStudentFinanceAccess(params.actor, params.studentId);
 
+  if (!isOnlinePaymentActivated()) {
+    throw new DomainError({
+      code: ERROR_CODES.PROVIDER_UNAVAILABLE,
+      message: 'Online UPI fee payment is currently disabled. Please pay at the school cash counter.',
+      httpStatus: 503,
+    });
+  }
+
+  const gatewayEnv = getActiveRazorpayEnvironment();
   const sorted = [...params.allocations].sort((a, b) => a.studentFeeId.localeCompare(b.studentFeeId));
   const totalPaise = sorted.reduce((acc, a) => acc + a.amountPaise, 0);
 
@@ -511,12 +1002,13 @@ export async function createUpiPaymentOrder(params: {
       `INSERT INTO public.payment_intents (
          id, school_id, student_id, payer_profile_id, method, environment, amount_paise,
          requested_allocations, reservation_expires_at, status, idempotency_key, payload_hash
-       ) VALUES ($1, $2, $3, $4, 'upi', 'test', $5, $6::jsonb, now() + interval '15 minutes', 'order_pending', $7, $8)`,
+       ) VALUES ($1, $2, $3, $4, 'upi', $5, $6, $7::jsonb, now() + interval '15 minutes', 'order_pending', $8, $9)`,
       [
         intentId,
         params.actor.schoolId,
         params.studentId,
         params.actor.userId,
+        gatewayEnv,
         totalPaise,
         JSON.stringify(sorted),
         params.idempotencyKey,
@@ -575,10 +1067,41 @@ export async function createUpiPaymentOrder(params: {
 
     return responseBody;
   } catch (err) {
-    // Release reservation or mark uncertain for reconciliation instead of leaving hanging lock
-    await dbQuery(`UPDATE public.payment_intents SET status = 'uncertain', updated_at = now() WHERE id = $1`, [
-      intentData.intentId,
-    ]).catch(() => undefined);
+    const definiteFailure = err instanceof RazorpayProviderError && !err.uncertain;
+    const errMsg = err instanceof Error ? err.message : 'Order creation error';
+    const errCode = err instanceof RazorpayProviderError ? err.errorKind : 'order_creation_failed';
+
+    await withTransaction(async (client) => {
+      if (definiteFailure) {
+        for (const a of sorted) {
+          await client.query(
+            `UPDATE public.student_fees SET reserved_paise = GREATEST(0, reserved_paise - $2), updated_at = now() WHERE id = $1`,
+            [a.studentFeeId, a.amountPaise]
+          );
+        }
+        await client.query(
+          `UPDATE public.payment_intents
+           SET status = 'failed', last_error_code = $2, last_error_message = $3, updated_at = now()
+           WHERE id = $1`,
+          [intentData.intentId, errCode, errMsg]
+        );
+        await completeIdempotencyKey(client, {
+          schoolId: params.actor.schoolId,
+          scope: 'payment.upi.order',
+          key: params.idempotencyKey,
+          status: 'failed',
+          responseStatus: 422,
+          responseBody: { error: errMsg },
+        });
+      } else {
+        await client.query(
+          `UPDATE public.payment_intents
+           SET status = 'uncertain', last_error_code = $2, last_error_message = $3, updated_at = now()
+           WHERE id = $1`,
+          [intentData.intentId, errCode, errMsg]
+        );
+      }
+    }).catch(() => undefined);
     throw err;
   }
 }
@@ -591,6 +1114,8 @@ export async function verifyUpiCheckoutAndPost(params: {
   razorpaySignature: string;
   requestId: string;
 }) {
+  const gatewayEnv = getActiveRazorpayEnvironment();
+
   // Load intent + stored provider order ID (never trust client order ID alone — PAY-02)
   const attemptRes = await dbQuery<{
     school_id: string;
@@ -618,6 +1143,14 @@ export async function verifyUpiCheckoutAndPost(params: {
 
   await assertStudentFinanceAccess(params.actor, attempt.student_id);
 
+  if (attempt.environment !== gatewayEnv) {
+    throw new DomainError({
+      code: ERROR_CODES.VALIDATION_FAILED,
+      message: `Payment environment mismatch (intent=${attempt.environment}, active=${gatewayEnv}).`,
+      httpStatus: 409,
+    });
+  }
+
   const sigValid = verifyRazorpayCheckoutSignature({
     storedOrderId: attempt.provider_order_id,
     razorpayPaymentId: params.razorpayPaymentId,
@@ -634,6 +1167,46 @@ export async function verifyUpiCheckoutAndPost(params: {
   // Always check authoritative Razorpay payment capture state (PAY-05, PAY-06)
   const providerPayment = await fetchRazorpayPayment(params.razorpayPaymentId);
   if (
+    (providerPayment.notes?.school_id && providerPayment.notes.school_id !== attempt.school_id) ||
+    (providerPayment.notes?.intent_id && providerPayment.notes.intent_id !== params.intentId)
+  ) {
+    await withTransaction(async (client) => {
+      await upsertReconciliationAlertTx(client, {
+        schoolId: attempt.school_id,
+        environment: gatewayEnv,
+        providerPaymentId: providerPayment.id,
+        providerOrderId: attempt.provider_order_id,
+        intentId: params.intentId,
+        expectedAmountPaise: Number(attempt.amount_paise),
+        capturedAmountPaise: providerPayment.amount,
+        issueType: 'school_mismatch',
+        details: { notes: providerPayment.notes, source: 'checkout_verify' },
+      });
+    });
+    throw new DomainError({
+      code: ERROR_CODES.VALIDATION_FAILED,
+      message: 'Gateway payment metadata does not belong to this school or fee intent.',
+      httpStatus: 422,
+    });
+  }
+
+  if (providerPayment.status === 'authorized' && !providerPayment.captured) {
+    await dbQuery(
+      `UPDATE public.payment_intents
+       SET status = 'authorized', updated_by_source = 'checkout_verify', updated_at = now()
+       WHERE id = $1 AND status NOT IN ('posted', 'suspense_review')`,
+      [params.intentId]
+    );
+    await dbQuery(
+      `UPDATE public.payment_attempts
+       SET provider_payment_id = $2, provider_status = 'authorized', updated_at = now()
+       WHERE intent_id = $1 AND provider_order_id = $3`,
+      [params.intentId, providerPayment.id, attempt.provider_order_id]
+    );
+    return { status: 'authorized_pending_capture', receipt: null };
+  }
+
+  if (
     !providerPayment.captured ||
     providerPayment.status !== 'captured' ||
     providerPayment.currency !== 'INR' ||
@@ -641,9 +1214,25 @@ export async function verifyUpiCheckoutAndPost(params: {
     providerPayment.order_id !== attempt.provider_order_id ||
     providerPayment.amount !== Number(attempt.amount_paise)
   ) {
-    if (providerPayment.status === 'authorized' && !providerPayment.captured) {
-      return { status: 'authorized_pending_capture', receipt: null };
-    }
+    await withTransaction(async (client) => {
+      await upsertReconciliationAlertTx(client, {
+        schoolId: attempt.school_id,
+        environment: gatewayEnv,
+        providerPaymentId: providerPayment.id,
+        providerOrderId: attempt.provider_order_id,
+        intentId: params.intentId,
+        expectedAmountPaise: Number(attempt.amount_paise),
+        capturedAmountPaise: providerPayment.amount,
+        issueType: 'amount_mismatch',
+        details: {
+          status: providerPayment.status,
+          captured: providerPayment.captured,
+          currency: providerPayment.currency,
+          method: providerPayment.method,
+          source: 'checkout_verify',
+        },
+      });
+    });
     throw new DomainError({
       code: ERROR_CODES.VALIDATION_FAILED,
       message: 'Payment verification mismatch (method, capture state, currency, or amount).',
@@ -652,49 +1241,387 @@ export async function verifyUpiCheckoutAndPost(params: {
   }
 
   return withTransaction(
-    async (client) => {
-      // Check if webhook already posted this providerPaymentId cleanly (PAY-04)
-      const existingPay = await client.query<{ id: string; receipt_number: string; status: string }>(
-        `SELECT fp.id, r.receipt_number, fp.status
-         FROM public.fee_payments fp
-         LEFT JOIN public.receipts r ON r.payment_id = fp.id
-         WHERE fp.provider_payment_id = $1 AND fp.environment = $2
-         LIMIT 1`,
-        [providerPayment.id, attempt.environment]
-      );
-      if (existingPay.rows[0]) {
-        return {
-          paymentId: existingPay.rows[0].id,
-          receiptNumber: existingPay.rows[0].receipt_number,
-          status: existingPay.rows[0].status,
-          alreadyPosted: true,
-        };
-      }
-
-      const posted = await lockAndPostAllocationsTx(client, {
+    (client) =>
+      postVerifiedUpiPaymentTx(client, {
         schoolId: attempt.school_id,
         studentId: attempt.student_id,
         payerProfileId: attempt.payer_profile_id,
-        collectedBy: null,
         intentId: params.intentId,
-        method: 'upi',
         environment: attempt.environment,
-        totalPaymentPaise: Number(attempt.amount_paise),
-        allocations: attempt.requested_allocations,
-        providerPaymentId: providerPayment.id,
+        amountPaise: Number(attempt.amount_paise),
+        requestedAllocations: attempt.requested_allocations,
         providerOrderId: attempt.provider_order_id,
-        idempotencyKey: `upi:${providerPayment.id}`,
+        providerPayment,
+        source: 'checkout_verify',
         requestId: params.requestId,
-        allowSuspenseOnConflict: true,
-      });
-
-      await client.query(`UPDATE public.payment_intents SET status = 'posted', updated_at = now() WHERE id = $1`, [
-        params.intentId,
-      ]);
-      return posted;
-    },
+      }),
     { retrySerialization: true }
   );
+}
+
+export async function refreshUpiPaymentStatus(params: {
+  actor: AuthenticatedActor;
+  intentId?: string;
+  paymentId?: string;
+  refundId?: string;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  requestId: string;
+}) {
+  const gatewayEnv = getActiveRazorpayEnvironment();
+
+  if (params.refundId || params.paymentId) {
+    requirePermission(params.actor, 'finance.read');
+    const refundRes = await dbQuery<{
+      id: string;
+      school_id: string;
+      payment_id: string;
+      method: string;
+      environment: RazorpayEnvironment;
+      amount_paise: string;
+      status: string;
+      provider_refund_id: string | null;
+      provider_payment_id: string | null;
+      idempotency_key: string;
+    }>(
+      params.refundId
+        ? `SELECT r.id, r.school_id, r.payment_id, r.method, r.environment, r.amount_paise::text, r.status,
+                  r.provider_refund_id, fp.provider_payment_id, r.idempotency_key
+           FROM public.refunds r
+           JOIN public.fee_payments fp ON fp.id = r.payment_id AND fp.school_id = r.school_id
+           WHERE r.id = $1 AND r.school_id = $2
+           LIMIT 1`
+        : `SELECT r.id, r.school_id, r.payment_id, r.method, r.environment, r.amount_paise::text, r.status,
+                  r.provider_refund_id, fp.provider_payment_id, r.idempotency_key
+           FROM public.refunds r
+           JOIN public.fee_payments fp ON fp.id = r.payment_id AND fp.school_id = r.school_id
+           WHERE r.payment_id = $1 AND r.school_id = $2
+           ORDER BY (r.status IN ('requested', 'pending', 'uncertain')) DESC, r.created_at DESC
+           LIMIT 1`,
+      [params.refundId || params.paymentId, params.actor.schoolId]
+    );
+    const refRow = refundRes.rows[0];
+    if (!refRow) {
+      throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Refund record not found.', httpStatus: 404 });
+    }
+    if (refRow.method !== 'upi') {
+      return { target: 'refund', refundId: refRow.id, status: refRow.status };
+    }
+    if (refRow.environment !== gatewayEnv) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: `Refund belongs to ${refRow.environment} mode, active gateway is ${gatewayEnv}.`,
+        httpStatus: 409,
+      });
+    }
+    if (refRow.status === 'confirmed' || refRow.status === 'failed' || refRow.status === 'reversed') {
+      return {
+        target: 'refund',
+        refundId: refRow.id,
+        status: refRow.status,
+        providerRefundId: refRow.provider_refund_id,
+      };
+    }
+
+    let rpRefund: RazorpayRefundResult | null = null;
+    if (refRow.provider_refund_id) {
+      rpRefund = await fetchRazorpayRefund(refRow.provider_refund_id);
+    } else if (refRow.provider_payment_id) {
+      const list = await fetchRazorpayPaymentRefunds(refRow.provider_payment_id);
+      rpRefund =
+        list.find((item) => item.notes?.refund_id === refRow.id) ??
+        list.find((item) => item.amount === Number(refRow.amount_paise) && list.length === 1) ??
+        null;
+    }
+
+    if (!rpRefund) {
+      return {
+        target: 'refund',
+        refundId: refRow.id,
+        status: refRow.status,
+        providerRefundId: refRow.provider_refund_id,
+        providerStatus: 'not_found_yet',
+      };
+    }
+
+    if (rpRefund.status === 'processed') {
+      const finalized = await withTransaction(
+        (client) =>
+          finalizeConfirmedRefundTx(client, {
+            schoolId: refRow.school_id,
+            refundId: refRow.id,
+            actorId: params.actor.userId,
+            actorRole: params.actor.activeRole,
+            providerRefundId: rpRefund!.id,
+            providerStatus: 'processed',
+            providerPayload: rpRefund,
+            requestId: params.requestId,
+          }),
+        { retrySerialization: true }
+      );
+      return { target: 'refund', ...finalized };
+    }
+
+    if (rpRefund.status === 'failed') {
+      await withTransaction(async (client) => {
+        await client.query(
+          `UPDATE public.refunds
+           SET status = 'failed', provider_refund_id = COALESCE($2, provider_refund_id),
+               provider_status = 'failed', provider_payload = $3::jsonb,
+               failure_reason = 'Razorpay reported refund failure', updated_at = now()
+           WHERE id = $1 AND status IN ('requested', 'pending', 'uncertain')`,
+          [refRow.id, rpRefund!.id, JSON.stringify(rpRefund)]
+        );
+        await completeIdempotencyKey(client, {
+          schoolId: refRow.school_id,
+          scope: 'payment.refund',
+          key: refRow.idempotency_key,
+          status: 'failed',
+          responseStatus: 422,
+          responseBody: { refundId: refRow.id, status: 'failed', providerRefundId: rpRefund!.id },
+        });
+      });
+      return {
+        target: 'refund',
+        refundId: refRow.id,
+        status: 'failed',
+        providerRefundId: rpRefund.id,
+      };
+    }
+
+    await dbQuery(
+      `UPDATE public.refunds
+       SET status = 'pending', provider_refund_id = COALESCE($2, provider_refund_id),
+           provider_status = $3, provider_payload = $4::jsonb, updated_at = now()
+       WHERE id = $1 AND status IN ('requested', 'uncertain', 'pending')`,
+      [refRow.id, rpRefund.id, rpRefund.status, JSON.stringify(rpRefund)]
+    );
+    return {
+      target: 'refund',
+      refundId: refRow.id,
+      status: 'pending',
+      providerRefundId: rpRefund.id,
+      providerStatus: rpRefund.status,
+    };
+  }
+
+  // Intent / Order status verification & interrupted-checkout recovery
+  const intentRes = await dbQuery<{
+    intent_id: string;
+    school_id: string;
+    student_id: string;
+    payer_profile_id: string;
+    amount_paise: string;
+    requested_allocations: AllocationInput[];
+    status: string;
+    environment: RazorpayEnvironment;
+    reservation_expires_at: Date;
+    last_error_code: string | null;
+    last_error_message: string | null;
+    provider_order_id: string | null;
+  }>(
+    params.intentId
+      ? `SELECT pi.id AS intent_id, pi.school_id, pi.student_id, pi.payer_profile_id,
+                pi.amount_paise::text, pi.requested_allocations, pi.status, pi.environment,
+                pi.reservation_expires_at, pi.last_error_code, pi.last_error_message,
+                pa.provider_order_id
+         FROM public.payment_intents pi
+         LEFT JOIN public.payment_attempts pa ON pa.intent_id = pi.id
+         WHERE pi.id = $1 AND pi.school_id = $2
+         ORDER BY pa.created_at DESC LIMIT 1`
+      : `SELECT pi.id AS intent_id, pi.school_id, pi.student_id, pi.payer_profile_id,
+                pi.amount_paise::text, pi.requested_allocations, pi.status, pi.environment,
+                pi.reservation_expires_at, pi.last_error_code, pi.last_error_message,
+                pa.provider_order_id
+         FROM public.payment_attempts pa
+         JOIN public.payment_intents pi ON pi.id = pa.intent_id
+         WHERE pa.provider_order_id = $1 AND pi.school_id = $2
+         LIMIT 1`,
+    [params.intentId || params.razorpayOrderId, params.actor.schoolId]
+  );
+
+  const intent = intentRes.rows[0];
+  if (!intent) {
+    throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Payment intent not found.', httpStatus: 404 });
+  }
+
+  await assertStudentFinanceAccess(params.actor, intent.student_id);
+
+  if (intent.status === 'posted' || intent.status === 'suspense_review') {
+    const existingPay = await dbQuery<{ id: string; receipt_number: string | null; status: string }>(
+      `SELECT fp.id, r.receipt_number, fp.status
+       FROM public.fee_payments fp
+       LEFT JOIN public.receipts r ON r.payment_id = fp.id
+       WHERE fp.intent_id = $1 AND fp.school_id = $2
+       LIMIT 1`,
+      [intent.intent_id, intent.school_id]
+    );
+    return {
+      target: 'intent',
+      intentId: intent.intent_id,
+      status: intent.status,
+      paymentId: existingPay.rows[0]?.id ?? null,
+      receiptNumber: existingPay.rows[0]?.receipt_number ?? null,
+      alreadyPosted: true,
+    };
+  }
+
+  if (intent.environment !== gatewayEnv) {
+    throw new DomainError({
+      code: ERROR_CODES.VALIDATION_FAILED,
+      message: `Payment intent belongs to ${intent.environment} mode while active gateway is ${gatewayEnv}.`,
+      httpStatus: 409,
+    });
+  }
+
+  let resolvedOrderId = intent.provider_order_id;
+  if (!resolvedOrderId) {
+    const receiptRef = `INT-${intent.intent_id.slice(0, 12)}`;
+    const recoveredOrder = await fetchRazorpayOrderByReceipt(receiptRef);
+    if (recoveredOrder) {
+      resolvedOrderId = recoveredOrder.id;
+      await dbQuery(
+        `INSERT INTO public.payment_attempts (school_id, intent_id, provider, environment, provider_order_id, provider_status, amount_paise, receipt_ref)
+         VALUES ($1, $2, 'razorpay', $3, $4, $5, $6, $7)
+         ON CONFLICT (provider_order_id) DO NOTHING`,
+        [intent.school_id, intent.intent_id, gatewayEnv, recoveredOrder.id, recoveredOrder.status, recoveredOrder.amount, receiptRef]
+      );
+    }
+  }
+
+  if (!resolvedOrderId) {
+    return {
+      target: 'intent',
+      intentId: intent.intent_id,
+      status: intent.status,
+      lastErrorCode: intent.last_error_code,
+      lastErrorMessage: intent.last_error_message,
+      recovered: false,
+    };
+  }
+
+  const [orderInfo, payments] = await Promise.all([
+    fetchRazorpayOrder(resolvedOrderId),
+    fetchRazorpayOrderPayments(resolvedOrderId),
+  ]);
+
+  const validCap = payments.find(
+    (p) =>
+      p.captured &&
+      p.status === 'captured' &&
+      p.currency === 'INR' &&
+      p.method === 'upi' &&
+      p.order_id === resolvedOrderId &&
+      p.amount === Number(intent.amount_paise)
+  );
+
+  if (validCap) {
+    if (
+      (validCap.notes?.school_id && validCap.notes.school_id !== intent.school_id) ||
+      (validCap.notes?.intent_id && validCap.notes.intent_id !== intent.intent_id)
+    ) {
+      await withTransaction(async (client) => {
+        await upsertReconciliationAlertTx(client, {
+          schoolId: intent.school_id,
+          environment: gatewayEnv,
+          providerPaymentId: validCap.id,
+          providerOrderId: resolvedOrderId,
+          intentId: intent.intent_id,
+          expectedAmountPaise: Number(intent.amount_paise),
+          capturedAmountPaise: validCap.amount,
+          issueType: 'school_mismatch',
+          details: { notes: validCap.notes, source: 'manual_refresh' },
+        });
+      });
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: 'Gateway payment metadata mismatch flagged for finance reconciliation.',
+        httpStatus: 422,
+      });
+    }
+
+    const posted = await withTransaction(
+      (client) =>
+        postVerifiedUpiPaymentTx(client, {
+          schoolId: intent.school_id,
+          studentId: intent.student_id,
+          payerProfileId: intent.payer_profile_id,
+          intentId: intent.intent_id,
+          environment: gatewayEnv,
+          amountPaise: Number(intent.amount_paise),
+          requestedAllocations: intent.requested_allocations,
+          providerOrderId: resolvedOrderId!,
+          providerPayment: validCap,
+          source: 'manual_refresh',
+          requestId: params.requestId,
+        }),
+      { retrySerialization: true }
+    );
+    return { target: 'intent', intentId: intent.intent_id, recovered: true, ...posted };
+  }
+
+  const anomalousCap = payments.find((p) => p.captured || p.status === 'captured');
+  if (anomalousCap) {
+    await withTransaction(async (client) => {
+      await upsertReconciliationAlertTx(client, {
+        schoolId: intent.school_id,
+        environment: gatewayEnv,
+        providerPaymentId: anomalousCap.id,
+        providerOrderId: resolvedOrderId,
+        intentId: intent.intent_id,
+        expectedAmountPaise: Number(intent.amount_paise),
+        capturedAmountPaise: anomalousCap.amount,
+        issueType: 'amount_mismatch',
+        details: {
+          method: anomalousCap.method,
+          currency: anomalousCap.currency,
+          amount: anomalousCap.amount,
+          source: 'manual_refresh',
+        },
+      });
+    });
+    throw new DomainError({
+      code: ERROR_CODES.VALIDATION_FAILED,
+      message: 'Gateway reported a captured payment with unexpected amount, currency, or payment method.',
+      httpStatus: 422,
+    });
+  }
+
+  const authorized = payments.find((p) => p.status === 'authorized' && !p.captured);
+  if (authorized) {
+    await dbQuery(
+      `UPDATE public.payment_intents SET status = 'authorized', updated_by_source = 'manual_refresh', updated_at = now() WHERE id = $1`,
+      [intent.intent_id]
+    );
+    return {
+      target: 'intent',
+      intentId: intent.intent_id,
+      status: 'authorized_pending_capture',
+      providerOrderId: resolvedOrderId,
+      recovered: false,
+    };
+  }
+
+  const latestFailed = payments.find((p) => p.status === 'failed');
+  if (latestFailed) {
+    await dbQuery(
+      `UPDATE public.payment_intents
+       SET last_error_code = $2, last_error_message = $3, updated_by_source = 'manual_refresh', updated_at = now()
+       WHERE id = $1`,
+      [intent.intent_id, latestFailed.error_code ?? 'payment_failed', latestFailed.error_description ?? 'UPI attempt failed']
+    );
+  }
+
+  return {
+    target: 'intent',
+    intentId: intent.intent_id,
+    status: intent.status,
+    orderStatus: orderInfo.status,
+    providerOrderId: resolvedOrderId,
+    lastErrorCode: latestFailed?.error_code ?? intent.last_error_code,
+    lastErrorMessage: latestFailed?.error_description ?? intent.last_error_message,
+    recovered: false,
+  };
 }
 
 export async function processRazorpayWebhookRaw(params: {
@@ -712,117 +1639,366 @@ export async function processRazorpayWebhookRaw(params: {
     });
   }
 
-  const parsed = JSON.parse(params.rawBody.toString('utf8')) as {
+  const gatewayEnv = getActiveRazorpayEnvironment();
+
+  let parsed: {
     event?: string;
     payload?: {
-      payment?: {
+      payment?: { entity?: RazorpayPaymentFetchResult };
+      order?: {
         entity?: {
           id: string;
-          order_id: string | null;
           amount: number;
+          amount_paid?: number;
           currency: string;
           status: string;
-          method: string;
-          captured: boolean;
           notes?: { school_id?: string; intent_id?: string };
         };
       };
+      refund?: { entity?: RazorpayRefundResult };
     };
   };
+  try {
+    parsed = JSON.parse(params.rawBody.toString('utf8'));
+  } catch {
+    throw new DomainError({
+      code: ERROR_CODES.VALIDATION_FAILED,
+      message: 'Malformed Razorpay webhook JSON payload.',
+      httpStatus: 400,
+    });
+  }
 
   const eventId = params.eventId || crypto.createHash('sha256').update(params.rawBody).digest('hex');
   const eventType = parsed.event || 'unknown';
   const payloadHash = crypto.createHash('sha256').update(params.rawBody).digest('hex');
-  const entity = parsed.payload?.payment?.entity;
+
+  let paymentEntity = parsed.payload?.payment?.entity;
+  const orderEntity = parsed.payload?.order?.entity;
+  const refundEntity = parsed.payload?.refund?.entity;
+
+  // Outside transaction lock: if Razorpay sent order.paid without payment entity, inspect payments via API
+  if (eventType === 'order.paid' && !paymentEntity && orderEntity?.id) {
+    try {
+      const orderPayments = await fetchRazorpayOrderPayments(orderEntity.id);
+      paymentEntity = orderPayments.find((p) => p.captured && p.status === 'captured') ?? orderPayments[0];
+    } catch {
+      paymentEntity = undefined;
+    }
+  }
 
   return withTransaction(
     async (client) => {
+      // Never accept payload notes.school_id as authoritative ownership; derive school_id strictly from internal DB records.
+      const lookupOrderId = paymentEntity?.order_id || orderEntity?.id || null;
+      const lookupPaymentId = paymentEntity?.id || refundEntity?.payment_id || null;
+      const lookupRefundId = refundEntity?.id || null;
+
+      interface WebhookAttemptRow {
+        school_id: string;
+        student_id: string;
+        payer_profile_id: string;
+        intent_id: string;
+        amount_paise: string;
+        requested_allocations: AllocationInput[];
+        environment: RazorpayEnvironment;
+        provider_order_id: string;
+      }
+      let resolvedAttempt: WebhookAttemptRow | null = null;
+
+      if (lookupOrderId) {
+        const attRes = await client.query<WebhookAttemptRow>(
+          `SELECT pi.school_id, pi.student_id, pi.payer_profile_id, pi.id AS intent_id,
+                  pi.amount_paise::text, pi.requested_allocations, pa.environment, pa.provider_order_id
+           FROM public.payment_attempts pa
+           JOIN public.payment_intents pi ON pi.id = pa.intent_id
+           WHERE pa.provider_order_id = $1
+           LIMIT 1 FOR UPDATE OF pi`,
+          [lookupOrderId]
+        );
+        resolvedAttempt = attRes.rows[0] ?? null;
+      }
+
+      interface WebhookRefundRow {
+        id: string;
+        school_id: string;
+        payment_id: string;
+        method: 'cash' | 'upi';
+        environment: RazorpayEnvironment;
+        amount_paise: string;
+        status: string;
+        idempotency_key: string;
+        provider_payment_id: string | null;
+      }
+      let resolvedRefund: WebhookRefundRow | null = null;
+
+      if (eventType.startsWith('refund.') && (lookupRefundId || lookupPaymentId)) {
+        const refRes = await client.query<WebhookRefundRow>(
+          `SELECT r.id, r.school_id, r.payment_id, r.method, r.environment, r.amount_paise::text,
+                  r.status, r.idempotency_key, fp.provider_payment_id
+           FROM public.refunds r
+           JOIN public.fee_payments fp ON fp.id = r.payment_id AND fp.school_id = r.school_id
+           WHERE ($1::text IS NOT NULL AND r.provider_refund_id = $1)
+              OR ($2::text IS NOT NULL AND r.id::text = $2)
+              OR ($3::text IS NOT NULL AND fp.provider_payment_id = $3 AND r.amount_paise = $4 AND r.status IN ('requested', 'pending', 'uncertain'))
+           ORDER BY (r.provider_refund_id = $1) DESC NULLS LAST, r.requested_at ASC
+           LIMIT 1 FOR UPDATE OF r`,
+          [
+            lookupRefundId,
+            refundEntity?.notes?.refund_id ?? null,
+            lookupPaymentId,
+            refundEntity?.amount ?? -1,
+          ]
+        );
+        resolvedRefund = refRes.rows[0] ?? null;
+      }
+
+      const authoritativeSchoolId = resolvedAttempt?.school_id ?? resolvedRefund?.school_id ?? null;
+
       const insertEvt = await client.query<{ id: string }>(
         `INSERT INTO public.payment_webhook_events (
            school_id, provider, environment, provider_event_id, event_type, payload_sha256, payload_json, processing_state
-         ) VALUES ($1, 'razorpay', 'test', $2, $3, $4, $5::jsonb, 'received')
+         ) VALUES ($1, 'razorpay', $2, $3, $4, $5, $6::jsonb, 'received')
          ON CONFLICT (provider, environment, provider_event_id) DO NOTHING
          RETURNING id`,
-        [entity?.notes?.school_id ?? null, eventId, eventType, payloadHash, JSON.stringify(parsed)]
+        [authoritativeSchoolId, gatewayEnv, eventId, eventType, payloadHash, JSON.stringify(parsed)]
       );
 
       if (insertEvt.rowCount === 0) {
         return { duplicate: true, eventId };
       }
+      const webhookRowId = insertEvt.rows[0]!.id;
 
-      if ((eventType === 'payment.captured' || eventType === 'order.paid') && entity?.order_id) {
-        const attemptRes = await client.query<{
-          school_id: string;
-          student_id: string;
-          payer_profile_id: string;
-          intent_id: string;
-          amount_paise: string;
-          requested_allocations: AllocationInput[];
-          environment: 'test' | 'live';
-        }>(
-          `SELECT pi.school_id, pi.student_id, pi.payer_profile_id, pi.id AS intent_id,
-                  pi.amount_paise::text, pi.requested_allocations, pi.environment
-           FROM public.payment_attempts pa
-           JOIN public.payment_intents pi ON pi.id = pa.intent_id
-           WHERE pa.provider_order_id = $1
-           LIMIT 1 FOR UPDATE`,
-          [entity.order_id]
+      const quarantine = async (reason: string, issueType?: string, providerPayId?: string | null) => {
+        await client.query(
+          `UPDATE public.payment_webhook_events
+           SET processing_state = 'quarantined', error_message = $2, quarantine_reason = $2,
+               details_json = $3::jsonb, processed_at = now()
+           WHERE id = $1`,
+          [webhookRowId, reason, JSON.stringify({ eventType, gatewayEnv, lookupOrderId, lookupPaymentId, lookupRefundId })]
         );
-        const attempt = attemptRes.rows[0];
-        if (!attempt) {
-          await client.query(
-            `UPDATE public.payment_webhook_events SET processing_state = 'quarantined', error_message = 'Unknown order_id', processed_at = now() WHERE id = $1`,
-            [insertEvt.rows[0]!.id]
-          );
-          return { quarantined: true, eventId };
-        }
-
-        if (
-          entity.method !== 'upi' ||
-          entity.currency !== 'INR' ||
-          entity.amount !== Number(attempt.amount_paise)
-        ) {
-          await client.query(
-            `UPDATE public.payment_webhook_events SET processing_state = 'quarantined', error_message = 'Mismatch in method/currency/amount', processed_at = now() WHERE id = $1`,
-            [insertEvt.rows[0]!.id]
-          );
-          return { quarantined: true, eventId };
-        }
-
-        const alreadyPosted = await client.query<{ id: string }>(
-          `SELECT id FROM public.fee_payments WHERE provider_payment_id = $1 AND environment = $2 LIMIT 1`,
-          [entity.id, attempt.environment]
-        );
-
-        if (alreadyPosted.rowCount === 0) {
-          await lockAndPostAllocationsTx(client, {
-            schoolId: attempt.school_id,
-            studentId: attempt.student_id,
-            payerProfileId: attempt.payer_profile_id,
-            collectedBy: null,
-            intentId: attempt.intent_id,
-            method: 'upi',
-            environment: attempt.environment,
-            totalPaymentPaise: Number(attempt.amount_paise),
-            allocations: attempt.requested_allocations,
-            providerPaymentId: entity.id,
-            providerOrderId: entity.order_id,
-            idempotencyKey: `upi:${entity.id}`,
-            requestId: params.requestId,
-            allowSuspenseOnConflict: true,
+        if (authoritativeSchoolId && issueType && providerPayId) {
+          await upsertReconciliationAlertTx(client, {
+            schoolId: authoritativeSchoolId,
+            environment: gatewayEnv,
+            providerPaymentId: providerPayId,
+            providerOrderId: lookupOrderId,
+            intentId: resolvedAttempt?.intent_id ?? null,
+            refundId: resolvedRefund?.id ?? null,
+            expectedAmountPaise: resolvedAttempt ? Number(resolvedAttempt.amount_paise) : resolvedRefund ? Number(resolvedRefund.amount_paise) : null,
+            capturedAmountPaise: paymentEntity?.amount ?? refundEntity?.amount ?? null,
+            issueType,
+            details: { eventId, eventType, reason },
           });
-          await client.query(`UPDATE public.payment_intents SET status = 'posted', updated_at = now() WHERE id = $1`, [
-            attempt.intent_id,
-          ]);
         }
+        return { quarantined: true, reason, eventId };
+      };
+
+      if (eventType === 'payment.captured' || eventType === 'order.paid') {
+        if (!paymentEntity || !lookupOrderId) {
+          return quarantine('Missing captured payment or order identifier in webhook payload.');
+        }
+        if (!resolvedAttempt) {
+          return quarantine('Unknown Razorpay order_id (not present in local payment_attempts).');
+        }
+        if (resolvedAttempt.environment !== gatewayEnv) {
+          return quarantine(
+            `Environment mismatch: order created in ${resolvedAttempt.environment} but webhook verified under ${gatewayEnv}.`,
+            'env_mismatch',
+            paymentEntity.id
+          );
+        }
+        if (
+          (paymentEntity.notes?.school_id && paymentEntity.notes.school_id !== resolvedAttempt.school_id) ||
+          (orderEntity?.notes?.school_id && orderEntity.notes.school_id !== resolvedAttempt.school_id) ||
+          (paymentEntity.notes?.intent_id && paymentEntity.notes.intent_id !== resolvedAttempt.intent_id)
+        ) {
+          return quarantine('School or intent note mismatch on gateway payload.', 'school_mismatch', paymentEntity.id);
+        }
+        if (!paymentEntity.captured || paymentEntity.status !== 'captured') {
+          return quarantine('Webhook payment.captured/order.paid entity is not actually captured.', 'uncaptured_capture_event', paymentEntity.id);
+        }
+        if (paymentEntity.method !== 'upi' || paymentEntity.currency !== 'INR') {
+          return quarantine(
+            `Invalid payment method (${paymentEntity.method}) or currency (${paymentEntity.currency}).`,
+            'currency_or_method_mismatch',
+            paymentEntity.id
+          );
+        }
+        if (
+          paymentEntity.amount !== Number(resolvedAttempt.amount_paise) ||
+          (orderEntity && (orderEntity.amount !== Number(resolvedAttempt.amount_paise) || orderEntity.currency !== 'INR'))
+        ) {
+          return quarantine(
+            `Amount mismatch: expected ${resolvedAttempt.amount_paise}, received ${paymentEntity.amount}.`,
+            'amount_mismatch',
+            paymentEntity.id
+          );
+        }
+
+        await postVerifiedUpiPaymentTx(client, {
+          schoolId: resolvedAttempt.school_id,
+          studentId: resolvedAttempt.student_id,
+          payerProfileId: resolvedAttempt.payer_profile_id,
+          intentId: resolvedAttempt.intent_id,
+          environment: gatewayEnv,
+          amountPaise: Number(resolvedAttempt.amount_paise),
+          requestedAllocations: resolvedAttempt.requested_allocations,
+          providerOrderId: resolvedAttempt.provider_order_id,
+          providerPayment: paymentEntity,
+          source: 'webhook',
+          webhookEventId: eventId,
+          requestId: params.requestId,
+        });
+
+        await client.query(
+          `UPDATE public.payment_webhook_events SET processing_state = 'processed', processed_at = now() WHERE id = $1`,
+          [webhookRowId]
+        );
+        return { processed: true, eventId, eventType };
+      }
+
+      if (eventType === 'payment.failed') {
+        if (!resolvedAttempt) {
+          return quarantine('Unknown order_id for payment.failed webhook.');
+        }
+        if (resolvedAttempt.environment !== gatewayEnv) {
+          return quarantine('Environment mismatch on payment.failed webhook.', 'env_mismatch', paymentEntity?.id ?? lookupOrderId);
+        }
+        const failCode = paymentEntity?.error_code || 'payment_failed';
+        const failReason = paymentEntity?.error_description || 'UPI attempt failed at gateway.';
+
+        await client.query(
+          `UPDATE public.payment_attempts
+           SET provider_payment_id = COALESCE($2, provider_payment_id),
+               provider_status = CASE WHEN provider_status = 'captured' THEN provider_status ELSE 'failed' END,
+               failure_code = $3,
+               failure_reason = $4,
+               provider_payload = $5::jsonb,
+               webhook_event_id = $6,
+               updated_at = now()
+           WHERE intent_id = $1 AND provider_order_id = $7`,
+          [
+            resolvedAttempt.intent_id,
+            paymentEntity?.id ?? null,
+            failCode,
+            failReason,
+            JSON.stringify(paymentEntity ?? parsed),
+            eventId,
+            resolvedAttempt.provider_order_id,
+          ]
+        );
+
+        await client.query(
+          `UPDATE public.payment_intents
+           SET last_error_code = $2,
+               last_error_message = $3,
+               status = CASE WHEN status IN ('posted', 'suspense_review', 'refunded') THEN status ELSE status END,
+               updated_by_source = 'webhook',
+               updated_at = now()
+           WHERE id = $1`,
+          [resolvedAttempt.intent_id, failCode, failReason]
+        );
+
+        await client.query(
+          `UPDATE public.payment_webhook_events SET processing_state = 'processed', processed_at = now() WHERE id = $1`,
+          [webhookRowId]
+        );
+        return { processed: true, eventId, eventType };
+      }
+
+      if (eventType === 'refund.processed') {
+        if (!refundEntity) {
+          return quarantine('Missing refund entity on refund.processed webhook.');
+        }
+        if (!resolvedRefund) {
+          return quarantine('Unknown internal refund record for refund.processed webhook.');
+        }
+        if (resolvedRefund.environment !== gatewayEnv) {
+          return quarantine('Environment mismatch on refund.processed webhook.', 'env_mismatch', refundEntity.payment_id || refundEntity.id);
+        }
+        if (
+          (refundEntity.currency && refundEntity.currency !== 'INR') ||
+          Number(refundEntity.amount) !== Number(resolvedRefund.amount_paise)
+        ) {
+          return quarantine('Amount or currency mismatch on refund.processed webhook.', 'amount_mismatch', refundEntity.payment_id || refundEntity.id);
+        }
+
+        await finalizeConfirmedRefundTx(client, {
+          schoolId: resolvedRefund.school_id,
+          refundId: resolvedRefund.id,
+          actorId: null,
+          actorRole: 'system_webhook',
+          providerRefundId: refundEntity.id,
+          providerStatus: 'processed',
+          providerPayload: refundEntity,
+          requestId: params.requestId,
+        });
+
+        await client.query(
+          `UPDATE public.payment_webhook_events SET processing_state = 'processed', processed_at = now() WHERE id = $1`,
+          [webhookRowId]
+        );
+        return { processed: true, eventId, eventType };
+      }
+
+      if (eventType === 'refund.failed') {
+        if (!refundEntity || !resolvedRefund) {
+          return quarantine('Unknown refund entity on refund.failed webhook.');
+        }
+        if (resolvedRefund.environment !== gatewayEnv) {
+          return quarantine('Environment mismatch on refund.failed webhook.', 'env_mismatch', refundEntity.payment_id || refundEntity.id);
+        }
+
+        await client.query(
+          `UPDATE public.refunds
+           SET status = CASE WHEN status = 'confirmed' THEN 'confirmed' ELSE 'failed' END,
+               provider_refund_id = COALESCE($2, provider_refund_id),
+               provider_status = 'failed',
+               failure_reason = $3,
+               provider_payload = $4::jsonb,
+               updated_at = now()
+           WHERE id = $1`,
+          [
+            resolvedRefund.id,
+            refundEntity.id,
+            'Razorpay webhook reported refund.failed; student fee ledger left unchanged.',
+            JSON.stringify(refundEntity),
+          ]
+        );
+
+        await upsertReconciliationAlertTx(client, {
+          schoolId: resolvedRefund.school_id,
+          environment: gatewayEnv,
+          providerPaymentId: resolvedRefund.provider_payment_id || refundEntity.payment_id || refundEntity.id,
+          paymentId: resolvedRefund.payment_id,
+          refundId: resolvedRefund.id,
+          expectedAmountPaise: Number(resolvedRefund.amount_paise),
+          capturedAmountPaise: 0,
+          issueType: 'refund_failed',
+          details: { eventId, providerRefundId: refundEntity.id },
+        });
+
+        await completeIdempotencyKey(client, {
+          schoolId: resolvedRefund.school_id,
+          scope: 'payment.refund',
+          key: resolvedRefund.idempotency_key,
+          status: 'failed',
+          responseStatus: 422,
+          responseBody: { refundId: resolvedRefund.id, status: 'failed', providerRefundId: refundEntity.id },
+        });
+
+        await client.query(
+          `UPDATE public.payment_webhook_events SET processing_state = 'processed', processed_at = now() WHERE id = $1`,
+          [webhookRowId]
+        );
+        return { processed: true, eventId, eventType };
       }
 
       await client.query(
-        `UPDATE public.payment_webhook_events SET processing_state = 'processed', processed_at = now() WHERE id = $1`,
-        [insertEvt.rows[0]!.id]
+        `UPDATE public.payment_webhook_events SET processing_state = 'ignored', processed_at = now() WHERE id = $1`,
+        [webhookRowId]
       );
-
-      return { processed: true, eventId };
+      return { processed: false, ignored: true, eventId, eventType };
     },
     { retrySerialization: true }
   );
@@ -853,11 +2029,12 @@ export async function refundOrReversePayment(params: {
     const payRes = await client.query<{
       id: string;
       method: 'cash' | 'upi';
+      environment: RazorpayEnvironment;
       amount_paise: string;
       status: string;
       provider_payment_id: string | null;
     }>(
-      `SELECT id, method, amount_paise::text, status, provider_payment_id
+      `SELECT id, method, environment, amount_paise::text, status, provider_payment_id
        FROM public.fee_payments
        WHERE id = $1 AND school_id = $2 FOR UPDATE`,
       [params.paymentId, params.actor.schoolId]
@@ -866,136 +2043,224 @@ export async function refundOrReversePayment(params: {
     if (!payment || payment.status === 'refunded' || payment.status === 'reversed') {
       throw new DomainError({ code: ERROR_CODES.VERSION_CONFLICT, message: 'Payment cannot be refunded/reversed again.', httpStatus: 409 });
     }
+    if (payment.method === 'upi') {
+      const gatewayEnv = getActiveRazorpayEnvironment();
+      if (!payment.provider_payment_id) {
+        throw new DomainError({
+          code: ERROR_CODES.VALIDATION_FAILED,
+          message: 'Online UPI payment lacks a Razorpay payment reference and cannot be refunded online.',
+          httpStatus: 422,
+        });
+      }
+      if (payment.environment !== gatewayEnv) {
+        throw new DomainError({
+          code: ERROR_CODES.VALIDATION_FAILED,
+          message: `Cannot refund a ${payment.environment} UPI payment while active gateway mode is ${gatewayEnv}.`,
+          httpStatus: 409,
+        });
+      }
+    }
+
     const priorRefRes = await client.query<{ refunded_paise: string }>(
       `SELECT COALESCE(SUM(amount_paise), 0)::text AS refunded_paise
        FROM public.refunds
-       WHERE school_id = $1 AND payment_id = $2 AND status IN ('pending', 'confirmed')`,
+       WHERE school_id = $1 AND payment_id = $2 AND status IN ('requested', 'pending', 'confirmed', 'uncertain')`,
       [params.actor.schoolId, payment.id]
     );
-    const alreadyRefundedPaise = Number(priorRefRes.rows[0]?.refunded_paise ?? 0);
-    const remainingRefundablePaise = Number(payment.amount_paise) - alreadyRefundedPaise;
+    const alreadyReservedOrConfirmed = Number(priorRefRes.rows[0]?.refunded_paise ?? 0);
+    const remainingRefundablePaise = Number(payment.amount_paise) - alreadyReservedOrConfirmed;
     if (params.amountPaise > remainingRefundablePaise) {
       throw new DomainError({
         code: ERROR_CODES.VALIDATION_FAILED,
-        message: 'Refund exceeds remaining refundable balance on this payment.',
+        message: 'Refund exceeds remaining refundable balance (including pending/uncertain refunds) on this payment.',
         httpStatus: 422,
       });
     }
 
     const refRes = await client.query<{ id: string }>(
-      `INSERT INTO public.refunds (school_id, payment_id, method, amount_paise, reason, status, authorized_by, idempotency_key)
-       VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7)
+      `INSERT INTO public.refunds (
+         school_id, payment_id, method, environment, amount_paise, reason, status, authorized_by, idempotency_key
+       ) VALUES ($1, $2, $3, $4, $5, $6, 'requested', $7, $8)
        RETURNING id`,
-      [params.actor.schoolId, payment.id, payment.method, params.amountPaise, params.reason, params.actor.userId, params.idempotencyKey]
+      [
+        params.actor.schoolId,
+        payment.id,
+        payment.method,
+        payment.environment,
+        params.amountPaise,
+        params.reason,
+        params.actor.userId,
+        params.idempotencyKey,
+      ]
     );
 
     return {
       refundId: refRes.rows[0]!.id,
       method: payment.method,
+      environment: payment.environment,
+      paymentStatus: payment.status,
       providerPaymentId: payment.provider_payment_id,
-      fullPaymentPaise: Number(payment.amount_paise),
-      alreadyRefundedPaise,
     };
   });
 
   if ('replayed' in prep) return prep.replayed;
 
-  let providerRefundId: string | null = null;
-  if (prep.method === 'upi' && prep.providerPaymentId) {
-    const rpRefund = await createRazorpayRefund({
-      providerPaymentId: prep.providerPaymentId,
-      amountPaise: params.amountPaise,
-      notes: { reason: params.reason },
-    });
-    providerRefundId = rpRefund.id;
+  if (prep.method === 'cash') {
+    return withTransaction(
+      (client) =>
+        finalizeConfirmedRefundTx(client, {
+          schoolId: params.actor.schoolId,
+          refundId: prep.refundId,
+          actorId: params.actor.userId,
+          actorRole: params.actor.activeRole,
+          providerRefundId: null,
+          providerStatus: 'cash_confirmed',
+          requestId: params.requestId,
+        }),
+      { retrySerialization: true }
+    );
   }
 
-  return withTransaction(async (client) => {
-    const totalRefundedAfter = (prep.alreadyRefundedPaise ?? 0) + params.amountPaise;
-    const newPayStatus =
-      totalRefundedAfter >= prep.fullPaymentPaise
-        ? prep.method === 'cash'
-          ? 'reversed'
-          : 'refunded'
-        : 'partially_refunded';
+  let rpRefund: RazorpayRefundResult;
+  try {
+    rpRefund = await createRazorpayRefund({
+      providerPaymentId: prep.providerPaymentId!,
+      amountPaise: params.amountPaise,
+      idempotencyKey: `sms-ref-${prep.refundId}`,
+      notes: {
+        school_id: params.actor.schoolId,
+        payment_id: params.paymentId,
+        refund_id: prep.refundId,
+        reason: params.reason,
+      },
+    });
+  } catch (err) {
+    const uncertain = err instanceof RazorpayProviderError ? err.uncertain : true;
+    const errMsg = err instanceof Error ? err.message : 'Razorpay refund initiation error';
 
-    await client.query(
-      `UPDATE public.refunds SET status = 'confirmed', provider_refund_id = $2, confirmed_at = now(), updated_at = now() WHERE id = $1`,
-      [prep.refundId, providerRefundId]
-    );
-
-    await client.query(`UPDATE public.fee_payments SET status = $2 WHERE id = $1`, [params.paymentId, newPayStatus]);
-
-    // Reverse allocations back onto student_fees non-destructively (never DELETE!),
-    // subtracting any previously confirmed partial reversals so cumulative partial refunds
-    // advance cleanly across all allocated charges.
-    let remainingToReverse = params.amountPaise;
-    const allocs = await client.query<{ id: string; student_fee_id: string; reversible_paise: string }>(
-      `SELECT pa.id,
-              pa.student_fee_id,
-              GREATEST(
-                0,
-                pa.amount_paise - COALESCE((
-                  SELECT SUM(rev.amount_paise)
-                  FROM public.payment_allocations rev
-                  WHERE rev.school_id = pa.school_id
-                    AND rev.reverses_allocation_id = pa.id
-                    AND rev.is_reversal = true
-                ), 0)
-              )::text AS reversible_paise
-       FROM public.payment_allocations pa
-       WHERE pa.school_id = $1
-         AND pa.payment_id = $2
-         AND pa.is_reversal = false
-       ORDER BY pa.posted_at DESC`,
-      [params.actor.schoolId, params.paymentId]
-    );
-
-    for (const al of allocs.rows) {
-      if (remainingToReverse <= 0) break;
-      const reversiblePaise = Number(al.reversible_paise);
-      if (reversiblePaise <= 0) continue;
-      const revAmount = Math.min(remainingToReverse, reversiblePaise);
+    await withTransaction(async (client) => {
       await client.query(
-        `INSERT INTO public.payment_allocations (school_id, payment_id, student_fee_id, amount_paise, is_reversal, reverses_allocation_id)
-         VALUES ($1, $2, $3, $4, true, $5)`,
-        [params.actor.schoolId, params.paymentId, al.student_fee_id, revAmount, al.id]
+        `UPDATE public.refunds
+         SET status = $2, failure_reason = $3, updated_at = now()
+         WHERE id = $1 AND status = 'requested'`,
+        [prep.refundId, uncertain ? 'uncertain' : 'failed', errMsg]
       );
-      await client.query(
-        `UPDATE public.student_fees
-         SET paid_paise = GREATEST(0, paid_paise - $2),
-             status = CASE
-               WHEN GREATEST(0, paid_paise - $2) >= GREATEST(0, amount_paise - discount_paise) THEN 'paid'
-               WHEN GREATEST(0, paid_paise - $2) = 0 THEN 'due'
-               ELSE 'partial'
-             END,
-             version = version + 1,
-             updated_at = now()
-         WHERE id = $1`,
-        [al.student_fee_id, revAmount]
-      );
-      remainingToReverse -= revAmount;
+      if (uncertain) {
+        await upsertReconciliationAlertTx(client, {
+          schoolId: params.actor.schoolId,
+          environment: prep.environment,
+          providerPaymentId: prep.providerPaymentId!,
+          paymentId: params.paymentId,
+          refundId: prep.refundId,
+          expectedAmountPaise: params.amountPaise,
+          capturedAmountPaise: null,
+          issueType: 'refund_uncertain',
+          details: { error: errMsg },
+        });
+      } else {
+        await completeIdempotencyKey(client, {
+          schoolId: params.actor.schoolId,
+          scope: 'payment.refund',
+          key: params.idempotencyKey,
+          status: 'failed',
+          responseStatus: 422,
+          responseBody: { refundId: prep.refundId, status: 'failed', message: errMsg },
+        });
+      }
+    }).catch(() => undefined);
+
+    if (uncertain) {
+      return {
+        refundId: prep.refundId,
+        status: 'uncertain' as const,
+        providerRefundId: null,
+        paymentStatus: prep.paymentStatus,
+        message: 'Razorpay refund outcome is uncertain after timeout/network error. Status refresh / reconciliation will resolve it safely.',
+      };
     }
+    throw err;
+  }
+
+  if (rpRefund.status === 'processed') {
+    return withTransaction(
+      (client) =>
+        finalizeConfirmedRefundTx(client, {
+          schoolId: params.actor.schoolId,
+          refundId: prep.refundId,
+          actorId: params.actor.userId,
+          actorRole: params.actor.activeRole,
+          providerRefundId: rpRefund.id,
+          providerStatus: rpRefund.status,
+          providerPayload: rpRefund,
+          requestId: params.requestId,
+        }),
+      { retrySerialization: true }
+    );
+  }
+
+  if (rpRefund.status === 'failed') {
+    await withTransaction(async (client) => {
+      await client.query(
+        `UPDATE public.refunds
+         SET status = 'failed', provider_refund_id = $2, provider_status = 'failed',
+             provider_payload = $3::jsonb, failure_reason = 'Razorpay declined or failed refund immediately.', updated_at = now()
+         WHERE id = $1`,
+        [prep.refundId, rpRefund.id, JSON.stringify(rpRefund)]
+      );
+      await completeIdempotencyKey(client, {
+        schoolId: params.actor.schoolId,
+        scope: 'payment.refund',
+        key: params.idempotencyKey,
+        status: 'failed',
+        responseStatus: 422,
+        responseBody: { refundId: prep.refundId, status: 'failed', providerRefundId: rpRefund.id },
+      });
+    });
+    throw new DomainError({
+      code: ERROR_CODES.PROVIDER_UNAVAILABLE,
+      message: 'Razorpay rejected or failed the refund immediately; student fee ledger was left unchanged.',
+      httpStatus: 422,
+    });
+  }
+
+  // Pending bank/NPCI settlement (do NOT mark student fee unpaid until refund.processed confirms!)
+  return withTransaction(async (client) => {
+    await client.query(
+      `UPDATE public.refunds
+       SET status = 'pending',
+           provider_refund_id = $2,
+           provider_status = $3,
+           provider_payload = $4::jsonb,
+           updated_at = now()
+       WHERE id = $1`,
+      [prep.refundId, rpRefund.id, rpRefund.status || 'pending', JSON.stringify(rpRefund)]
+    );
 
     await writeAuditLog(client, {
       schoolId: params.actor.schoolId,
       actorId: params.actor.userId,
       actorRole: params.actor.activeRole,
-      operation: 'payment.refund_confirmed',
+      operation: 'payment.refund_pending',
       resourceType: 'refund',
       resourceId: prep.refundId,
       requestId: params.requestId,
       reason: params.reason,
-      changes: { amountPaise: params.amountPaise, providerRefundId },
+      changes: { amountPaise: params.amountPaise, providerRefundId: rpRefund.id, providerStatus: rpRefund.status },
     });
 
-    const body = { refundId: prep.refundId, status: 'confirmed', providerRefundId, paymentStatus: newPayStatus };
+    const body = {
+      refundId: prep.refundId,
+      status: 'pending' as const,
+      providerRefundId: rpRefund.id,
+      providerStatus: rpRefund.status,
+      paymentStatus: prep.paymentStatus,
+    };
     await completeIdempotencyKey(client, {
       schoolId: params.actor.schoolId,
       scope: 'payment.refund',
       key: params.idempotencyKey,
       status: 'completed',
-      responseStatus: 200,
+      responseStatus: 202,
       responseBody: body,
     });
     return body;
@@ -1817,39 +3082,92 @@ export async function recordCashClosing(params: {
 export async function listReconciliationsAndPayments(actor: AuthenticatedActor) {
   requirePermission(actor, 'finance.read');
 
-  const [reconsRes, intentsRes, paymentsRes] = await Promise.all([
+  const [reconsRes, intentsRes, paymentsRes, refundsRes, upiAggRes] = await Promise.all([
     dbQuery(
       `SELECT * FROM public.payment_reconciliations WHERE school_id = $1 ORDER BY created_at DESC LIMIT 50`,
       [actor.schoolId]
     ),
     dbQuery(
       `SELECT pi.id, pi.student_id, st.admission_number, (st.first_name || ' ' || st.last_name) AS student_name,
-              pi.amount_paise::text, pi.status, pi.reservation_expires_at, pi.created_at,
-              pa.provider_order_id
+              pi.amount_paise::text, pi.environment, pi.status, pi.reservation_expires_at,
+              pi.last_error_code, pi.last_error_message, pi.created_at, pa.provider_order_id
        FROM public.payment_intents pi
        JOIN public.students st ON st.id = pi.student_id
        LEFT JOIN public.payment_attempts pa ON pa.intent_id = pi.id
-       WHERE pi.school_id = $1 AND pi.status IN ('order_pending', 'checkout_pending', 'uncertain', 'expired')
+       WHERE pi.school_id = $1 AND pi.status IN ('order_pending', 'checkout_pending', 'authorized', 'uncertain', 'failed', 'expired')
        ORDER BY pi.created_at DESC LIMIT 50`,
       [actor.schoolId]
     ),
     dbQuery(
       `SELECT fp.id, fp.student_id, st.admission_number, (st.first_name || ' ' || st.last_name) AS student_name,
-              fp.method, fp.amount_paise::text, fp.status, fp.collection_date::text, fp.posted_at,
-              r.receipt_number, fp.provider_payment_id, fp.remarks
+              fp.method, fp.environment, fp.amount_paise::text, fp.gateway_fee_paise::text,
+              fp.gateway_tax_paise::text, fp.net_settlement_paise::text, fp.status,
+              fp.collection_date::text, fp.posted_at, r.receipt_number,
+              fp.provider_payment_id, fp.provider_order_id, fp.utr_number, fp.upi_vpa, fp.remarks
        FROM public.fee_payments fp
        JOIN public.students st ON st.id = fp.student_id
        LEFT JOIN public.receipts r ON r.payment_id = fp.id
        WHERE fp.school_id = $1
-       ORDER BY fp.posted_at DESC LIMIT 50`,
+       ORDER BY fp.posted_at DESC LIMIT 60`,
+      [actor.schoolId]
+    ),
+    dbQuery(
+      `SELECT ref.id, ref.payment_id, ref.method, ref.environment, ref.amount_paise::text,
+              ref.status, ref.provider_refund_id, ref.provider_status, ref.failure_reason,
+              ref.reason, ref.requested_at, ref.confirmed_at,
+              fp.provider_payment_id, st.admission_number, (st.first_name || ' ' || st.last_name) AS student_name,
+              rcpt.receipt_number
+       FROM public.refunds ref
+       JOIN public.fee_payments fp ON fp.id = ref.payment_id AND fp.school_id = ref.school_id
+       JOIN public.students st ON st.id = fp.student_id
+       LEFT JOIN public.receipts rcpt ON rcpt.payment_id = fp.id
+       WHERE ref.school_id = $1
+       ORDER BY ref.created_at DESC LIMIT 50`,
+      [actor.schoolId]
+    ),
+    dbQuery<{
+      upi_gross_paise: string;
+      upi_fee_paise: string;
+      upi_tax_paise: string;
+      upi_net_paise: string;
+      upi_count: string;
+      upi_refunded_confirmed_paise: string;
+      upi_refunded_pending_paise: string;
+    }>(
+      `SELECT
+         COALESCE((SELECT SUM(amount_paise) FROM public.fee_payments WHERE school_id = $1 AND method = 'upi' AND status IN ('posted', 'partially_refunded', 'refunded')), 0)::text AS upi_gross_paise,
+         COALESCE((SELECT SUM(gateway_fee_paise) FROM public.fee_payments WHERE school_id = $1 AND method = 'upi'), 0)::text AS upi_fee_paise,
+         COALESCE((SELECT SUM(gateway_tax_paise) FROM public.fee_payments WHERE school_id = $1 AND method = 'upi'), 0)::text AS upi_tax_paise,
+         COALESCE((SELECT SUM(COALESCE(net_settlement_paise, amount_paise - gateway_fee_paise)) FROM public.fee_payments WHERE school_id = $1 AND method = 'upi' AND status IN ('posted', 'partially_refunded', 'refunded')), 0)::text AS upi_net_paise,
+         (SELECT count(*) FROM public.fee_payments WHERE school_id = $1 AND method = 'upi')::text AS upi_count,
+         COALESCE((SELECT SUM(amount_paise) FROM public.refunds WHERE school_id = $1 AND method = 'upi' AND status = 'confirmed'), 0)::text AS upi_refunded_confirmed_paise,
+         COALESCE((SELECT SUM(amount_paise) FROM public.refunds WHERE school_id = $1 AND method = 'upi' AND status IN ('requested', 'pending', 'uncertain')), 0)::text AS upi_refunded_pending_paise`,
       [actor.schoolId]
     ),
   ]);
 
+  const agg = upiAggRes.rows[0];
+
   return {
     reconciliations: reconsRes.rows,
     pendingIntents: intentsRes.rows.map((i) => ({ ...i, amountPaise: Number(i.amount_paise) })),
-    recentPayments: paymentsRes.rows.map((p) => ({ ...p, amountPaise: Number(p.amount_paise) })),
+    recentPayments: paymentsRes.rows.map((p) => ({
+      ...p,
+      amountPaise: Number(p.amount_paise),
+      gatewayFeePaise: Number(p.gateway_fee_paise ?? 0),
+      gatewayTaxPaise: Number(p.gateway_tax_paise ?? 0),
+      netSettlementPaise: p.net_settlement_paise !== null ? Number(p.net_settlement_paise) : null,
+    })),
+    refunds: refundsRes.rows.map((r) => ({ ...r, amountPaise: Number(r.amount_paise) })),
+    upiSummary: {
+      grossPaise: Number(agg?.upi_gross_paise ?? 0),
+      gatewayFeePaise: Number(agg?.upi_fee_paise ?? 0),
+      gatewayTaxPaise: Number(agg?.upi_tax_paise ?? 0),
+      netSettlementPaise: Number(agg?.upi_net_paise ?? 0),
+      count: Number(agg?.upi_count ?? 0),
+      refundedConfirmedPaise: Number(agg?.upi_refunded_confirmed_paise ?? 0),
+      refundedPendingPaise: Number(agg?.upi_refunded_pending_paise ?? 0),
+    },
   };
 }
 
@@ -1890,144 +3208,204 @@ export async function reconcileStaleUpiPaymentsJob(schoolIdFilter?: string) {
   const onlineEnabled = isOnlinePaymentActivated();
   const razorpayReady = isRazorpayConfigured();
 
-  if (!onlineEnabled) {
-    // Check unresolved intents read-only first: never disable recovery of prior intents if Razorpay keys are active,
-    // and never abandon/release reservations if zero intents exist or Razorpay credentials are unavailable.
-    const unresolvedRes = await dbQuery<{ cnt: string }>(
+  const [unresolvedIntentRes, unresolvedRefundRes] = await Promise.all([
+    dbQuery<{ cnt: string }>(
       `SELECT count(*)::text AS cnt
        FROM public.payment_intents
-       WHERE status IN ('order_pending', 'checkout_pending', 'uncertain')
+       WHERE status IN ('order_pending', 'checkout_pending', 'authorized', 'uncertain')
          ${schoolIdFilter ? 'AND school_id = $1' : ''}`,
       schoolIdFilter ? [schoolIdFilter] : []
-    );
-    const unresolvedReservedCount = Number(unresolvedRes.rows[0]?.cnt ?? 0);
+    ),
+    dbQuery<{ cnt: string }>(
+      `SELECT count(*)::text AS cnt
+       FROM public.refunds
+       WHERE method = 'upi' AND status IN ('requested', 'pending', 'uncertain')
+         ${schoolIdFilter ? 'AND school_id = $1' : ''}`,
+      schoolIdFilter ? [schoolIdFilter] : []
+    ),
+  ]);
 
-    if (unresolvedReservedCount === 0 || !razorpayReady) {
-      const reason =
-        unresolvedReservedCount === 0
-          ? 'online_payment_disabled_no_pending'
-          : 'razorpay_unavailable_preserving_intents';
-      const summary = {
-        skipped: true,
-        onlinePaymentEnabled: false,
-        razorpayConfigured: razorpayReady,
-        reason,
-        checked: 0,
-        unresolvedReservedCount,
-        postedRecovered: 0,
-        expiredReleased: 0,
-        uncertainSkipped: unresolvedReservedCount,
-      };
-      await dbQuery(
-        `INSERT INTO public.job_runs (job_name, status, details_json, finished_at)
-         VALUES ('finance.reconcile_payments', 'succeeded', $1::jsonb, now())`,
-        [JSON.stringify(summary)]
-      ).catch(() => undefined);
+  const unresolvedReservedCount = Number(unresolvedIntentRes.rows[0]?.cnt ?? 0);
+  const unresolvedRefundCount = Number(unresolvedRefundRes.rows[0]?.cnt ?? 0);
 
-      return summary;
-    }
+  if ((!onlineEnabled && unresolvedReservedCount === 0 && unresolvedRefundCount === 0) || (!razorpayReady && (unresolvedReservedCount > 0 || unresolvedRefundCount > 0))) {
+    const reason = !razorpayReady
+      ? 'razorpay_unavailable_preserving_intents'
+      : 'online_payment_disabled_no_pending';
+    const summary = {
+      skipped: true,
+      onlinePaymentEnabled: onlineEnabled,
+      razorpayConfigured: razorpayReady,
+      reason,
+      checked: 0,
+      unresolvedReservedCount,
+      unresolvedRefundCount,
+      postedRecovered: 0,
+      expiredReleased: 0,
+      uncertainSkipped: unresolvedReservedCount + unresolvedRefundCount,
+      refundsConfirmed: 0,
+      refundsFailed: 0,
+    };
+    await dbQuery(
+      `INSERT INTO public.job_runs (job_name, status, details_json, finished_at)
+       VALUES ('finance.reconcile_payments', 'succeeded', $1::jsonb, now())`,
+      [JSON.stringify(summary)]
+    ).catch(() => undefined);
+
+    return summary;
   }
 
-  const staleIntents = await dbQuery<{
-    id: string;
-    school_id: string;
-    student_id: string;
-    payer_profile_id: string;
-    amount_paise: string;
-    requested_allocations: AllocationInput[];
-    environment: 'test' | 'live';
-    reservation_expires_at: Date;
-    provider_order_id: string | null;
-  }>(
-    `SELECT pi.id, pi.school_id, pi.student_id, pi.payer_profile_id, pi.amount_paise::text,
-            pi.requested_allocations, pi.environment, pi.reservation_expires_at,
-            pa.provider_order_id
-     FROM public.payment_intents pi
-     LEFT JOIN public.payment_attempts pa ON pa.intent_id = pi.id
-     WHERE pi.status IN ('order_pending', 'checkout_pending', 'uncertain')
-       ${schoolIdFilter ? 'AND pi.school_id = $1' : ''}
-     ORDER BY pi.created_at ASC
-     LIMIT 30`,
-    schoolIdFilter ? [schoolIdFilter] : []
-  );
+  const activeGatewayEnv = razorpayReady ? getActiveRazorpayEnvironment() : null;
+
+  const [staleIntents, staleRefunds] = await Promise.all([
+    dbQuery<{
+      id: string;
+      school_id: string;
+      student_id: string;
+      payer_profile_id: string;
+      amount_paise: string;
+      requested_allocations: AllocationInput[];
+      environment: 'test' | 'live';
+      reservation_expires_at: Date;
+      provider_order_id: string | null;
+    }>(
+      `SELECT pi.id, pi.school_id, pi.student_id, pi.payer_profile_id, pi.amount_paise::text,
+              pi.requested_allocations, pi.environment, pi.reservation_expires_at,
+              pa.provider_order_id
+       FROM public.payment_intents pi
+       LEFT JOIN public.payment_attempts pa ON pa.intent_id = pi.id
+       WHERE pi.status IN ('order_pending', 'checkout_pending', 'authorized', 'uncertain')
+         ${schoolIdFilter ? 'AND pi.school_id = $1' : ''}
+       ORDER BY pi.created_at ASC
+       LIMIT 30`,
+      schoolIdFilter ? [schoolIdFilter] : []
+    ),
+    dbQuery<{
+      id: string;
+      school_id: string;
+      payment_id: string;
+      environment: RazorpayEnvironment;
+      amount_paise: string;
+      status: string;
+      provider_refund_id: string | null;
+      provider_payment_id: string | null;
+      idempotency_key: string;
+    }>(
+      `SELECT r.id, r.school_id, r.payment_id, r.environment, r.amount_paise::text, r.status,
+              r.provider_refund_id, fp.provider_payment_id, r.idempotency_key
+       FROM public.refunds r
+       JOIN public.fee_payments fp ON fp.id = r.payment_id AND fp.school_id = r.school_id
+       WHERE r.method = 'upi'
+         AND r.status IN ('requested', 'pending', 'uncertain')
+         ${schoolIdFilter ? 'AND r.school_id = $1' : ''}
+       ORDER BY r.requested_at ASC
+       LIMIT 30`,
+      schoolIdFilter ? [schoolIdFilter] : []
+    ),
+  ]);
 
   let postedRecovered = 0;
   let expiredReleased = 0;
   let uncertainSkipped = 0;
+  let refundsConfirmed = 0;
+  let refundsFailed = 0;
 
   for (const intent of staleIntents.rows) {
-    let recoveredPayment: { id: string; order_id: string | null } | null = null;
+    if (!activeGatewayEnv || intent.environment !== activeGatewayEnv) {
+      uncertainSkipped++;
+      continue;
+    }
+
+    let orderId = intent.provider_order_id;
+    let recoveredPayment: RazorpayPaymentFetchResult | null = null;
     let hasAuthorizedPendingCapture = false;
     let providerLookupConfirmedEmpty = false;
     let providerLookupFailed = false;
 
-    if (intent.provider_order_id) {
-      if (!isRazorpayConfigured()) {
-        // Cannot verify gateway status without Razorpay credentials; keep reservation protected as uncertain
-        providerLookupFailed = true;
-      } else {
-        try {
-          const payments = await fetchRazorpayOrderPayments(intent.provider_order_id);
-          const validCap = payments.find(
-            (p) =>
-              p.captured &&
-              p.status === 'captured' &&
-              p.currency === 'INR' &&
-              p.method === 'upi' &&
-              p.amount === Number(intent.amount_paise)
+    try {
+      if (!orderId) {
+        const receiptRef = `INT-${intent.id.slice(0, 12)}`;
+        const recoveredOrder = await fetchRazorpayOrderByReceipt(receiptRef);
+        if (recoveredOrder) {
+          orderId = recoveredOrder.id;
+          await dbQuery(
+            `INSERT INTO public.payment_attempts (school_id, intent_id, provider, environment, provider_order_id, provider_status, amount_paise, receipt_ref)
+             VALUES ($1, $2, 'razorpay', $3, $4, $5, $6, $7)
+             ON CONFLICT (provider_order_id) DO NOTHING`,
+            [intent.school_id, intent.id, intent.environment, recoveredOrder.id, recoveredOrder.status, recoveredOrder.amount, receiptRef]
           );
-          if (validCap) {
-            recoveredPayment = { id: validCap.id, order_id: validCap.order_id };
-          } else if (payments.some((p) => p.status === 'authorized' && !p.captured)) {
+        }
+      }
+
+      if (orderId) {
+        const payments = await fetchRazorpayOrderPayments(orderId);
+        const validCap = payments.find(
+          (p) =>
+            p.captured &&
+            p.status === 'captured' &&
+            p.currency === 'INR' &&
+            p.method === 'upi' &&
+            p.amount === Number(intent.amount_paise)
+        );
+        if (validCap) {
+          recoveredPayment = validCap;
+        } else {
+          const anomalous = payments.find((p) => p.captured || p.status === 'captured');
+          if (anomalous) {
+            await withTransaction(async (client) => {
+              await upsertReconciliationAlertTx(client, {
+                schoolId: intent.school_id,
+                environment: intent.environment,
+                providerPaymentId: anomalous.id,
+                providerOrderId: orderId,
+                intentId: intent.id,
+                expectedAmountPaise: Number(intent.amount_paise),
+                capturedAmountPaise: anomalous.amount,
+                issueType: 'amount_mismatch',
+                details: { method: anomalous.method, currency: anomalous.currency, source: 'cron_reconcile' },
+              });
+            });
+            uncertainSkipped++;
+            continue;
+          }
+          if (payments.some((p) => p.status === 'authorized' && !p.captured)) {
             hasAuthorizedPendingCapture = true;
           } else {
             providerLookupConfirmedEmpty = true;
           }
-        } catch {
-          providerLookupFailed = true;
         }
+      } else {
+        providerLookupConfirmedEmpty = true;
       }
-    } else if (intent.environment === 'test') {
-      providerLookupConfirmedEmpty = true;
-    } else {
+    } catch {
+      // Defect C fix ensures provider HTTP 401/403/429/5xx throws -> keeps reservation safe!
       providerLookupFailed = true;
     }
 
-    if (recoveredPayment) {
+    if (recoveredPayment && orderId) {
       await withTransaction(
-        async (client) => {
-          const exists = await client.query<{ id: string }>(
-            `SELECT id FROM public.fee_payments WHERE provider_payment_id = $1 AND environment = $2 LIMIT 1`,
-            [recoveredPayment!.id, intent.environment]
-          );
-          if (exists.rowCount === 0) {
-            await lockAndPostAllocationsTx(client, {
-              schoolId: intent.school_id,
-              studentId: intent.student_id,
-              payerProfileId: intent.payer_profile_id,
-              collectedBy: null,
-              intentId: intent.id,
-              method: 'upi',
-              environment: intent.environment,
-              totalPaymentPaise: Number(intent.amount_paise),
-              allocations: intent.requested_allocations,
-              providerPaymentId: recoveredPayment!.id,
-              providerOrderId: intent.provider_order_id,
-              idempotencyKey: `upi:${recoveredPayment!.id}`,
-              allowSuspenseOnConflict: true,
-            });
-          }
-          await client.query(`UPDATE public.payment_intents SET status = 'posted', updated_at = now() WHERE id = $1`, [intent.id]);
-        },
+        (client) =>
+          postVerifiedUpiPaymentTx(client, {
+            schoolId: intent.school_id,
+            studentId: intent.student_id,
+            payerProfileId: intent.payer_profile_id,
+            intentId: intent.id,
+            environment: intent.environment,
+            amountPaise: Number(intent.amount_paise),
+            requestedAllocations: intent.requested_allocations,
+            providerOrderId: orderId!,
+            providerPayment: recoveredPayment!,
+            source: 'reconciliation',
+          }),
         { retrySerialization: true }
       );
       postedRecovered++;
     } else if (providerLookupFailed || hasAuthorizedPendingCapture) {
-      // Never expire/release reserved balance when provider lookup errored or payment is authorized pending capture
       await dbQuery(
-        `UPDATE public.payment_intents SET status = 'uncertain', updated_at = now()
-         WHERE id = $1 AND status IN ('order_pending', 'checkout_pending')`,
-        [intent.id]
+        `UPDATE public.payment_intents
+         SET status = $2, updated_by_source = 'reconciliation', updated_at = now()
+         WHERE id = $1 AND status IN ('order_pending', 'checkout_pending', 'authorized')`,
+        [intent.id, hasAuthorizedPendingCapture ? 'authorized' : 'uncertain']
       );
       uncertainSkipped++;
     } else if (providerLookupConfirmedEmpty && new Date(intent.reservation_expires_at).getTime() <= Date.now()) {
@@ -2046,9 +3424,95 @@ export async function reconcileStaleUpiPaymentsJob(schoolIdFilter?: string) {
             [alloc.studentFeeId, alloc.amountPaise]
           );
         }
-        await client.query(`UPDATE public.payment_intents SET status = 'expired', updated_at = now() WHERE id = $1`, [intent.id]);
+        await client.query(
+          `UPDATE public.payment_intents SET status = 'expired', updated_by_source = 'reconciliation', updated_at = now() WHERE id = $1`,
+          [intent.id]
+        );
       });
       expiredReleased++;
+    }
+  }
+
+  for (const refRow of staleRefunds.rows) {
+    if (!activeGatewayEnv || refRow.environment !== activeGatewayEnv) {
+      uncertainSkipped++;
+      continue;
+    }
+
+    try {
+      let rpRefund: RazorpayRefundResult | null = null;
+      if (refRow.provider_refund_id) {
+        rpRefund = await fetchRazorpayRefund(refRow.provider_refund_id);
+      } else if (refRow.provider_payment_id) {
+        const list = await fetchRazorpayPaymentRefunds(refRow.provider_payment_id);
+        rpRefund =
+          list.find((item) => item.notes?.refund_id === refRow.id) ??
+          list.find((item) => item.amount === Number(refRow.amount_paise) && list.length === 1) ??
+          null;
+      }
+
+      if (!rpRefund) {
+        uncertainSkipped++;
+        continue;
+      }
+
+      if (rpRefund.status === 'processed') {
+        await withTransaction(
+          (client) =>
+            finalizeConfirmedRefundTx(client, {
+              schoolId: refRow.school_id,
+              refundId: refRow.id,
+              actorId: null,
+              actorRole: 'system_cron',
+              providerRefundId: rpRefund!.id,
+              providerStatus: 'processed',
+              providerPayload: rpRefund,
+            }),
+          { retrySerialization: true }
+        );
+        refundsConfirmed++;
+      } else if (rpRefund.status === 'failed') {
+        await withTransaction(async (client) => {
+          await client.query(
+            `UPDATE public.refunds
+             SET status = 'failed', provider_refund_id = COALESCE($2, provider_refund_id),
+                 provider_status = 'failed', provider_payload = $3::jsonb,
+                 failure_reason = 'Razorpay reconciliation confirmed refund failure', updated_at = now()
+             WHERE id = $1 AND status IN ('requested', 'pending', 'uncertain')`,
+            [refRow.id, rpRefund!.id, JSON.stringify(rpRefund)]
+          );
+          await upsertReconciliationAlertTx(client, {
+            schoolId: refRow.school_id,
+            environment: refRow.environment,
+            providerPaymentId: refRow.provider_payment_id || rpRefund!.id,
+            paymentId: refRow.payment_id,
+            refundId: refRow.id,
+            expectedAmountPaise: Number(refRow.amount_paise),
+            capturedAmountPaise: 0,
+            issueType: 'refund_failed',
+            details: { source: 'cron_reconcile', providerRefundId: rpRefund!.id },
+          });
+          await completeIdempotencyKey(client, {
+            schoolId: refRow.school_id,
+            scope: 'payment.refund',
+            key: refRow.idempotency_key,
+            status: 'failed',
+            responseStatus: 422,
+            responseBody: { refundId: refRow.id, status: 'failed', providerRefundId: rpRefund!.id },
+          });
+        });
+        refundsFailed++;
+      } else {
+        await dbQuery(
+          `UPDATE public.refunds
+           SET status = 'pending', provider_refund_id = COALESCE($2, provider_refund_id),
+               provider_status = $3, provider_payload = $4::jsonb, updated_at = now()
+           WHERE id = $1 AND status IN ('requested', 'uncertain', 'pending')`,
+          [refRow.id, rpRefund.id, rpRefund.status, JSON.stringify(rpRefund)]
+        );
+      }
+    } catch {
+      uncertainSkipped++;
     }
   }
 
@@ -2056,10 +3520,12 @@ export async function reconcileStaleUpiPaymentsJob(schoolIdFilter?: string) {
     skipped: false,
     onlinePaymentEnabled: onlineEnabled,
     razorpayConfigured: razorpayReady,
-    checked: staleIntents.rowCount ?? 0,
+    checked: (staleIntents.rowCount ?? 0) + (staleRefunds.rowCount ?? 0),
     postedRecovered,
     expiredReleased,
     uncertainSkipped,
+    refundsConfirmed,
+    refundsFailed,
   };
 
   await dbQuery(

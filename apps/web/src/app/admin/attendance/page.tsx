@@ -49,13 +49,17 @@ interface AttendanceClassOption {
   name: string;
 }
 
+function getTodayIstDate(): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+}
+
 export default function AdminAttendancePage() {
   const { selectedSessionId } = useAcademicSession();
   const [attendanceRecords, setAttendanceRecords] = useState<AdminAttendanceRecord[]>([]);
   const [corrections, setCorrections] = useState<AttendanceCorrectionItem[]>([]);
   const [classes, setClasses] = useState<AttendanceClassOption[]>([]);
   const [selectedClass, setSelectedClass] = useState('');
-  const [selectedDate, setSelectedDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [selectedDate, setSelectedDate] = useState(getTodayIstDate);
   const [isLoading, setIsLoading] = useState(true);
   const [isMutating, setIsMutating] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);

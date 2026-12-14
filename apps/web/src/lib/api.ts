@@ -1060,6 +1060,17 @@ class ApiClient {
         method: 'POST',
         body: JSON.stringify(body),
       }),
+    refreshUpiStatus: (body: {
+      intentId?: string;
+      paymentId?: string;
+      refundId?: string;
+      razorpayOrderId?: string;
+      razorpayPaymentId?: string;
+    }) =>
+      this.request<ApiResponse<any>>('/fees/payments/upi/status', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
     refundPayment: (paymentId: string, body: { amountPaise: number; reason: string }, idempotencyKey: string) =>
       this.request<ApiResponse<any>>(`/fees/payments/${paymentId}/refund`, {
         method: 'POST',

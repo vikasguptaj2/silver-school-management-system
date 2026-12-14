@@ -604,7 +604,7 @@ export default function AdminAdmissionsPage() {
         {selectedAdmission && (
           <form onSubmit={handleUpdateStatus} className="space-y-6 max-h-[80vh] overflow-y-auto pr-1">
             {statusError && (
-              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 flex items-center gap-2 text-xs text-rose-700">
+              <div className="sticky top-0 z-10 p-3 rounded-xl bg-rose-50 border border-rose-200 flex items-center gap-2 text-xs text-rose-700 shadow-xs">
                 <AlertCircle className="w-4 h-4 shrink-0" />
                 <span>{statusError}</span>
               </div>
@@ -1022,21 +1022,30 @@ export default function AdminAdmissionsPage() {
               )}
             </div>
 
-            <div className="pt-2 flex justify-end gap-3 border-t border-slate-100">
-              <Button type="button" variant="outline" onClick={() => setSelectedAdmission(null)}>
-                Close
-              </Button>
-              <Button
-                type="submit"
-                isLoading={isUpdating}
-                disabled={
-                  reviewStatus === 'approved' &&
-                  Boolean(selectedAdmission.approvalReadiness && !selectedAdmission.approvalReadiness.ready)
-                }
-                className={reviewStatus === 'rejected' ? 'bg-rose-600 hover:bg-rose-700' : 'bg-emerald-600 hover:bg-emerald-700'}
-              >
-                Save Decision & Status
-              </Button>
+            <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100">
+              {reviewStatus === 'approved' && selectedAdmission.approvalReadiness && !selectedAdmission.approvalReadiness.ready ? (
+                <span className="text-[11px] font-semibold text-amber-700">
+                  Verify all required documents above before approving admission.
+                </span>
+              ) : (
+                <span />
+              )}
+              <div className="flex justify-end gap-3">
+                <Button type="button" variant="outline" onClick={() => setSelectedAdmission(null)}>
+                  Close
+                </Button>
+                <Button
+                  type="submit"
+                  isLoading={isUpdating}
+                  disabled={
+                    reviewStatus === 'approved' &&
+                    Boolean(selectedAdmission.approvalReadiness && !selectedAdmission.approvalReadiness.ready)
+                  }
+                  className={reviewStatus === 'rejected' ? 'bg-rose-600 hover:bg-rose-700' : 'bg-emerald-600 hover:bg-emerald-700'}
+                >
+                  Save Decision & Status
+                </Button>
+              </div>
             </div>
           </form>
         )}

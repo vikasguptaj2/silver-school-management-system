@@ -64,13 +64,27 @@ export function getServerEnv(): ServerEnv {
   if (cachedEnv) return cachedEnv;
   const parsed = envSchema.parse(process.env);
 
-  if (parsed.APP_ENV === 'production' && parsed.DEMO_MODE === 'true') {
+  if (parsed.APP_ENV === 'production' && (parsed.DEMO_MODE === 'true' || parsed.NEXT_PUBLIC_DEMO_MODE === 'true')) {
     throw new Error('SECURITY VIOLATION: DEMO_MODE must not be enabled when APP_ENV=production');
   }
 
   const rzpKey = parsed.NEXT_PUBLIC_RAZORPAY_KEY_ID;
   if (parsed.APP_ENV !== 'production' && rzpKey && rzpKey.startsWith('rzp_live_')) {
     throw new Error('SECURITY VIOLATION: Live Razorpay keys (rzp_live_*) are forbidden outside production');
+  }
+
+  if (parsed.APP_ENV === 'production' && parsed.ENABLE_ONLINE_PAYMENT === 'true') {
+    if (isPlaceholder(rzpKey) || !rzpKey!.startsWith('rzp_live_')) {
+      throw new Error(
+        'SECURITY VIOLATION: APP_ENV=production with ENABLE_ONLINE_PAYMENT=true requires a live NEXT_PUBLIC_RAZORPAY_KEY_ID (rzp_live_*)'
+      );
+    }
+    if (isPlaceholder(parsed.RAZORPAY_KEY_SECRET)) {
+      throw new Error('SECURITY VIOLATION: RAZORPAY_KEY_SECRET is required to enable online payment in production');
+    }
+    if (isPlaceholder(parsed.RAZORPAY_WEBHOOK_SECRET)) {
+      throw new Error('SECURITY VIOLATION: RAZORPAY_WEBHOOK_SECRET is required to enable online payment in production');
+    }
   }
 
   if (
@@ -147,17 +161,44 @@ export function isCloudinaryConfigured(): boolean {
   );
 }
 
+export function getRazorpayKeyEnvironment(): 'test' | 'live' | null {
+  const e = getServerEnv();
+  if (isPlaceholder(e.NEXT_PUBLIC_RAZORPAY_KEY_ID)) return null;
+  const key = e.NEXT_PUBLIC_RAZORPAY_KEY_ID!.trim();
+  if (key.startsWith('rzp_live_')) return 'live';
+  if (key.startsWith('rzp_test_')) return 'test';
+  return null;
+}
+
 export function isRazorpayConfigured(): boolean {
   const e = getServerEnv();
   return (
     !isPlaceholder(e.NEXT_PUBLIC_RAZORPAY_KEY_ID) &&
-    !isPlaceholder(e.RAZORPAY_KEY_SECRET)
+    !isPlaceholder(e.RAZORPAY_KEY_SECRET) &&
+    getRazorpayKeyEnvironment() !== null
   );
+}
+
+export function isRazorpayWebhookConfigured(): boolean {
+  const e = getServerEnv();
+  return !isPlaceholder(e.RAZORPAY_WEBHOOK_SECRET);
 }
 
 export function isOnlinePaymentActivated(): boolean {
   const e = getServerEnv();
-  return e.ENABLE_ONLINE_PAYMENT === 'true' && isRazorpayConfigured();
+  if (e.ENABLE_ONLINE_PAYMENT !== 'true' || !isRazorpayConfigured()) {
+    return false;
+  }
+  const keyEnv = getRazorpayKeyEnvironment();
+  if (!keyEnv) return false;
+  if (e.APP_ENV === 'production') {
+    if (keyEnv !== 'live' || e.DEMO_MODE === 'true' || e.NEXT_PUBLIC_DEMO_MODE === 'true' || !isRazorpayWebhookConfigured()) {
+      return false;
+    }
+  } else if (keyEnv === 'live') {
+    return false;
+  }
+  return true;
 }
 
 export function isDemoModeEnabled(): boolean {

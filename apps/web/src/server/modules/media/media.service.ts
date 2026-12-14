@@ -900,11 +900,18 @@ async function resolveAssetAuthorizationSubject(params: {
     }
   }
 
-  // All other protected asset access requires authenticated actor inside the same school
+  // All other protected asset access requires authenticated, password-activated membership inside the same school
   if (!actor || actor.schoolId !== asset.school_id) {
     throw new DomainError({
       code: ERROR_CODES.ACCESS_DENIED,
       message: 'Authorized school membership is required to access this document.',
+      httpStatus: 403,
+    });
+  }
+  if (actor.mustChangePassword) {
+    throw new DomainError({
+      code: ERROR_CODES.ACCESS_DENIED,
+      message: 'Temporary password must be changed before accessing private school documents.',
       httpStatus: 403,
     });
   }

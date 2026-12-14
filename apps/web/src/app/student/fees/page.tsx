@@ -9,7 +9,7 @@ import { useAuth } from '../../../hooks/useAuth';
 import { useParentChild } from '../../../contexts/ParentChildContext';
 import { api, formatApiError } from '../../../lib/api';
 import { formatDate, formatCurrency } from '../../../lib/utils';
-import { CheckCircle2, AlertCircle, Smartphone, Receipt, Users, Layers, Printer } from 'lucide-react';
+import { CheckCircle2, AlertCircle, Smartphone, Receipt, Users, Layers, Printer, RefreshCw, Clock } from 'lucide-react';
 
 interface FeeChargeItem {
   id: string;
@@ -21,6 +21,7 @@ interface FeeChargeItem {
   amountPaise: number;
   discountPaise: number;
   paidPaise: number;
+  reservedPaise?: number;
   balancePaise: number;
   status: string;
   due_date: string;
@@ -29,11 +30,25 @@ interface FeeChargeItem {
 interface PaymentReceiptItem {
   id: string;
   method: string;
+  environment?: string;
   amountPaise: number;
   status: string;
   collection_date: string;
   receipt_number: string | null;
+  provider_payment_id?: string | null;
+  utr_number?: string | null;
   remarks: string | null;
+}
+
+interface PendingIntentItem {
+  id: string;
+  amountPaise: number;
+  environment: string;
+  status: string;
+  reservationExpiresAt?: string | null;
+  lastErrorCode?: string | null;
+  lastErrorMessage?: string | null;
+  createdAt: string;
 }
 
 interface StatementData {
@@ -45,11 +60,15 @@ interface StatementData {
   };
   charges: FeeChargeItem[];
   payments: PaymentReceiptItem[];
+  pendingIntents?: PendingIntentItem[];
 }
 
 declare global {
   interface Window {
-    Razorpay?: new (options: Record<string, unknown>) => { open: () => void };
+    Razorpay?: new (options: Record<string, unknown>) => {
+      open: () => void;
+      on?: (event: string, cb: (payload: Record<string, unknown>) => void) => void;
+    };
   }
 }
 
@@ -78,8 +97,14 @@ export default function StudentFeesPage() {
   const [selectedChargeIds, setSelectedChargeIds] = useState<Set<string>>(new Set());
   const [isLoading, setIsLoading] = useState(true);
   const [isPaying, setIsPaying] = useState(false);
+  const [refreshingIntentId, setRefreshingIntentId] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [paymentMessage, setPaymentMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [paymentMessage, setPaymentMessage] = useState<{
+    type: 'success' | 'pending' | 'error';
+    text: string;
+    intentId?: string;
+    paymentId?: string;
+  } | null>(null);
   const [isReceiptOpen, setIsReceiptOpen] = useState(false);
   const [receiptLoading, setReceiptLoading] = useState(false);
   const [receiptError, setReceiptError] = useState<string | null>(null);
@@ -222,12 +247,59 @@ export default function StudentFeesPage() {
   };
 
   const selectedCharges = (statement?.charges || []).filter(
-    (c) => selectedChargeIds.has(c.id) && c.balancePaise > 0
+    (c) => selectedChargeIds.has(c.id) && Math.max(0, c.balancePaise - (c.reservedPaise || 0)) > 0
   );
-  const selectedTotalPaise = selectedCharges.reduce((sum, c) => sum + c.balancePaise, 0);
+  const selectedTotalPaise = selectedCharges.reduce(
+    (sum, c) => sum + Math.max(0, c.balancePaise - (c.reservedPaise || 0)),
+    0
+  );
+
+  const handleRefreshIntentStatus = async (intentId: string) => {
+    setRefreshingIntentId(intentId);
+    try {
+      const res = await api.fees.refreshUpiStatus({ intentId });
+      const data = res.data as {
+        status?: string;
+        receiptNumber?: string | null;
+        paymentId?: string | null;
+        lastErrorMessage?: string | null;
+      };
+      if (data?.status === 'posted' || data?.receiptNumber) {
+        setPaymentMessage({
+          type: 'success',
+          text: `UPI payment verified! Official Receipt ${data.receiptNumber || ''} issued.`,
+          paymentId: data.paymentId ?? undefined,
+        });
+        setSelectedChargeIds(new Set());
+      } else if (data?.status === 'authorized_pending_capture') {
+        setPaymentMessage({
+          type: 'pending',
+          text: 'Payment is authorized by your UPI app and awaiting bank capture confirmation. Check again shortly.',
+          intentId,
+        });
+      } else {
+        setPaymentMessage({
+          type: 'pending',
+          text: data?.lastErrorMessage
+            ? `Latest status (${data.status || 'pending'}): ${data.lastErrorMessage}`
+            : `Payment is still ${data?.status || 'pending'} at Razorpay. If money was debited, check again in a minute.`,
+          intentId,
+        });
+      }
+      await loadFees();
+    } catch (err: unknown) {
+      setPaymentMessage({
+        type: 'error',
+        text: formatApiError(err, 'Unable to refresh UPI payment status.'),
+        intentId,
+      });
+    } finally {
+      setRefreshingIntentId(null);
+    }
+  };
 
   const handlePayWithUpi = async () => {
-    if (!studentId || selectedCharges.length === 0) return;
+    if (isPaying || !studentId || selectedCharges.length === 0) return;
     setIsPaying(true);
     setPaymentMessage(null);
 
@@ -238,7 +310,7 @@ export default function StudentFeesPage() {
           studentId,
           allocations: selectedCharges.map((c) => ({
             studentFeeId: c.id,
-            amountPaise: c.balancePaise,
+            amountPaise: Math.max(0, c.balancePaise - (c.reservedPaise || 0)),
           })),
         },
         idempotencyKey
@@ -247,6 +319,7 @@ export default function StudentFeesPage() {
       const orderData = orderRes.data as {
         intentId: string;
         keyId: string;
+        environment?: string;
         orderId: string;
         amountPaise: number;
         currency: string;
@@ -254,7 +327,14 @@ export default function StudentFeesPage() {
 
       const scriptLoaded = await loadRazorpayCheckoutScript();
       if (!scriptLoaded || !window.Razorpay) {
-        throw new Error('Could not load Razorpay UPI Checkout script. Check network connectivity.');
+        setIsPaying(false);
+        setPaymentMessage({
+          type: 'error',
+          text: 'Could not load Razorpay UPI Checkout script. Check network connectivity or refresh status below.',
+          intentId: orderData.intentId,
+        });
+        await loadFees();
+        return;
       }
 
       const rzp = new window.Razorpay({
@@ -262,8 +342,12 @@ export default function StudentFeesPage() {
         amount: orderData.amountPaise,
         currency: orderData.currency,
         order_id: orderData.orderId,
-        name: 'SDICUSASA School ERP',
+        name: 'Samudri Devi Inter College, Usasa, Ballia',
         description: `School Fee Payment (${selectedCharges.length} item${selectedCharges.length > 1 ? 's' : ''})`,
+        prefill: {
+          name: user?.fullName || undefined,
+          email: user?.email && !user.email.endsWith('.invalid') ? user.email : undefined,
+        },
         method: {
           upi: true,
           card: false,
@@ -274,7 +358,7 @@ export default function StudentFeesPage() {
         config: {
           display: {
             blocks: {
-              upi: { name: 'Pay via UPI', instruments: [{ method: 'upi' }] },
+              upi: { name: 'Pay via UPI Intent / QR', instruments: [{ method: 'upi' }] },
             },
             sequence: ['block.upi'],
             preferences: { show_default_blocks: false },
@@ -292,38 +376,70 @@ export default function StudentFeesPage() {
               razorpayPaymentId: response.razorpay_payment_id,
               razorpaySignature: response.razorpay_signature,
             });
-            const verifiedData = verifyRes.data as { receiptNumber?: string; status?: string };
-            setPaymentMessage({
-              type: 'success',
-              text:
-                verifiedData.status === 'authorized_pending_capture'
-                  ? 'Payment authorized — waiting for capture verification before issuing receipt.'
-                  : `UPI payment verified! Receipt ${verifiedData.receiptNumber || ''} issued.`,
-            });
-            setSelectedChargeIds(new Set());
+            const verifiedData = verifyRes.data as { receiptNumber?: string; status?: string; paymentId?: string };
+            if (verifiedData.status === 'authorized_pending_capture') {
+              setPaymentMessage({
+                type: 'pending',
+                text: 'Payment authorized — waiting for capture confirmation before issuing official receipt.',
+                intentId: orderData.intentId,
+              });
+            } else {
+              setPaymentMessage({
+                type: 'success',
+                text: `UPI payment verified! Official Receipt ${verifiedData.receiptNumber || ''} issued.`,
+                paymentId: verifiedData.paymentId,
+              });
+              setSelectedChargeIds(new Set());
+            }
             await loadFees();
           } catch (vErr: unknown) {
             setPaymentMessage({
-              type: 'error',
-              text: vErr instanceof Error ? vErr.message : 'Payment verification pending reconciliation.',
+              type: 'pending',
+              text: `${formatApiError(vErr, 'Payment completed at UPI app and is awaiting verification.')} Click Refresh Status below to confirm receipt.`,
+              intentId: orderData.intentId,
             });
+            await loadFees();
+          } finally {
+            setIsPaying(false);
           }
         },
         modal: {
           ondismiss: () => {
             setIsPaying(false);
+            setPaymentMessage((prev) =>
+              prev?.type === 'success'
+                ? prev
+                : {
+                    type: 'pending',
+                    text: 'UPI checkout was closed before confirmation. If money was debited, click Refresh Status below.',
+                    intentId: orderData.intentId,
+                  }
+            );
+            void loadFees();
           },
         },
       });
 
+      if (typeof rzp.on === 'function') {
+        rzp.on('payment.failed', (evt: Record<string, unknown>) => {
+          const errObj = (evt?.error as { description?: string; reason?: string } | undefined) ?? undefined;
+          setIsPaying(false);
+          setPaymentMessage({
+            type: 'error',
+            text: errObj?.description || 'UPI payment attempt failed or was declined. You can retry or click Refresh Status.',
+            intentId: orderData.intentId,
+          });
+          void loadFees();
+        });
+      }
+
       rzp.open();
     } catch (err: unknown) {
+      setIsPaying(false);
       setPaymentMessage({
         type: 'error',
         text: formatApiError(err, 'Failed to initiate UPI payment.'),
       });
-    } finally {
-      setIsPaying(false);
     }
   };
 
@@ -394,18 +510,47 @@ export default function StudentFeesPage() {
 
       {paymentMessage && (
         <div
-          className={`p-4 rounded-xl border text-xs font-semibold flex items-center gap-2 ${
+          className={`p-4 rounded-xl border text-xs font-semibold flex flex-wrap items-center justify-between gap-3 ${
             paymentMessage.type === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-              : 'bg-amber-50 border-amber-200 text-amber-800'
+              : paymentMessage.type === 'pending'
+                ? 'bg-amber-50 border-amber-200 text-amber-900'
+                : 'bg-rose-50 border-rose-200 text-rose-800'
           }`}
         >
-          {paymentMessage.type === 'success' ? (
-            <CheckCircle2 className="w-4 h-4 shrink-0" />
-          ) : (
-            <AlertCircle className="w-4 h-4 shrink-0" />
-          )}
-          <span>{paymentMessage.text}</span>
+          <div className="flex items-center gap-2">
+            {paymentMessage.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            ) : paymentMessage.type === 'pending' ? (
+              <Clock className="w-4 h-4 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 shrink-0" />
+            )}
+            <span>{paymentMessage.text}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            {paymentMessage.paymentId && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => void handleViewReceipt(paymentMessage.paymentId!)}
+                className="text-[11px] bg-white"
+              >
+                <Receipt className="w-3.5 h-3.5 mr-1" /> View Official Receipt
+              </Button>
+            )}
+            {paymentMessage.intentId && (
+              <Button
+                size="sm"
+                variant="outline"
+                isLoading={refreshingIntentId === paymentMessage.intentId}
+                onClick={() => void handleRefreshIntentStatus(paymentMessage.intentId!)}
+                className="text-[11px] bg-white"
+              >
+                <RefreshCw className="w-3.5 h-3.5 mr-1" /> Refresh Status
+              </Button>
+            )}
+          </div>
         </div>
       )}
 
@@ -461,7 +606,7 @@ export default function StudentFeesPage() {
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-50 text-slate-500 font-semibold uppercase tracking-wider border-b border-slate-200 text-[10px]">
                   <tr>
-                    <th className="px-4 py-3.5 w-10">Pay</th>
+                    {onlinePaymentEnabled && <th className="px-4 py-3.5 w-10">Pay</th>}
                     <th className="px-4 py-3.5">Session</th>
                     <th className="px-4 py-3.5">Fee Item</th>
                     <th className="px-4 py-3.5">Due Date</th>
@@ -474,20 +619,27 @@ export default function StudentFeesPage() {
                 <tbody className="divide-y divide-slate-100">
                   {statement.charges.map((c) => (
                     <tr key={c.id} className="hover:bg-slate-50/80 transition-colors">
-                      <td className="px-4 py-4">
-                        <input
-                          type="checkbox"
-                          disabled={c.balancePaise <= 0}
-                          checked={selectedChargeIds.has(c.id)}
-                          onChange={() => toggleCharge(c.id)}
-                          aria-label={`Select ${c.description_snapshot}`}
-                          className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer disabled:opacity-40"
-                        />
-                      </td>
+                      {onlinePaymentEnabled && (
+                        <td className="px-4 py-4">
+                          <input
+                            type="checkbox"
+                            disabled={c.balancePaise - (c.reservedPaise || 0) <= 0}
+                            checked={selectedChargeIds.has(c.id)}
+                            onChange={() => toggleCharge(c.id)}
+                            aria-label={`Select ${c.description_snapshot}`}
+                            className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer disabled:opacity-40"
+                          />
+                        </td>
+                      )}
                       <td className="px-4 py-4 font-mono text-slate-600">{c.session_name}</td>
                       <td className="px-4 py-4 font-bold text-slate-900">
                         {c.description_snapshot}
                         <span className="block text-[10px] font-normal text-slate-400">{c.category_name}</span>
+                        {(c.reservedPaise ?? 0) > 0 && (
+                          <span className="block text-[10px] font-semibold text-amber-700 mt-0.5">
+                            Pending UPI check: {formatCurrency((c.reservedPaise ?? 0) / 100)} reserved
+                          </span>
+                        )}
                       </td>
                       <td className="px-4 py-4 text-slate-600">{formatDate(c.due_date)}</td>
                       <td className="px-4 py-4 text-right font-mono font-bold text-slate-900">
@@ -518,7 +670,7 @@ export default function StudentFeesPage() {
               </table>
             </div>
 
-            {selectedTotalPaise > 0 && (
+            {onlinePaymentEnabled && selectedTotalPaise > 0 && (
               <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-4">
                 <div className="text-xs">
                   <span className="text-slate-500">Selected Total ({selectedCharges.length} charges): </span>
@@ -526,29 +678,74 @@ export default function StudentFeesPage() {
                     {formatCurrency(selectedTotalPaise / 100)}
                   </strong>
                   <span className="block text-[11px] text-slate-500 mt-0.5">
-                    {onlinePaymentEnabled
-                      ? 'Cash payments are accepted at the school fee counter, or pay online via UPI.'
-                      : 'Online UPI activation is temporarily deferred. Please settle fee dues in Cash at the school fee counter.'}
+                    Cash payments are accepted at the school fee counter, or pay online via UPI.
                   </span>
                 </div>
-                {onlinePaymentEnabled ? (
-                  <Button
-                    onClick={handlePayWithUpi}
-                    isLoading={isPaying}
-                    className="gap-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs"
-                  >
-                    <Smartphone className="w-4 h-4" /> Pay via Razorpay UPI
-                  </Button>
-                ) : (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
-                    <Smartphone className="w-3.5 h-3.5" /> Online UPI Deferred (Counter Cash Active)
-                  </span>
-                )}
+                <Button
+                  onClick={handlePayWithUpi}
+                  isLoading={isPaying}
+                  className="gap-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs"
+                >
+                  <Smartphone className="w-4 h-4" /> Pay via Razorpay UPI
+                </Button>
+              </div>
+            )}
+            {!onlinePaymentEnabled && statement.summary.totalOutstandingPaise > 0 && (
+              <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
+                <span>
+                  Please settle pending fee dues in <strong>Cash</strong> at the school fee counter and download official receipts below.
+                </span>
+                <span className="font-semibold text-emerald-700">Counter Cash Billing Active</span>
               </div>
             )}
           </>
         )}
       </Card>
+
+      {/* Interrupted / Pending UPI Payment Recovery */}
+      {statement?.pendingIntents && statement.pendingIntents.length > 0 && (
+        <Card className="p-0 overflow-hidden border-amber-200 bg-amber-50/40 shadow-xs">
+          <CardHeader className="px-6 py-3.5 border-b border-amber-200/70">
+            <CardTitle className="text-xs font-bold text-amber-950 flex items-center gap-2 uppercase tracking-wider">
+              <Clock className="w-4 h-4 text-amber-600" /> Recent / Interrupted UPI Attempts ({statement.pendingIntents.length})
+            </CardTitle>
+          </CardHeader>
+          <div className="divide-y divide-amber-200/60">
+            {statement.pendingIntents.map((intent) => (
+              <div key={intent.id} className="px-6 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <strong className="font-mono text-slate-900">{formatCurrency(intent.amountPaise / 100)}</strong>
+                    <span className="px-2 py-0.5 rounded bg-white border border-amber-200 text-[10px] font-bold uppercase text-amber-800">
+                      {intent.status.replace('_', ' ')}
+                    </span>
+                    {intent.environment === 'test' && (
+                      <span className="px-2 py-0.5 rounded bg-slate-900 text-amber-300 text-[10px] font-mono uppercase">
+                        TEST MODE
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-600 mt-0.5">
+                    Initiated {formatDate(intent.createdAt)}
+                    {intent.lastErrorMessage ? ` • ${intent.lastErrorMessage}` : ''}
+                  </p>
+                </div>
+                {['order_pending', 'checkout_pending', 'authorized', 'uncertain'].includes(intent.status) && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    isLoading={refreshingIntentId === intent.id}
+                    onClick={() => void handleRefreshIntentStatus(intent.id)}
+                    className="text-[11px] bg-white border-amber-300 text-amber-900 hover:bg-amber-100"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 mr-1" /> Verify / Refresh Status
+                  </Button>
+                )}
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
 
       {/* Official Receipts History */}
       {statement?.payments && statement.payments.length > 0 && (

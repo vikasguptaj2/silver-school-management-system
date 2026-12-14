@@ -33,6 +33,8 @@ import {
   Wallet,
   ArrowRight,
   Printer,
+  RefreshCw,
+  Clock,
 } from 'lucide-react';
 import {
   getAcademicMonthsForSession,
@@ -144,19 +146,86 @@ interface CashClosingData {
   closings?: CashClosingItem[];
 }
 
+interface ReconciliationExceptionItem {
+  id: string;
+  environment?: string;
+  providerPaymentId: string;
+  providerOrderId?: string | null;
+  expectedAmountPaise?: number | null;
+  capturedAmountPaise?: number | null;
+  issueType: string;
+  state: string;
+  resolutionNote?: string | null;
+  createdAt: string;
+}
+
+interface ReconciliationIntentItem {
+  id: string;
+  studentId: string;
+  admissionNumber: string;
+  studentName: string;
+  amountPaise: number;
+  environment?: string;
+  status: string;
+  providerOrderId?: string | null;
+  lastErrorCode?: string | null;
+  lastErrorMessage?: string | null;
+  createdAt: string;
+}
+
+interface ReconciliationRefundItem {
+  id: string;
+  paymentId: string;
+  method: string;
+  environment?: string;
+  amountPaise: number;
+  status: string;
+  providerRefundId?: string | null;
+  providerPaymentId?: string | null;
+  providerStatus?: string | null;
+  failureReason?: string | null;
+  reason: string;
+  studentName: string;
+  admissionNumber: string;
+  receiptNumber?: string | null;
+  requestedAt: string;
+}
+
 interface ReconciliationPaymentItem {
   id: string;
   receiptNumber?: string | null;
   studentName: string;
   admissionNumber: string;
   method: string;
+  environment?: string;
   amountPaise: number;
+  gatewayFeePaise?: number;
+  gatewayTaxPaise?: number;
+  netSettlementPaise?: number | null;
+  providerPaymentId?: string | null;
+  utrNumber?: string | null;
   status: string;
   collectionDate: string;
 }
 
 interface ReconciliationData {
+  reconciliations?: ReconciliationExceptionItem[];
+  pendingIntents?: ReconciliationIntentItem[];
   recentPayments?: ReconciliationPaymentItem[];
+  refunds?: ReconciliationRefundItem[];
+  upiSummary?: {
+    grossPaise: number;
+    gatewayFeePaise: number;
+    gatewayTaxPaise: number;
+    netSettlementPaise: number;
+    count: number;
+    refundedConfirmedPaise: number;
+    refundedPendingPaise: number;
+  };
+}
+
+function getTodayIstDate(): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
 }
 
 export default function AdminFeesPage() {
@@ -164,6 +233,8 @@ export default function AdminFeesPage() {
   const { sessions, selectedSessionId, selectedSession, isReadOnlySession } = useAcademicSession();
   const [activeTab, setActiveTab] = useState<'collect' | 'dues' | 'tariffs' | 'receipts' | 'closing' | 'reconciliation'>('dues');
   const [onlinePaymentActivated, setOnlinePaymentActivated] = useState(false);
+  const [razorpayConfigured, setRazorpayConfigured] = useState(false);
+  const [refreshingKey, setRefreshingKey] = useState<string | null>(null);
 
   const initialSessionInfo = useMemo(
     () => parseAcademicSession(selectedSession),
@@ -226,7 +297,7 @@ export default function AdminFeesPage() {
   const [counterStatement, setCounterStatement] = useState<StudentStatementData | null>(null);
   const [counterLoadingStatement, setCounterLoadingStatement] = useState(false);
   const [selectedChargeIds, setSelectedChargeIds] = useState<string[]>([]);
-  const [counterCollectionDate, setCounterCollectionDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [counterCollectionDate, setCounterCollectionDate] = useState(getTodayIstDate);
   const [counterRemarks, setCounterRemarks] = useState('');
 
   // Loading States
@@ -236,7 +307,7 @@ export default function AdminFeesPage() {
   // Dialog State: Mark Monthly Fee as Paid / Counter Cash
   const [isMarkPaidModalOpen, setIsMarkPaidModalOpen] = useState(false);
   const [targetFeeItem, setTargetFeeItem] = useState<MonthlyFeeItem | null>(null);
-  const [paymentDate, setPaymentDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [paymentDate, setPaymentDate] = useState(getTodayIstDate);
   const [paymentAmountRupees, setPaymentAmountRupees] = useState('');
   const [paymentMode, setPaymentMode] = useState<'cash'>('cash');
   const [paymentRemarks, setPaymentRemarks] = useState('');
@@ -490,6 +561,9 @@ export default function AdminFeesPage() {
         if (body?.data?.integrations?.onlinePaymentActivated === true) {
           setOnlinePaymentActivated(true);
         }
+        if (body?.data?.integrations?.razorpayConfigured === true) {
+          setRazorpayConfigured(true);
+        }
       })
       .catch(() => {});
     return () => controller.abort();
@@ -510,6 +584,11 @@ export default function AdminFeesPage() {
     return () => clearTimeout(timer);
   }, [counterStudentId, loadCounterStatement]);
 
+  const showOnlineReconciliationTab =
+    onlinePaymentActivated ||
+    razorpayConfigured ||
+    Boolean((reconData?.reconciliations?.length ?? 0) > 0 || (reconData?.refunds?.length ?? 0) > 0 || (reconData?.upiSummary?.count ?? 0) > 0);
+
   useEffect(() => {
     const timer = setTimeout(() => {
       void loadStats();
@@ -519,12 +598,15 @@ export default function AdminFeesPage() {
         void loadClosing();
         void loadClassSummary();
       }
-      if (activeTab === 'reconciliation' && onlinePaymentActivated) void loadReconciliation();
+      if (activeTab === 'reconciliation' || onlinePaymentActivated || razorpayConfigured) {
+        void loadReconciliation();
+      }
     }, 0);
     return () => clearTimeout(timer);
   }, [
     activeTab,
     onlinePaymentActivated,
+    razorpayConfigured,
     loadStats,
     loadMonthlyFees,
     loadReceiptsData,
@@ -539,7 +621,7 @@ export default function AdminFeesPage() {
       item.balancePaise ??
       Math.max(0, (item.amountPaise || 0) - (item.discountPaise || 0) - (item.paidPaise || 0));
     setTargetFeeItem(item);
-    setPaymentDate(new Date().toISOString().split('T')[0]);
+    setPaymentDate(getTodayIstDate());
     setPaymentAmountRupees((remainingPaise / 100).toFixed(2));
     setPaymentMode('cash');
     setPaymentRemarks('');
@@ -565,7 +647,7 @@ export default function AdminFeesPage() {
           studentId: targetFeeItem.studentId,
           studentFeeId: targetFeeItem.id,
           amountPaise,
-          paymentDate: paymentDate || new Date().toISOString().split('T')[0],
+          paymentDate: paymentDate || getTodayIstDate(),
           remarks: paymentRemarks.trim() || undefined,
         },
         idempotencyKey
@@ -593,6 +675,16 @@ export default function AdminFeesPage() {
   };
 
   // Action: Non-Destructive Refund / Payment Reversal (PAY-13)
+  const formatRefundFeedback = (resData: { status?: string; paymentStatus?: string; providerRefundId?: string | null }) => {
+    if (resData?.status === 'pending') {
+      return `UPI refund initiated with Razorpay (${resData.providerRefundId || 'pending'}). Fee balance reverses only once bank settlement confirms.`;
+    }
+    if (resData?.status === 'uncertain') {
+      return 'UPI refund outcome is uncertain after gateway timeout. Use Refresh Status before retrying.';
+    }
+    return `Refund/reversal confirmed (${resData?.paymentStatus || 'confirmed'}).`;
+  };
+
   const handleRevertPayment = async () => {
     if (!detailFeeItem) return;
     if (!detailFeeItem.latestPaymentId) {
@@ -611,11 +703,80 @@ export default function AdminFeesPage() {
         { amountPaise: refundPaise, reason: reason.trim() },
         idempotencyKey
       );
-      showToast(`Reversal confirmed cleanly (${res.data?.paymentStatus || 'reversed'}).`);
+      showToast(formatRefundFeedback((res.data || {}) as { status?: string; paymentStatus?: string; providerRefundId?: string | null }));
       setIsDetailModalOpen(false);
-      await Promise.all([loadStats(), loadMonthlyFees()]);
+      await Promise.all([loadStats(), loadMonthlyFees(), loadReconciliation()]);
     } catch (err: unknown) {
       alert(err instanceof Error ? err.message : 'Failed to reverse payment');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleRefundPaymentRow = async (payment: ReconciliationPaymentItem) => {
+    const maxRupees = (payment.amountPaise / 100).toFixed(2);
+    const amountStr = prompt(
+      `Enter refund amount in INR (max ₹${maxRupees}) for receipt ${payment.receiptNumber || payment.id}:`,
+      maxRupees
+    );
+    if (!amountStr) return;
+    const amountPaise = Math.round(Number(amountStr) * 100);
+    if (!Number.isFinite(amountPaise) || amountPaise <= 0 || amountPaise > payment.amountPaise) {
+      alert(`Enter a valid amount between ₹0.01 and ₹${maxRupees}.`);
+      return;
+    }
+    const reason = prompt('Mandatory reason for refund (minimum 5 characters):');
+    if (!reason || reason.trim().length < 5) return;
+
+    setIsSubmitting(true);
+    try {
+      const idempotencyKey = `admin-ref-${payment.id}-${amountPaise}-${Date.now()}`;
+      const res = await api.fees.refundPayment(
+        payment.id,
+        { amountPaise, reason: reason.trim() },
+        idempotencyKey
+      );
+      showToast(formatRefundFeedback((res.data || {}) as { status?: string; paymentStatus?: string; providerRefundId?: string | null }));
+      await Promise.all([loadStats(), loadMonthlyFees(), loadReconciliation()]);
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Refund initiation failed');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleRefreshGatewayStatus = async (key: string, payload: { intentId?: string; refundId?: string }) => {
+    setRefreshingKey(key);
+    try {
+      const res = await api.fees.refreshUpiStatus(payload);
+      const data = res.data as { status?: string; receiptNumber?: string | null; providerRefundId?: string | null };
+      showToast(
+        data?.receiptNumber
+          ? `Recovered UPI payment cleanly! Receipt: ${data.receiptNumber}`
+          : `Gateway status refreshed: ${data?.status || 'checked'}${data?.providerRefundId ? ` (${data.providerRefundId})` : ''}.`
+      );
+      await Promise.all([loadStats(), loadMonthlyFees(), loadReconciliation()]);
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Unable to refresh gateway status');
+    } finally {
+      setRefreshingKey(null);
+    }
+  };
+
+  const handleResolveReconciliation = async (reconId: string, state: 'resolved' | 'ignored') => {
+    const note = prompt(`Enter audit note to mark this item ${state} (minimum 3 characters):`);
+    if (!note || note.trim().length < 3) return;
+    setIsSubmitting(true);
+    try {
+      await api.fees.resolveReconciliation({
+        reconciliationId: reconId,
+        state,
+        resolutionNote: note.trim(),
+      });
+      showToast(`Reconciliation item marked ${state}.`);
+      await loadReconciliation();
+    } catch (err: unknown) {
+      alert(err instanceof Error ? err.message : 'Failed to update reconciliation item');
     } finally {
       setIsSubmitting(false);
     }
@@ -713,7 +874,7 @@ export default function AdminFeesPage() {
     setIsSubmitting(true);
     try {
       await api.fees.recordCashClosing({
-        closingDate: closingData?.targetDate || new Date().toISOString().slice(0, 10),
+        closingDate: closingData?.targetDate || getTodayIstDate(),
         declaredCashPaise,
         notes: closingNotes.trim() || undefined,
       });
@@ -732,9 +893,9 @@ export default function AdminFeesPage() {
     try {
       const res = await api.fees.runReconciliation();
       showToast(
-        `Reconciliation run: checked ${res.data?.checked ?? 0}, recovered ${res.data?.postedRecovered ?? 0}, expired ${res.data?.expiredReleased ?? 0}.`
+        `Reconciliation run: checked ${res.data?.checked ?? 0}, recovered ${res.data?.postedRecovered ?? 0}, refunds confirmed ${res.data?.refundsConfirmed ?? 0}, expired ${res.data?.expiredReleased ?? 0}.`
       );
-      loadReconciliation();
+      await Promise.all([loadStats(), loadMonthlyFees(), loadReconciliation()]);
     } catch (err: unknown) {
       alert(err instanceof Error ? err.message : 'Reconciliation failed');
     } finally {
@@ -951,7 +1112,7 @@ export default function AdminFeesPage() {
             <span>Daily Collection</span>
           </button>
 
-          {onlinePaymentActivated && (
+          {showOnlineReconciliationTab && (
             <button
               type="button"
               onClick={() => setActiveTab('reconciliation')}
@@ -1457,11 +1618,14 @@ export default function AdminFeesPage() {
 
             <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div>
-                <h4 className="text-sm font-bold text-slate-900">Daily Cash Drawer Reconciliation ({closingData?.targetDate})</h4>
+                <h4 className="text-sm font-bold text-slate-900">Physical Counter Cash Drawer Reconciliation ({closingData?.targetDate})</h4>
                 <p className="text-slate-500 mt-0.5">
-                  Expected Cash Collected: <strong>{formatCurrency((closingData?.cashCollectedPaise || 0) / 100)}</strong> • Cash Refunds:{' '}
-                  <strong>{formatCurrency((closingData?.cashRefundedPaise || 0) / 100)}</strong> • Net Expected:{' '}
+                  Cash Collected: <strong>{formatCurrency((closingData?.cashCollectedPaise || 0) / 100)}</strong> • Cash Refunds:{' '}
+                  <strong>{formatCurrency((closingData?.cashRefundedPaise || 0) / 100)}</strong> • Net Expected Counter Cash:{' '}
                   <strong className="text-indigo-700">{formatCurrency((closingData?.liveSystemCashPaise || 0) / 100)}</strong>
+                </p>
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Online Razorpay UPI collections and refunds settle electronically to bank and are strictly excluded from physical cash variance.
                 </p>
               </div>
             </div>
@@ -1554,43 +1718,299 @@ export default function AdminFeesPage() {
           </div>
         )}
 
-        {onlinePaymentActivated && activeTab === 'reconciliation' && (
-          <div className="p-6 space-y-5 text-xs">
-            <div className="flex items-center justify-between">
+        {showOnlineReconciliationTab && activeTab === 'reconciliation' && (
+          <div className="p-6 space-y-6 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h4 className="text-sm font-bold text-slate-900">Razorpay UPI Settlements & Suspense Exceptions</h4>
-                <p className="text-slate-500">Recover stale pending orders and resolve concurrent payment conflicts.</p>
+                <h4 className="text-sm font-bold text-slate-900">Razorpay UPI Settlements, Refunds &amp; Exceptions</h4>
+                <p className="text-slate-500">
+                  Online UPI totals are tracked separately from physical cash closings. Fees/GST reflect gateway deductions reported by Razorpay.
+                </p>
               </div>
-              <Button size="sm" onClick={handleRunUpiReconciliation} isLoading={isSubmitting}>
-                Run UPI Reconciliation Now
+              <Button size="sm" onClick={handleRunUpiReconciliation} isLoading={isSubmitting} className="gap-1.5">
+                <RefreshCw className="w-3.5 h-3.5" /> Run UPI Reconciliation Now
               </Button>
             </div>
 
-            <div className="overflow-x-auto border border-slate-200 rounded-2xl">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[10px]">
-                  <tr>
-                    <th className="py-3 px-4">Receipt No</th>
-                    <th className="py-3 px-4">Student</th>
-                    <th className="py-3 px-4">Method</th>
-                    <th className="py-3 px-4 text-right">Amount</th>
-                    <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4">Date</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {(reconData?.recentPayments || []).map((p) => (
-                    <tr key={p.id}>
-                      <td className="py-3 px-4 font-mono font-bold text-indigo-700">{p.receiptNumber || '—'}</td>
-                      <td className="py-3 px-4 font-semibold">{p.studentName} ({p.admissionNumber})</td>
-                      <td className="py-3 px-4 uppercase font-bold">{p.method}</td>
-                      <td className="py-3 px-4 text-right font-mono font-bold">{formatCurrency(p.amountPaise / 100)}</td>
-                      <td className="py-3 px-4"><Badge variant={p.status === 'posted' ? 'success' : 'warning'}>{p.status}</Badge></td>
-                      <td className="py-3 px-4">{p.collectionDate}</td>
+            {reconData?.upiSummary && (
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-100">
+                  <span className="text-[10px] uppercase font-bold text-indigo-700 block">Online UPI Gross ({reconData.upiSummary.count})</span>
+                  <strong className="text-base font-black font-mono text-slate-900">
+                    {formatCurrency(reconData.upiSummary.grossPaise / 100)}
+                  </strong>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                  <span className="text-[10px] uppercase font-bold text-slate-500 block">Gateway Fee (Incl. GST)</span>
+                  <strong className="text-base font-black font-mono text-slate-900">
+                    {formatCurrency(reconData.upiSummary.gatewayFeePaise / 100)}
+                  </strong>
+                  <span className="block text-[10px] text-slate-500">
+                    GST component: {formatCurrency(reconData.upiSummary.gatewayTaxPaise / 100)}
+                  </span>
+                </div>
+                <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200">
+                  <span className="text-[10px] uppercase font-bold text-emerald-700 block">Net Settlement (Est.)</span>
+                  <strong className="text-base font-black font-mono text-emerald-800">
+                    {formatCurrency(reconData.upiSummary.netSettlementPaise / 100)}
+                  </strong>
+                </div>
+                <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-200">
+                  <span className="text-[10px] uppercase font-bold text-amber-800 block">UPI Refunds (Settled / Pending)</span>
+                  <strong className="text-sm font-black font-mono text-slate-900 block">
+                    {formatCurrency(reconData.upiSummary.refundedConfirmedPaise / 100)} /{' '}
+                    <span className="text-amber-700">{formatCurrency(reconData.upiSummary.refundedPendingPaise / 100)}</span>
+                  </strong>
+                </div>
+              </div>
+            )}
+
+            {/* Open Exception Queue */}
+            {(reconData?.reconciliations?.length ?? 0) > 0 && (
+              <div className="space-y-2">
+                <h5 className="text-xs font-bold uppercase tracking-wider text-rose-700 flex items-center gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5" /> Reconciliation Exception Queue ({reconData?.reconciliations?.length})
+                </h5>
+                <div className="overflow-x-auto border border-rose-200 rounded-2xl">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-rose-50 text-rose-800 font-bold uppercase text-[10px]">
+                      <tr>
+                        <th className="py-2.5 px-3">Issue</th>
+                        <th className="py-2.5 px-3">Gateway Ref</th>
+                        <th className="py-2.5 px-3 text-right">Expected / Captured</th>
+                        <th className="py-2.5 px-3">State</th>
+                        <th className="py-2.5 px-3 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-rose-100">
+                      {reconData!.reconciliations!.map((rec) => (
+                        <tr key={rec.id}>
+                          <td className="py-2.5 px-3 font-bold text-slate-900">
+                            {rec.issueType}
+                            {rec.environment && (
+                              <span className="ml-1.5 text-[10px] font-mono uppercase text-slate-500">({rec.environment})</span>
+                            )}
+                            {rec.resolutionNote && <span className="block text-[10px] font-normal text-slate-500">{rec.resolutionNote}</span>}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-700">
+                            {rec.providerPaymentId}
+                            {rec.providerOrderId && <span className="block text-slate-400">{rec.providerOrderId}</span>}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono">
+                            {rec.expectedAmountPaise !== null && rec.expectedAmountPaise !== undefined
+                              ? formatCurrency(rec.expectedAmountPaise / 100)
+                              : '—'}{' '}
+                            /{' '}
+                            {rec.capturedAmountPaise !== null && rec.capturedAmountPaise !== undefined
+                              ? formatCurrency(rec.capturedAmountPaise / 100)
+                              : '—'}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <Badge variant={rec.state === 'open' ? 'warning' : 'success'}>{rec.state}</Badge>
+                          </td>
+                          <td className="py-2.5 px-3 text-right space-x-1.5">
+                            {rec.state === 'open' && (
+                              <>
+                                <Button size="sm" variant="outline" onClick={() => void handleResolveReconciliation(rec.id, 'resolved')}>
+                                  Resolve
+                                </Button>
+                                <Button size="sm" variant="outline" onClick={() => void handleResolveReconciliation(rec.id, 'ignored')}>
+                                  Ignore
+                                </Button>
+                              </>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* Pending / Uncertain Intents */}
+            {(reconData?.pendingIntents?.length ?? 0) > 0 && (
+              <div className="space-y-2">
+                <h5 className="text-xs font-bold uppercase tracking-wider text-amber-800 flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5" /> Unresolved / Interrupted UPI Checkout Intents ({reconData?.pendingIntents?.length})
+                </h5>
+                <div className="overflow-x-auto border border-amber-200 rounded-2xl">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-amber-50 text-amber-900 font-bold uppercase text-[10px]">
+                      <tr>
+                        <th className="py-2.5 px-3">Student</th>
+                        <th className="py-2.5 px-3">Razorpay Order</th>
+                        <th className="py-2.5 px-3 text-right">Amount</th>
+                        <th className="py-2.5 px-3">Status &amp; Diagnostics</th>
+                        <th className="py-2.5 px-3 text-right">Recovery</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-amber-100">
+                      {reconData!.pendingIntents!.map((intent) => (
+                        <tr key={intent.id}>
+                          <td className="py-2.5 px-3 font-semibold text-slate-900">
+                            {intent.studentName} ({intent.admissionNumber})
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-700">
+                            {intent.providerOrderId || 'Pending order ref'}
+                            {intent.environment && <span className="ml-1 text-slate-400">[{intent.environment}]</span>}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono font-bold">{formatCurrency(intent.amountPaise / 100)}</td>
+                          <td className="py-2.5 px-3">
+                            <Badge variant={intent.status === 'failed' || intent.status === 'expired' ? 'danger' : 'warning'}>
+                              {intent.status}
+                            </Badge>
+                            {intent.lastErrorMessage && (
+                              <span className="block text-[10px] text-slate-500 mt-0.5">{intent.lastErrorMessage}</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-right">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              isLoading={refreshingKey === `intent-${intent.id}`}
+                              onClick={() => void handleRefreshGatewayStatus(`intent-${intent.id}`, { intentId: intent.id })}
+                            >
+                              <RefreshCw className="w-3 h-3 mr-1" /> Refresh
+                            </Button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* Refunds Queue */}
+            {(reconData?.refunds?.length ?? 0) > 0 && (
+              <div className="space-y-2">
+                <h5 className="text-xs font-bold uppercase tracking-wider text-slate-700">Recent Refunds &amp; Pending Gateway Settlements</h5>
+                <div className="overflow-x-auto border border-slate-200 rounded-2xl">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[10px]">
+                      <tr>
+                        <th className="py-2.5 px-3">Student / Receipt</th>
+                        <th className="py-2.5 px-3">Method &amp; Refund Ref</th>
+                        <th className="py-2.5 px-3 text-right">Refund Amount</th>
+                        <th className="py-2.5 px-3">Status</th>
+                        <th className="py-2.5 px-3 text-right">Check</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {reconData!.refunds!.map((r) => (
+                        <tr key={r.id}>
+                          <td className="py-2.5 px-3 font-semibold text-slate-900">
+                            {r.studentName} ({r.admissionNumber})
+                            <span className="block text-[10px] font-mono text-indigo-700">{r.receiptNumber || r.paymentId}</span>
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-[11px]">
+                            <strong className="uppercase">{r.method}</strong> {r.environment ? `(${r.environment})` : ''}
+                            {r.providerRefundId && <span className="block text-slate-500">{r.providerRefundId}</span>}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono font-bold">{formatCurrency(r.amountPaise / 100)}</td>
+                          <td className="py-2.5 px-3">
+                            <Badge
+                              variant={
+                                r.status === 'confirmed'
+                                  ? 'success'
+                                  : r.status === 'failed'
+                                    ? 'danger'
+                                    : 'warning'
+                              }
+                            >
+                              {r.status}
+                            </Badge>
+                            {r.failureReason && <span className="block text-[10px] text-rose-700 mt-0.5">{r.failureReason}</span>}
+                          </td>
+                          <td className="py-2.5 px-3 text-right">
+                            {r.method === 'upi' && ['requested', 'pending', 'uncertain'].includes(r.status) && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                isLoading={refreshingKey === `refund-${r.id}`}
+                                onClick={() => void handleRefreshGatewayStatus(`refund-${r.id}`, { refundId: r.id })}
+                              >
+                                <RefreshCw className="w-3 h-3 mr-1" /> Refresh
+                              </Button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* Recent Verified Payments Ledger */}
+            <div className="space-y-2">
+              <h5 className="text-xs font-bold uppercase tracking-wider text-slate-700">Recent Collections &amp; Settlement Breakdown</h5>
+              <div className="overflow-x-auto border border-slate-200 rounded-2xl">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[10px]">
+                    <tr>
+                      <th className="py-3 px-4">Receipt &amp; Date</th>
+                      <th className="py-3 px-4">Student</th>
+                      <th className="py-3 px-4">Method / Gateway Ref</th>
+                      <th className="py-3 px-4 text-right">Gross (₹)</th>
+                      <th className="py-3 px-4 text-right">Fee / Net (₹)</th>
+                      <th className="py-3 px-4">Status</th>
+                      <th className="py-3 px-4 text-right">Actions</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {(reconData?.recentPayments || []).map((p) => (
+                      <tr key={p.id}>
+                        <td className="py-3 px-4">
+                          <span className="font-mono font-bold text-indigo-700 block">{p.receiptNumber || '—'}</span>
+                          <span className="text-[10px] text-slate-500">{p.collectionDate}</span>
+                        </td>
+                        <td className="py-3 px-4 font-semibold">{p.studentName} ({p.admissionNumber})</td>
+                        <td className="py-3 px-4">
+                          <span className="uppercase font-bold text-slate-800">
+                            {p.method}
+                            {p.method === 'upi' && p.environment ? ` (${p.environment})` : ''}
+                          </span>
+                          {p.providerPaymentId && <span className="block font-mono text-[10px] text-slate-500">{p.providerPaymentId}</span>}
+                          {p.utrNumber && <span className="block font-mono text-[10px] text-emerald-700">UTR: {p.utrNumber}</span>}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono font-bold">{formatCurrency(p.amountPaise / 100)}</td>
+                        <td className="py-3 px-4 text-right font-mono text-[11px]">
+                          {p.method === 'upi' ? (
+                            <>
+                              <span className="text-slate-500 block">Fee: {formatCurrency((p.gatewayFeePaise ?? 0) / 100)}</span>
+                              <strong className="text-emerald-700">
+                                Net: {formatCurrency((p.netSettlementPaise ?? p.amountPaise - (p.gatewayFeePaise ?? 0)) / 100)}
+                              </strong>
+                            </>
+                          ) : (
+                            <span className="text-slate-400">Counter Cash</span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4"><Badge variant={p.status === 'posted' ? 'success' : 'warning'}>{p.status}</Badge></td>
+                        <td className="py-3 px-4 text-right space-x-1.5">
+                          {(p.receiptNumber || p.id) && (
+                            <Button size="sm" variant="outline" onClick={() => void handleOpenOfficialReceipt(p.receiptNumber || p.id)}>
+                              Receipt
+                            </Button>
+                          )}
+                          {(p.status === 'posted' || p.status === 'partially_refunded') && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => void handleRefundPaymentRow(p)}
+                              className="text-rose-700 border-rose-200 hover:bg-rose-50"
+                            >
+                              Refund
+                            </Button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         )}

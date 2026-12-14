@@ -144,11 +144,23 @@ export function Footer() {
       <div className="border-t border-slate-900 bg-black/40 text-[11px] text-slate-500 py-4 px-4 sm:px-8">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row justify-between items-center gap-2 text-center sm:text-left">
           <p>© {new Date().getFullYear()} {config.name}. All Rights Reserved.</p>
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center justify-center sm:justify-end gap-3 sm:gap-4">
+            <Link href="/privacy" className="text-slate-400 hover:text-amber-400 transition-colors">
+              Privacy Policy
+            </Link>
+            <span>•</span>
+            <Link href="/terms" className="text-slate-400 hover:text-amber-400 transition-colors">
+              Terms &amp; Conditions
+            </Link>
+            <span>•</span>
+            <Link href="/refund-policy" className="text-slate-400 hover:text-amber-400 transition-colors">
+              Refund &amp; Fee Policy
+            </Link>
+            <span>•</span>
             <span className="text-slate-400">Website: <strong className="text-slate-300 font-mono">{config.website}</strong></span>
             <span>•</span>
             <Link href="/login" className="text-indigo-400 hover:underline">
-              Staff & Student Portal
+              Staff &amp; Student Portal
             </Link>
           </div>
         </div>

@@ -25,6 +25,8 @@ export async function GET(req: NextRequest) {
         reconciliations: camelizeRows(data.reconciliations as Record<string, unknown>[]),
         pendingIntents: camelizeRows(data.pendingIntents as Record<string, unknown>[]),
         recentPayments: camelizeRows(data.recentPayments as Record<string, unknown>[]),
+        refunds: camelizeRows(data.refunds as Record<string, unknown>[]),
+        upiSummary: data.upiSummary,
       },
       requestId
     );

@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import crypto from 'node:crypto';
 import {
@@ -38,6 +40,7 @@ import {
   type AuthenticatedActor,
   generateStrongTempPassword,
   resolveLoginContextAuthorization,
+  shouldUseSecureCookies,
   verifySignedSessionToken,
 } from '../auth/auth.service';
 import {
@@ -800,5 +803,68 @@ describe('Three Login Options Role Validation, Temp Credentials & Razorpay Defer
 
     const client = createSupabaseEphemeralAuthClient();
     expect(client).not.toBeNull();
+  });
+
+  it('enforces Secure cookies on HTTPS origins (including APP_ENV=demo on Vercel) while keeping localhost HTTP testable', () => {
+    process.env.APP_ENV = 'local';
+    process.env.NEXT_PUBLIC_APP_URL = 'http://localhost:3000';
+    delete process.env.VERCEL;
+    resetServerEnvCacheForTests();
+    expect(shouldUseSecureCookies()).toBe(false);
+
+    process.env.APP_ENV = 'demo';
+    process.env.NEXT_PUBLIC_APP_URL = 'https://silver-school-management-system.vercel.app';
+    resetServerEnvCacheForTests();
+    expect(shouldUseSecureCookies()).toBe(true);
+  });
+
+  it('starts up and authenticates cleanly with zero Razorpay credentials when cash-only mode is active', () => {
+    process.env.APP_ENV = 'staging';
+    process.env.DEMO_MODE = 'false';
+    process.env.NEXT_PUBLIC_APP_URL = 'https://silver-school-management-system.vercel.app';
+    process.env.AUTH_COOKIE_SECRET = 'staging_cookie_secret_minimum_32_characters_ok';
+    process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://wagvcxzrdxquekkqnnog.supabase.co';
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_test_key';
+    process.env.SUPABASE_SECRET_KEY = 'sb_secret_test_key';
+    process.env.ENABLE_ONLINE_PAYMENT = 'false';
+    delete process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
+    delete process.env.RAZORPAY_KEY_SECRET;
+    delete process.env.RAZORPAY_WEBHOOK_SECRET;
+    resetServerEnvCacheForTests();
+
+    expect(() => getServerEnv()).not.toThrow();
+    expect(assertAuthRuntimeConfigured()).toBe('supabase');
+    expect(isRazorpayConfigured()).toBe(false);
+    expect(isOnlinePaymentActivated()).toBe(false);
+  });
+
+  it('verifies Migration 010 Razorpay hardening invariants and Merchant/Runbook deliverables', () => {
+    const repoRootDir = path.resolve(process.cwd(), '..', '..');
+    const migPath = path.join(
+      repoRootDir,
+      'supabase',
+      'migrations',
+      '202612140003_sms2_razorpay_production_hardening.sql'
+    );
+    const runbookPath = path.join(
+      repoRootDir,
+      'docs',
+      'PAYMENT_STATE_MACHINE_AND_RAZORPAY_RUNBOOK.md'
+    );
+
+    const migSql = fs.readFileSync(migPath, 'utf8');
+    expect(migSql).toContain("status IN ('requested', 'pending', 'confirmed', 'failed', 'reversed', 'uncertain')");
+    expect(migSql).toContain('gateway_fee_paise');
+    expect(migSql).toContain('gateway_tax_paise');
+    expect(migSql).toContain('net_settlement_paise');
+    expect(migSql).toContain('uq_refunds_provider_refund_env');
+    expect(migSql).toContain('uq_payment_reconciliations_open_issue');
+
+    const runbook = fs.readFileSync(runbookPath, 'utf8');
+    expect(runbook).toContain('payment.captured');
+    expect(runbook).toContain('order.paid');
+    expect(runbook).toContain('payment.failed');
+    expect(runbook).toContain('refund.processed');
+    expect(runbook).toContain('refund.failed');
   });
 });

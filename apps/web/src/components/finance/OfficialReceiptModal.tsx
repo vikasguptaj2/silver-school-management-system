@@ -13,10 +13,17 @@ export interface OfficialReceiptData {
   paymentId: string;
   paymentStatus: string;
   method: string;
+  environment?: string;
   collectionDate: string;
   amountPaise: number;
   remarks?: string | null;
   razorpayPaymentId?: string | null;
+  razorpayOrderId?: string | null;
+  utrNumber?: string | null;
+  upiVpa?: string | null;
+  gatewayFeePaise?: number;
+  gatewayTaxPaise?: number;
+  netSettlementPaise?: number | null;
   school: {
     name: string;
     code?: string | null;
@@ -97,11 +104,24 @@ export function OfficialReceiptModal({
               </div>
               <div>
                 <span className="text-[10px] uppercase text-slate-500 block">Method</span>
-                <strong className="uppercase text-slate-900">{receipt.method}</strong>
+                <strong className="uppercase text-slate-900">
+                  {receipt.method}
+                  {receipt.method === 'upi' && receipt.environment === 'test' ? ' (TEST)' : ''}
+                </strong>
               </div>
               <div>
                 <span className="text-[10px] uppercase text-slate-500 block">Status</span>
-                <strong className="uppercase text-emerald-700">{receipt.paymentStatus}</strong>
+                <strong
+                  className={`uppercase ${
+                    receipt.paymentStatus === 'posted'
+                      ? 'text-emerald-700'
+                      : receipt.paymentStatus === 'partially_refunded' || receipt.paymentStatus === 'suspense_review'
+                        ? 'text-amber-700'
+                        : 'text-rose-700'
+                  }`}
+                >
+                  {receipt.paymentStatus}
+                </strong>
               </div>
             </div>
 
@@ -149,11 +169,26 @@ export function OfficialReceiptModal({
               </table>
             </div>
 
-            {(receipt.razorpayPaymentId || receipt.remarks) && (
-              <div className="text-[11px] text-slate-500 space-y-0.5 pt-1">
+            {(receipt.razorpayPaymentId || receipt.razorpayOrderId || receipt.utrNumber || receipt.remarks) && (
+              <div className="text-[11px] text-slate-500 space-y-0.5 pt-1 border-t border-slate-100">
+                {receipt.razorpayOrderId && (
+                  <p>
+                    Razorpay Order ID: <span className="font-mono text-slate-700">{receipt.razorpayOrderId}</span>
+                  </p>
+                )}
                 {receipt.razorpayPaymentId && (
                   <p>
-                    Razorpay Reference: <span className="font-mono text-slate-700">{receipt.razorpayPaymentId}</span>
+                    Razorpay Payment ID: <span className="font-mono text-slate-700">{receipt.razorpayPaymentId}</span>
+                  </p>
+                )}
+                {receipt.utrNumber && (
+                  <p>
+                    UPI / Bank UTR Reference: <span className="font-mono text-slate-700">{receipt.utrNumber}</span>
+                  </p>
+                )}
+                {receipt.method === 'upi' && receipt.environment === 'test' && (
+                  <p className="text-amber-700 font-semibold">
+                    Notice: Issued under Razorpay Sandbox Test Mode (no real money moved).
                   </p>
                 )}
                 {receipt.remarks && <p>Remarks: {receipt.remarks}</p>}

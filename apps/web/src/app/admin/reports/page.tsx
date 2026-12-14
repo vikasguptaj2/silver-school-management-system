@@ -147,7 +147,10 @@ export default function AdminReportsPage() {
     api.health
       .check()
       .then((res) => {
-        if (!controller.signal.aborted && res.data?.integrations?.onlinePaymentActivated === true) {
+        if (
+          !controller.signal.aborted &&
+          (res.data?.integrations?.onlinePaymentActivated === true || res.data?.integrations?.razorpayConfigured === true)
+        ) {
           setOnlinePaymentActivated(true);
         }
       })

@@ -75,9 +75,13 @@ export const REPORT_DEFINITIONS = {
       { key: 'studentName', label: 'Student Name' },
       { key: 'sessionName', label: 'Academic Session' },
       { key: 'method', label: 'Payment Method' },
-      { key: 'amountRupees', label: 'Amount (INR)' },
+      { key: 'environment', label: 'Mode' },
+      { key: 'amountRupees', label: 'Gross Amount (INR)' },
+      { key: 'gatewayFeeRupees', label: 'Gateway Fee Incl. Tax (INR)' },
+      { key: 'netSettlementRupees', label: 'Net Settlement (INR)' },
       { key: 'status', label: 'Payment Status' },
       { key: 'razorpayPaymentId', label: 'Gateway Ref' },
+      { key: 'utrNumber', label: 'UTR / Bank Ref' },
     ],
   },
   fee_dues: {
@@ -350,9 +354,13 @@ function buildReportQuerySpec(key: ReportTypeKey, schoolId: string, sessionId: s
                    WHERE pa.school_id = fp.school_id AND pa.payment_id = fp.id AND pa.is_reversal = false
                  ) AS session_name,
                  fp.method,
+                 fp.environment,
                  fp.amount_paise,
+                 fp.gateway_fee_paise,
+                 fp.net_settlement_paise,
                  fp.status,
-                 fp.provider_payment_id AS razorpay_payment_id
+                 fp.provider_payment_id AS razorpay_payment_id,
+                 fp.utr_number
           FROM public.fee_payments fp
           JOIN public.students st ON st.id = fp.student_id AND st.school_id = fp.school_id
           LEFT JOIN public.receipts r ON r.payment_id = fp.id AND r.school_id = fp.school_id
@@ -375,9 +383,16 @@ function buildReportQuerySpec(key: ReportTypeKey, schoolId: string, sessionId: s
           studentName: r.student_name,
           sessionName: r.session_name || '--',
           method: r.method,
+          environment: r.method === 'cash' ? 'counter' : r.environment,
           amountRupees: formatRupees(r.amount_paise),
+          gatewayFeeRupees: r.method === 'upi' ? formatRupees(r.gateway_fee_paise) : '0.00',
+          netSettlementRupees:
+            r.method === 'upi'
+              ? formatRupees(r.net_settlement_paise ?? r.amount_paise)
+              : formatRupees(r.amount_paise),
           status: r.status,
           razorpayPaymentId: r.razorpay_payment_id || '--',
+          utrNumber: r.utr_number || '--',
         }),
       };
 

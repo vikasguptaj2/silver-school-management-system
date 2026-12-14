@@ -22,9 +22,14 @@ import { DomainError } from '../observability/http';
 export const SESSION_COOKIE_NAME = 'sms_session';
 const SESSION_TTL_SECONDS = 60 * 60 * 12; // 12 hours
 
-function shouldUseSecureCookies(): boolean {
+export function shouldUseSecureCookies(): boolean {
   const env = getServerEnv();
-  return env.APP_ENV === 'production' || env.APP_ENV === 'staging';
+  return (
+    env.APP_ENV === 'production' ||
+    env.APP_ENV === 'staging' ||
+    env.NEXT_PUBLIC_APP_URL.startsWith('https://') ||
+    process.env.VERCEL === '1'
+  );
 }
 
 function expireSessionCookieSafely(
