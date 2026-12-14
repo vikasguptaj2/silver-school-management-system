@@ -125,13 +125,11 @@ async function main() {
 
   try {
     console.log('\n1. PostgreSQL Version & Runtime Session Role:');
-    const [verRes, roleRes] = await Promise.all([
-      client.query('SELECT version() AS version'),
-      client.query(
-        `SELECT current_user AS active_user, r.rolsuper, r.rolbypassrls
-         FROM pg_roles r WHERE r.rolname = current_user`
-      ),
-    ]);
+    const verRes = await client.query('SELECT version() AS version');
+    const roleRes = await client.query(
+      `SELECT current_user AS active_user, r.rolsuper, r.rolbypassrls
+       FROM pg_roles r WHERE r.rolname = current_user`
+    );
     console.log(`   ${verRes.rows[0].version}`);
     const roleMeta = roleRes.rows[0];
     console.log(
@@ -298,76 +296,66 @@ async function main() {
     }
 
     console.log('\n6. Migration 010/011 Financial & Constraint Compatibility Audit (Read-Only):');
-    const [
-      envDistRes,
-      dupProviderPayRes,
-      dupProviderRefundRes,
-      dupOrderRes,
-      refundEnvMismatchRes,
-      checksRes,
-      fkRes,
-    ] = await Promise.all([
-      client.query(
-        `SELECT 'fee_payments' AS tbl, environment, status, count(*)::int AS cnt
-         FROM public.fee_payments
-         GROUP BY environment, status
-         UNION ALL
-         SELECT 'payment_intents', environment, status, count(*)::int
-         FROM public.payment_intents
-         GROUP BY environment, status
-         UNION ALL
-         SELECT 'refunds', environment, status, count(*)::int
-         FROM public.refunds
-         GROUP BY environment, status
-         UNION ALL
-         SELECT 'payment_reconciliations', environment, state, count(*)::int
-         FROM public.payment_reconciliations
-         GROUP BY environment, state
-         ORDER BY 1, 2, 3`
-      ),
-      client.query(
-        `SELECT provider_payment_id, environment, count(*)::int AS cnt
-         FROM public.fee_payments
-         WHERE provider_payment_id IS NOT NULL
-         GROUP BY provider_payment_id, environment
-         HAVING count(*) > 1`
-      ),
-      client.query(
-        `SELECT provider_refund_id, environment, count(*)::int AS cnt
-         FROM public.refunds
-         WHERE provider_refund_id IS NOT NULL
-         GROUP BY provider_refund_id, environment
-         HAVING count(*) > 1`
-      ),
-      client.query(
-        `SELECT provider_order_id, count(*)::int AS cnt
-         FROM public.payment_attempts
-         GROUP BY provider_order_id
-         HAVING count(*) > 1`
-      ),
-      client.query(
-        `SELECT count(*)::int AS mismatch_cnt
-         FROM public.refunds r
-         JOIN public.fee_payments fp ON fp.id = r.payment_id AND fp.school_id = r.school_id
-         WHERE r.environment IS DISTINCT FROM fp.environment`
-      ),
-      client.query(
-        `SELECT c.conrelid::regclass::text AS table_name,
-                c.conname AS constraint_name,
-                pg_get_constraintdef(c.oid) AS definition
-         FROM pg_constraint c
-         WHERE c.connamespace = 'public'::regnamespace
-           AND c.contype = 'c'
-           AND c.conrelid::regclass::text IN ('fee_payments', 'payment_intents', 'refunds', 'student_fees', 'payment_reconciliations')
-         ORDER BY 1, 2`
-      ),
-      client.query(
-        `SELECT count(*)::int AS fk_cnt
-         FROM pg_constraint
-         WHERE conrelid = 'public.refunds'::regclass
-           AND conname = 'refunds_payment_env_fk'`
-      ),
-    ]);
+    const envDistRes = await client.query(
+      `SELECT 'fee_payments' AS tbl, environment, status, count(*)::int AS cnt
+       FROM public.fee_payments
+       GROUP BY environment, status
+       UNION ALL
+       SELECT 'payment_intents', environment, status, count(*)::int
+       FROM public.payment_intents
+       GROUP BY environment, status
+       UNION ALL
+       SELECT 'refunds', environment, status, count(*)::int
+       FROM public.refunds
+       GROUP BY environment, status
+       UNION ALL
+       SELECT 'payment_reconciliations', environment, state, count(*)::int
+       FROM public.payment_reconciliations
+       GROUP BY environment, state
+       ORDER BY 1, 2, 3`
+    );
+    const dupProviderPayRes = await client.query(
+      `SELECT provider_payment_id, environment, count(*)::int AS cnt
+       FROM public.fee_payments
+       WHERE provider_payment_id IS NOT NULL
+       GROUP BY provider_payment_id, environment
+       HAVING count(*) > 1`
+    );
+    const dupProviderRefundRes = await client.query(
+      `SELECT provider_refund_id, environment, count(*)::int AS cnt
+       FROM public.refunds
+       WHERE provider_refund_id IS NOT NULL
+       GROUP BY provider_refund_id, environment
+       HAVING count(*) > 1`
+    );
+    const dupOrderRes = await client.query(
+      `SELECT provider_order_id, count(*)::int AS cnt
+       FROM public.payment_attempts
+       GROUP BY provider_order_id
+       HAVING count(*) > 1`
+    );
+    const refundEnvMismatchRes = await client.query(
+      `SELECT count(*)::int AS mismatch_cnt
+       FROM public.refunds r
+       JOIN public.fee_payments fp ON fp.id = r.payment_id AND fp.school_id = r.school_id
+       WHERE r.environment IS DISTINCT FROM fp.environment`
+    );
+    const checksRes = await client.query(
+      `SELECT c.conrelid::regclass::text AS table_name,
+              c.conname AS constraint_name,
+              pg_get_constraintdef(c.oid) AS definition
+       FROM pg_constraint c
+       WHERE c.connamespace = 'public'::regnamespace
+         AND c.contype = 'c'
+         AND c.conrelid::regclass::text IN ('fee_payments', 'payment_intents', 'refunds', 'student_fees', 'payment_reconciliations')
+       ORDER BY 1, 2`
+    );
+    const fkRes = await client.query(
+      `SELECT count(*)::int AS fk_cnt
+       FROM pg_constraint
+       WHERE conrelid = 'public.refunds'::regclass
+         AND conname = 'refunds_payment_env_fk'`
+    );
 
     for (const row of envDistRes.rows) {
       console.log(`   [${row.tbl}] env=${row.environment} state=${row.status}: ${row.cnt}`);
