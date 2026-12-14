@@ -1738,6 +1738,7 @@ export async function provisionAuthProfileIfNeeded(params: {
   fullName: string;
   phone: string;
   role: 'student' | 'teacher' | 'guardian';
+  existingUserId?: string | null;
   initialPassword?: string;
   loginIdentifiers: { value: string; type: 'email' | 'employee_code' | 'admission_number' | 'phone' | 'staff_code' }[];
 }): Promise<{
@@ -1758,13 +1759,68 @@ export async function provisionAuthProfileIfNeeded(params: {
   }
   const effectivePassword = explicitPassword || generateStrongTempPassword();
 
-  // Check if profile already exists
-  const existingProfile = await dbQuery<{ id: string }>(
-    `SELECT id FROM public.profiles WHERE email = $1 LIMIT 1`,
-    [normalizedEmail]
-  );
+  // Deduplicate identifiers and fail closed before Auth creation if any identifier belongs to another account
+  const uniqueIdents = new Map<string, { value: string; type: 'email' | 'employee_code' | 'admission_number' | 'phone' | 'staff_code' }>();
+  for (const ident of params.loginIdentifiers) {
+    const cleanVal = (ident.value || '').trim().toLowerCase();
+    if (!cleanVal) continue;
+    uniqueIdents.set(cleanVal, { value: cleanVal, type: ident.type });
+  }
 
-  let userId = existingProfile.rows[0]?.id;
+  let userId = params.existingUserId ?? undefined;
+  if (!userId) {
+    const existingProfile = await dbQuery<{ id: string }>(
+      `SELECT id FROM public.profiles WHERE lower(email) = $1 LIMIT 1`,
+      [normalizedEmail]
+    );
+    userId = existingProfile.rows[0]?.id;
+  }
+
+  const normalizedIdentKeys = Array.from(uniqueIdents.keys());
+  if (normalizedIdentKeys.length > 0) {
+    const conflictsRes = await dbQuery<{ user_id: string; identifier_normalized: string; identifier_type: string }>(
+      `SELECT user_id, identifier_normalized, identifier_type
+       FROM public.login_identifiers
+       WHERE school_id = $1 AND identifier_normalized = ANY($2::text[])`,
+      [params.schoolId, normalizedIdentKeys]
+    );
+    for (const row of conflictsRes.rows) {
+      if (userId && row.user_id !== userId) {
+        throw new DomainError({
+          code: ERROR_CODES.VERSION_CONFLICT,
+          message: `Login identifier '${row.identifier_normalized}' is already assigned to another school account.`,
+          httpStatus: 409,
+        });
+      }
+      if (!userId && row.identifier_type !== 'phone' && row.identifier_type !== 'email') {
+        throw new DomainError({
+          code: ERROR_CODES.VERSION_CONFLICT,
+          message: `Login identifier '${row.identifier_normalized}' is already bound to another account.`,
+          httpStatus: 409,
+        });
+      }
+    }
+    if (!userId && conflictsRes.rows.length > 0) {
+      const distinctUsers = Array.from(new Set(conflictsRes.rows.map((r) => r.user_id)));
+      if (distinctUsers.length > 1) {
+        throw new DomainError({
+          code: ERROR_CODES.VERSION_CONFLICT,
+          message: 'Supplied email/phone identifiers belong to different existing accounts.',
+          httpStatus: 409,
+        });
+      }
+      if (distinctUsers.length === 1 && params.role === 'guardian') {
+        userId = distinctUsers[0];
+      } else if (distinctUsers.length === 1) {
+        throw new DomainError({
+          code: ERROR_CODES.VERSION_CONFLICT,
+          message: `Identifier '${conflictsRes.rows[0]!.identifier_normalized}' is already assigned to another account.`,
+          httpStatus: 409,
+        });
+      }
+    }
+  }
+
   let createdNewAccount = false;
   let provisioningMode: 'temp_password_issued' | 'recovery_link' | 'existing_linked' | 'local_temp_credential' =
     'existing_linked';
@@ -1789,13 +1845,18 @@ export async function provisionAuthProfileIfNeeded(params: {
       if (error || !data.user) {
         const msg = (error?.message || '').toLowerCase();
         if (msg.includes('already') || msg.includes('registered') || msg.includes('exists')) {
-          const { data: listed } = await admin.auth.admin.listUsers({ page: 1, perPage: 1000 });
-          const existingAuthUser = listed?.users?.find(
-            (u) => (u.email || '').toLowerCase() === normalizedEmail
-          );
-          if (existingAuthUser) {
-            userId = existingAuthUser.id;
-            provisioningMode = 'existing_linked';
+          for (let page = 1; page <= 10; page++) {
+            const { data: listed } = await admin.auth.admin.listUsers({ page, perPage: 200 });
+            const usersPage = listed?.users ?? [];
+            const existingAuthUser = usersPage.find(
+              (u) => (u.email || '').toLowerCase() === normalizedEmail
+            );
+            if (existingAuthUser) {
+              userId = existingAuthUser.id;
+              provisioningMode = 'existing_linked';
+              break;
+            }
+            if (usersPage.length < 200) break;
           }
         }
         if (!userId) {
@@ -1858,16 +1919,27 @@ export async function provisionAuthProfileIfNeeded(params: {
       [params.schoolId, userId, params.role]
     );
 
-    for (const ident of params.loginIdentifiers) {
-      if (!ident.value || !ident.value.trim()) continue;
+    for (const ident of uniqueIdents.values()) {
+      const existingRow = await client.query<{ user_id: string }>(
+        `SELECT user_id FROM public.login_identifiers
+         WHERE school_id = $1 AND identifier_normalized = $2
+         FOR UPDATE`,
+        [params.schoolId, ident.value]
+      );
+      if (existingRow.rows[0] && existingRow.rows[0].user_id !== userId) {
+        throw new DomainError({
+          code: ERROR_CODES.VERSION_CONFLICT,
+          message: `Login identifier '${ident.value}' is already assigned to another school account.`,
+          httpStatus: 409,
+        });
+      }
       await client.query(
         `INSERT INTO public.login_identifiers (school_id, user_id, identifier_normalized, identifier_type, is_active)
          VALUES ($1, $2, $3, $4, true)
          ON CONFLICT (school_id, identifier_normalized) DO UPDATE SET
-           user_id = EXCLUDED.user_id,
            is_active = true,
            updated_at = now()`,
-        [params.schoolId, userId, ident.value.trim().toLowerCase(), ident.type]
+        [params.schoolId, userId, ident.value, ident.type]
       );
     }
   });

@@ -20,3 +20,4 @@ export * from './errors/domain-errors';
 export * from './types/index';
 export * from './utils/academic-session';
 export * from './utils/money';
+export * from './utils/account-status';

@@ -96,13 +96,17 @@ export const mediaFinalizeSchema = z.object({
 
 export const guardianInviteSchema = z.object({
   studentId: uuidSchema,
-  fullName: z.string().trim().min(2).max(150),
+  guardianId: uuidSchema.optional(),
+  fullName: z.string().trim().min(2).max(150).optional(),
   email: z.string().trim().email().max(255).optional(),
-  phone: z.string().trim().min(8).max(24),
+  phone: z.string().trim().min(8).max(24).optional(),
   relationship: z.enum(['father', 'mother', 'legal_guardian', 'sibling', 'grandparent', 'other']),
   accessScope: z.enum(['full', 'academics_only', 'fees_only']).default('full'),
   isPrimary: z.boolean().default(false),
   initialPassword: z.string().trim().min(8).max(200).optional(),
+}).refine((val) => Boolean(val.guardianId || (val.fullName && val.phone)), {
+  message: 'Either select an existing guardian or provide parent full name and mobile number.',
+  path: ['fullName'],
 });
 
 export const promotionDecisionEnum = z.enum([

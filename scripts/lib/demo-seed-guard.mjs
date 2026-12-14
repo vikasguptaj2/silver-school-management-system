@@ -104,14 +104,22 @@ export function evaluateDemoSeedSafety(input) {
 
   const urlRef = extractSupabaseUrlProjectRef(supabaseUrl);
   const dbRef = extractDatabaseProjectRef(databaseUrl);
-  const isLocalTarget = dbRef === 'local' || (urlRef === 'local' && dbRef === 'local');
+
+  if (!urlRef || !dbRef) {
+    throw new Error(
+      `SAFETY BLOCK: Unable to resolve both Supabase Auth (${urlRef || 'unknown'}) and PostgreSQL (${dbRef || 'unknown'}) targets from NEXT_PUBLIC_SUPABASE_URL and DATABASE_URL.`
+    );
+  }
+
+  if ((urlRef === 'local') !== (dbRef === 'local')) {
+    throw new Error(
+      `SAFETY BLOCK: Mixed local/hosted environment target rejected (Supabase Auth=${urlRef}, DATABASE_URL=${dbRef}). Both must be local or target the exact same isolated hosted Supabase project.`
+    );
+  }
+
+  const isLocalTarget = urlRef === 'local' && dbRef === 'local';
 
   if (!isLocalTarget) {
-    if (!urlRef || !dbRef) {
-      throw new Error(
-        'SAFETY BLOCK: Unable to verify matching Supabase project references from NEXT_PUBLIC_SUPABASE_URL and DATABASE_URL.'
-      );
-    }
     if (urlRef !== dbRef) {
       throw new Error(
         `SAFETY BLOCK: Environment project ref mismatch (Supabase URL=${urlRef}, DATABASE_URL=${dbRef}). Refusing to mutate mixed targets.`

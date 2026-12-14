@@ -22,6 +22,9 @@ const mockState = vi.hoisted(() => ({
   assetPublicId: '44444444-4444-4444-4444-444444444444.pdf',
   assetOwnerType: null as string | null,
   assetOwnerId: null as string | null,
+  assetMetadata: { originalFileName: 'birth_certificate.pdf' } as Record<string, unknown>,
+  assetIsUnreferenced: true,
+  assetIsUnreferencedAtCommit: true,
   teacherAssignedToSection: false,
   studentVaultDocVisibleToGuardian: true,
   admissionDocsForApproval: [] as Array<{ id: string; document_type: string; verification_status: string; media_asset_id: string }>,
@@ -113,7 +116,20 @@ vi.mock('../db/pool', async (importOriginal) => {
     if (text.includes('FROM public.class_offerings co')) {
       return { rows: [{ id: 'off-1', class_order: 1 }], rowCount: 1 };
     }
-    if (!text.includes('FROM public.media_assets') && text.includes('FROM public.admission_drafts d')) {
+    if (text.includes('UPDATE public.media_assets target')) {
+      return { rows: [], rowCount: mockState.assetIsUnreferencedAtCommit ? 1 : 0 };
+    }
+    if (text.includes('FROM public.media_assets target')) {
+      return {
+        rows: mockState.assetIsUnreferenced ? [{ id: String(params[0] || ''), is_unreferenced: true }] : [],
+        rowCount: mockState.assetIsUnreferenced ? 1 : 0,
+      };
+    }
+    if (
+      !text.includes('FROM public.media_assets') &&
+      !text.includes('UPDATE public.media_assets') &&
+      text.includes('FROM public.admission_drafts d')
+    ) {
       return {
         rows: [
           {
@@ -152,9 +168,19 @@ vi.mock('../db/pool', async (importOriginal) => {
     if (text.includes('INSERT INTO public.job_runs')) {
       return { rows: [{ id: 'job-run-1' }], rowCount: 1 };
     }
-    if (text.includes('FROM public.media_assets target')) {
+    if (text.includes("status <> 'deleted'") && text.includes('FROM public.media_assets')) {
       return {
-        rows: [{ id: String(params[0] || ''), is_unreferenced: true }],
+        rows: [
+          {
+            id: String(params[0]),
+            purpose: mockState.assetPurpose,
+            public_id: mockState.assetPublicId,
+            resource_type: 'raw',
+            delivery_mode: 'authenticated',
+            status: mockState.assetStatus,
+            metadata: mockState.assetMetadata,
+          },
+        ],
         rowCount: 1,
       };
     }
@@ -304,6 +330,7 @@ import {
 import {
   authorizeAssetDownload,
   cleanupExpiredDraftsAndOrphanMedia,
+  deleteMediaAsset,
   hashDraftToken,
   signAdmissionUploadToken,
   signUploadRequest,
@@ -335,6 +362,9 @@ describe('Document Management System (Phases 2–8)', () => {
     mockState.assetPublicId = `${mockState.assetId}.pdf`;
     mockState.assetOwnerType = null;
     mockState.assetOwnerId = null;
+    mockState.assetMetadata = { originalFileName: 'birth_certificate.pdf' };
+    mockState.assetIsUnreferenced = true;
+    mockState.assetIsUnreferencedAtCommit = true;
     mockState.teacherAssignedToSection = false;
     mockState.studentVaultDocVisibleToGuardian = true;
     mockState.admissionDocsForApproval = [];
@@ -680,5 +710,54 @@ describe('Document Management System (Phases 2–8)', () => {
     const liveRes = await cleanupExpiredDraftsAndOrphanMedia({ dryRun: false });
     expect(liveRes.cleanedCount).toBe(1);
     expect(mockState.cloudinaryDestroy).toHaveBeenCalledTimes(1);
+  });
+
+  it('RC-04: deletes pending unfinalized Cloudinary assets cleanly, blocks concurrent active deletion claims, and rechecks references at commit', async () => {
+    const admin = {
+      userId: 'admin-1',
+      schoolId: mockState.schoolId,
+      schoolCode: 'SDICUSASA',
+      email: 'admin@gmail.com',
+      fullName: 'School Admin',
+      activeRole: 'admin',
+      availableRoles: ['admin'],
+      permissions: new Set(['*']),
+      sessionId: 'sess-1',
+      mustChangePassword: false,
+      teacherId: null,
+      studentId: null,
+      guardianId: null,
+      linkedStudentIds: new Set<string>(),
+      linkedStudentScopes: new Map<string, string>(),
+    };
+
+    // Pending asset still triggers Cloudinary destroy rather than leaking provider objects
+    mockState.assetStatus = 'pending';
+    mockState.assetMetadata = { originalFileName: 'abandoned.pdf' };
+    mockState.cloudinaryDestroy.mockResolvedValueOnce({ result: 'not found' });
+    const pendingDeleteRes = await deleteMediaAsset({
+      actor: admin,
+      assetId: mockState.assetId,
+      requestId: 'req-del-pending',
+    });
+    expect(pendingDeleteRes).toEqual({ deleted: true, id: mockState.assetId });
+    expect(mockState.cloudinaryDestroy).toHaveBeenCalledTimes(1);
+
+    // Concurrent active deletion claim within 15 minutes fails closed with 409
+    mockState.assetStatus = 'quarantined';
+    mockState.assetMetadata = {
+      deletionClaim: { status: 'claimed', claimedAt: new Date().toISOString() },
+    };
+    await expect(
+      deleteMediaAsset({ actor: admin, assetId: mockState.assetId, requestId: 'req-del-race' })
+    ).rejects.toMatchObject({ httpStatus: 409 });
+
+    // Reference attached right before final commit fails closed with 409 instead of deleting active record
+    mockState.assetMetadata = {};
+    mockState.assetStatus = 'verified';
+    mockState.assetIsUnreferencedAtCommit = false;
+    await expect(
+      deleteMediaAsset({ actor: admin, assetId: mockState.assetId, requestId: 'req-del-ref-race' })
+    ).rejects.toMatchObject({ httpStatus: 409 });
   });
 });

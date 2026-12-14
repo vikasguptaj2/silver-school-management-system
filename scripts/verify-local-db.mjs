@@ -526,6 +526,70 @@ async function main() {
       throw err;
     }
 
+    // 16. RC-003 Data API write lockdown, temporary-password RLS block, and anon isolation
+    await runAs(client, 'anon', null, async (c) => {
+      const cls = await c.query(`SELECT count(*)::int AS cnt FROM public.classes WHERE status = 'active'`);
+      assert(Number(cls.rows[0]?.cnt ?? 0) >= 0, 'anon read on classes failed');
+      const reqs = await c.query(`SELECT count(*)::int AS cnt FROM public.document_requirements WHERE is_active = true`);
+      assert(Number(reqs.rows[0]?.cnt ?? 0) >= 0, 'anon read on document_requirements failed');
+
+      let fnBlocked = false;
+      await c.query('SAVEPOINT sp_anon_secdef');
+      try {
+        await c.query(`SELECT app_security.is_school_admin($1)`, [SCHOOL_A]);
+      } catch {
+        fnBlocked = true;
+      } finally {
+        await c.query('ROLLBACK TO SAVEPOINT sp_anon_secdef');
+      }
+      assert(fnBlocked, 'anon could execute app_security.is_school_admin');
+    });
+
+    await runAs(client, 'authenticated', USER_STU_1, async (c) => {
+      const blockedTables = [
+        `INSERT INTO public.student_marks (school_id, exam_subject_id, enrollment_id, marks_obtained, assessment_status, submission_state) VALUES ($1, $2, $3, 99, 'present', 'published')`,
+        `UPDATE public.homework_submissions SET status = 'reviewed', teacher_feedback = 'spoof' WHERE school_id = $1`,
+        `UPDATE public.admissions SET status = 'approved' WHERE school_id = $1`,
+        `DELETE FROM public.user_sessions WHERE user_id = $2`,
+        `UPDATE public.notifications SET title = 'spoof' WHERE user_id = $2`,
+      ];
+      for (let idx = 0; idx < blockedTables.length; idx++) {
+        const sp = `sp_rc003_w_${idx}`;
+        let blocked = false;
+        await c.query(`SAVEPOINT ${sp}`);
+        try {
+          const sql = blockedTables[idx];
+          const params =
+            idx === 0
+              ? [SCHOOL_A, 'e2000001-0000-0000-0000-000000000001', 'b4000001-0000-0000-0000-000000000002']
+              : idx >= 3
+                ? [SCHOOL_A, USER_STU_1]
+                : [SCHOOL_A];
+          await c.query(sql, params);
+        } catch {
+          blocked = true;
+        } finally {
+          await c.query(`ROLLBACK TO SAVEPOINT ${sp}`);
+        }
+        assert(blocked, `Direct Data API write succeeded unexpectedly for check #${idx + 1}`);
+      }
+    });
+
+    // Temporary-password user (must_change_password = true) must receive 0 protected rows via RLS
+    await client.query('BEGIN');
+    try {
+      await client.query(`UPDATE public.profiles SET must_change_password = true WHERE id = $1`, [USER_STU_1]);
+      await client.query('SET LOCAL ROLE authenticated');
+      await client.query("SELECT set_config('request.jwt.claim.sub', $1, true)", [USER_STU_1]);
+      const hiddenStu = await client.query(`SELECT id FROM public.students WHERE id = 'b2000001-0000-0000-0000-000000000001'`);
+      assert(hiddenStu.rowCount === 0, 'User with must_change_password=true accessed student record via RLS');
+      await client.query('ROLLBACK');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    }
+    console.log('  PASS: RC-003 Data API write lockdown, anon helper lock & temp-password RLS gate verified');
+
     console.log('\nAll PostgreSQL SMS 2.0 security & integrity checks passed!');
   } finally {
     client.release();

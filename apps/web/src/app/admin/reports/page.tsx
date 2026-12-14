@@ -127,6 +127,11 @@ export default function AdminReportsPage() {
     };
   } | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportNotice, setExportNotice] = useState<{
+    type: 'success' | 'warning';
+    text: string;
+  } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const requestGenRef = useRef(0);
 
@@ -155,6 +160,7 @@ export default function AdminReportsPage() {
     const reqGen = ++requestGenRef.current;
     setIsLoading(true);
     setErrorMsg(null);
+    setExportNotice(null);
     try {
       const res = await api.reports.fetch(
         activeReport,
@@ -173,6 +179,59 @@ export default function AdminReportsPage() {
       }
     }
   }, [activeReport, selectedSessionId, page, pageSize]);
+
+  const handleExportCsv = async () => {
+    if (!activeReport) return;
+    setIsExporting(true);
+    setErrorMsg(null);
+    setExportNotice(null);
+    try {
+      const csvUrl = api.reports.getCsvUrl(activeReport, selectedSessionId || undefined);
+      const res = await fetch(csvUrl, {
+        method: 'GET',
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'fetch' },
+      });
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => null);
+        throw new Error(
+          errJson?.error?.message || `CSV export failed with HTTP ${res.status}.`
+        );
+      }
+      const truncated = res.headers.get('x-report-truncated') === 'true';
+      const totalCount = Number(res.headers.get('x-report-total-count') || 0);
+      const returnedCount = Number(res.headers.get('x-report-returned-count') || 0);
+      const blob = await res.blob();
+      const disp = res.headers.get('content-disposition') || '';
+      const fnMatch = disp.match(/filename="?([^";]+)"?/i);
+      const filename = fnMatch?.[1] || `${activeReport}_export.csv`;
+
+      const objectUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objectUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+
+      if (truncated) {
+        setExportNotice({
+          type: 'warning',
+          text: `CSV export truncated cleanly at ${returnedCount.toLocaleString()} of ${totalCount.toLocaleString()} total rows (X-Report-Truncated: true). Select a specific Academic Session or narrow your report filter before treating this CSV as complete.`,
+        });
+      } else {
+        setExportNotice({
+          type: 'success',
+          text: `Downloaded complete CSV (${returnedCount.toLocaleString()} rows).`,
+        });
+      }
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to export CSV.');
+    } finally {
+      setIsExporting(false);
+    }
+  };
 
   useEffect(() => {
     const controller = new AbortController();
@@ -278,14 +337,15 @@ export default function AdminReportsPage() {
                 </Button>
               )}
               {activeReport && (
-                <a
-                  href={api.reports.getCsvUrl(activeReport, selectedSessionId || undefined)}
-                  download
+                <Button
+                  type="button"
+                  size="sm"
+                  isLoading={isExporting}
+                  onClick={() => void handleExportCsv()}
+                  className="gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
                 >
-                  <Button size="sm" className="gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer">
-                    <Download className="w-3.5 h-3.5" /> Export Complete CSV
-                  </Button>
-                </a>
+                  <Download className="w-3.5 h-3.5" /> Export Complete CSV
+                </Button>
               )}
             </div>
           </Card>
@@ -297,12 +357,25 @@ export default function AdminReportsPage() {
             </div>
           )}
 
+          {exportNotice && (
+            <div
+              className={`p-3 rounded-xl border text-xs flex items-center gap-2 print:hidden ${
+                exportNotice.type === 'warning'
+                  ? 'bg-amber-50 border-amber-300 text-amber-900 font-semibold'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-900 font-medium'
+              }`}
+            >
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{exportNotice.text}</span>
+            </div>
+          )}
+
           {reportData?.pagination && reportData.pagination.totalCount > (reportData.pagination.exportCap ?? 50000) && (
             <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-center gap-2 print:hidden">
               <AlertCircle className="w-4 h-4 shrink-0" />
               <span>
-                Dataset has {reportData.pagination.totalCount} total records; CSV export includes up to{' '}
-                {reportData.pagination.exportCap ?? 50000} rows. Filter by Academic Session for smaller exports.
+                Dataset has {reportData.pagination.totalCount.toLocaleString()} total records (exceeds single CSV cap of{' '}
+                {(reportData.pagination.exportCap ?? 50000).toLocaleString()} rows). Filter by Academic Session before exporting so no rows are truncated.
               </span>
             </div>
           )}

@@ -37,7 +37,7 @@ async function waitForUrlWithDiagnostics(page, pattern, stepLabel, diagnostics) 
   }
 }
 
-async function assertMobileViewportClean(page, browserName, label) {
+async function assertMobileViewportClean(page, browserName, label, options = {}) {
   const prev = page.viewportSize();
   await page.setViewportSize({ width: 390, height: 844 });
   await page.locator('main, body').first().waitFor({ state: 'visible', timeout: 10000 });
@@ -48,6 +48,36 @@ async function assertMobileViewportClean(page, browserName, label) {
     overflowPx <= 4,
     `${browserName}: Horizontal overflow (${overflowPx}px) at 390px mobile viewport on ${label}`
   );
+
+  if (options.checkPortalDrawerAndModal) {
+    const menuBtn = page.getByRole('button', { name: 'Open Navigation Menu' });
+    await menuBtn.waitFor({ state: 'visible', timeout: 10000 });
+    await menuBtn.click();
+    const drawerDialog = page.locator('[role="dialog"]').first();
+    await drawerDialog.waitFor({ state: 'visible', timeout: 5000 });
+    const drawerBox = await drawerDialog.boundingBox();
+    assert(drawerBox && drawerBox.width <= 390, `${browserName}: Mobile drawer exceeded 390px width on ${label}`);
+    await page.locator('[role="dialog"] .backdrop-blur-xs, [role="dialog"] > div.fixed').first().click({ force: true, position: { x: 360, y: 120 } });
+    await drawerDialog.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => undefined);
+
+    const pwdBtn = page.getByRole('button', { name: 'Change Password' });
+    if ((await pwdBtn.count()) > 0 && (await pwdBtn.first().isVisible())) {
+      await pwdBtn.first().click();
+      const modalHeading = page.getByRole('heading', { name: /Change Account Password|Password Change Required/i });
+      await modalHeading.waitFor({ state: 'visible', timeout: 5000 });
+      const modalBox = await page.locator('[role="dialog"]').last().boundingBox();
+      assert(
+        modalBox && modalBox.width <= 390,
+        `${browserName}: Dialog overflowed 390px viewport on ${label}`
+      );
+      const closeBtn = page.getByRole('button', { name: 'Close modal' });
+      if ((await closeBtn.count()) > 0) {
+        await closeBtn.first().click();
+        await modalHeading.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => undefined);
+      }
+    }
+  }
+
   if (prev) {
     await page.setViewportSize(prev);
   }
@@ -239,12 +269,13 @@ async function runBrowserSuite(browserType, browserName) {
     const navLabels = (await adminNavLinks.allInnerTexts()).map((t) => t.trim());
     assert(navLabels.length <= 9, `${browserName}: Expected <= 9 admin nav links, got ${navLabels.length}`);
 
-    // Admin mobile check on /admin
-    await assertMobileViewportClean(page, browserName, '/admin');
+    // Admin mobile drawer, modal, and layout check on /admin
+    await assertMobileViewportClean(page, browserName, '/admin', { checkPortalDrawerAndModal: true });
 
-    // Simplified 5-tab Fees workspace
+    // Simplified 5-tab Fees workspace + mobile check + receipt check if available
     await page.goto(`${BASE_URL}/admin/fees`, { waitUntil: 'domcontentloaded' });
     await page.getByRole('button', { name: /Collect Fees/i }).first().waitFor({ state: 'visible', timeout: 15000 });
+    await assertMobileViewportClean(page, browserName, '/admin/fees');
     assert(
       (await page.getByText('Account Activation Required').count()) === 0,
       `${browserName}: ${ADMIN_EMAIL} still requires password activation`
@@ -318,7 +349,23 @@ async function runBrowserSuite(browserType, browserName) {
 
       await waitForUrlWithDiagnostics(page, acc.expectedUrl, `${browserName} ${acc.name} dashboard`, diagnostics);
       await page.getByRole('button', { name: /Sign Out/i }).waitFor({ timeout: 20000 });
-      await assertMobileViewportClean(page, browserName, acc.mobilePath);
+      await assertMobileViewportClean(page, browserName, acc.mobilePath, { checkPortalDrawerAndModal: true });
+
+      if (acc.name === 'Student') {
+        await page.goto(`${BASE_URL}/student/fees`, { waitUntil: 'domcontentloaded' });
+        const receiptBtn = page.getByRole('button', { name: /Receipt|Print|Download/i }).first();
+        if ((await receiptBtn.count()) > 0 && (await receiptBtn.isVisible().catch(() => false))) {
+          await receiptBtn.click();
+          const rcptDialog = page.locator('[role="dialog"]').last();
+          await rcptDialog.waitFor({ state: 'visible', timeout: 5000 }).catch(() => undefined);
+          await assertMobileViewportClean(page, browserName, '/student/fees receipt dialog');
+          const closeBtn = page.getByRole('button', { name: 'Close modal' });
+          if ((await closeBtn.count()) > 0) {
+            await closeBtn.first().click();
+          }
+        }
+        await page.goto(`${BASE_URL}/student`, { waitUntil: 'domcontentloaded' });
+      }
 
       if (acc.name === 'Parent') {
         await runRoleStep('Parent linked children & multi-page child switching', async () => {

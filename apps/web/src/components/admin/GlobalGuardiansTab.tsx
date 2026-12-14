@@ -9,6 +9,7 @@ import { Select } from '../ui/Select';
 import { Modal } from '../ui/Modal';
 import { IssuedCredentialBanner, type IssuedCredentialNotice } from './IssuedCredentialBanner';
 import { SearchableStudentPicker } from './SearchableStudentPicker';
+import { resolveAccountLifecycle } from '@sdicusasa/shared';
 import { api, formatApiError } from '../../lib/api';
 import {
   AlertCircle,
@@ -354,7 +355,15 @@ export function GlobalGuardiansTab({ academicSessionId }: { academicSessionId?: 
         </Card>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-          {guardians.map((g) => (
+          {guardians.map((g) => {
+            const lifecycle = resolveAccountLifecycle({
+              profileId: g.profileId,
+              provisioningStatus: g.profileId ? 'ready' : 'not_started',
+              entityStatus: g.status,
+              accountStatus: g.accountStatus,
+              mustChangePassword: g.mustChangePassword,
+            });
+            return (
             <Card key={g.id} className="p-5 space-y-4 border-slate-200">
               <div className="flex items-start justify-between gap-3">
                 <div>
@@ -365,11 +374,8 @@ export function GlobalGuardiansTab({ academicSessionId }: { academicSessionId?: 
                         {g.guardianCode}
                       </Badge>
                     )}
-                    <Badge variant={g.status === 'active' ? 'success' : 'danger'} className="text-[10px] uppercase">
-                      {g.status}
-                    </Badge>
-                    <Badge variant={g.provisioningStatus === 'ready' ? 'success' : 'warning'} className="text-[10px]">
-                      {g.provisioningStatus === 'ready' ? 'Account Ready' : 'Pending Provisioning'}
+                    <Badge variant={lifecycle.badgeVariant} className="text-[10px]">
+                      {lifecycle.label}
                     </Badge>
                   </div>
                   <p className="text-xs text-slate-500 mt-1">
@@ -493,7 +499,8 @@ export function GlobalGuardiansTab({ academicSessionId }: { academicSessionId?: 
                 )}
               </div>
             </Card>
-          ))}
+            );
+          })}
         </div>
       )}
 

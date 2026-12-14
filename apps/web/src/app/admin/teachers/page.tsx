@@ -10,7 +10,7 @@ import { Select } from '../../../components/ui/Select';
 import { Modal } from '../../../components/ui/Modal';
 import { api, formatApiError } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
-import { INDIAN_STATES } from '@sdicusasa/shared';
+import { INDIAN_STATES, resolveAccountLifecycle } from '@sdicusasa/shared';
 import {
   IssuedCredentialBanner,
   type IssuedCredentialNotice,
@@ -41,6 +41,7 @@ import {
   KeyRound,
   ShieldCheck,
   RefreshCw,
+  LogOut,
 } from 'lucide-react';
 
 interface TeacherAllocationItem {
@@ -454,19 +455,38 @@ export default function AdminTeachersPage() {
     setPasswordError(null);
 
     try {
-      const res = await api.teachers.setPassword(
-        selectedTeacher.id,
-        autoGenerate ? undefined : newPassword
-      );
-      if (res.success) {
+      if (selectedTeacher.profileId) {
+        const res = await api.teachers.setPassword(
+          selectedTeacher.id,
+          autoGenerate ? undefined : newPassword
+        );
+        if (res.success) {
+          setIsPasswordModalOpen(false);
+          setIssuedCredential({
+            title: `Password Reset — ${selectedTeacher.firstName} ${selectedTeacher.lastName}`,
+            loginId: selectedTeacher.employeeCode,
+            email: selectedTeacher.email || selectedTeacher.user?.email || null,
+            temporaryPassword: res.data?.temporaryPassword,
+          });
+          showToast(`Temporary password updated cleanly for ${selectedTeacher.firstName} ${selectedTeacher.lastName}!`);
+          void loadTeachers();
+        }
+      } else {
+        const res = await api.teachers.retryProvisioning(selectedTeacher.id, {
+          email: selectedTeacher.email || selectedTeacher.user?.email || undefined,
+          initialPassword: autoGenerate ? undefined : newPassword,
+        });
+        const provData = res.data as { temporaryPassword?: string | null; activationLink?: string | null };
         setIsPasswordModalOpen(false);
         setIssuedCredential({
-          title: `Password Reset — ${selectedTeacher.firstName} ${selectedTeacher.lastName}`,
+          title: `Provisioned Login — ${selectedTeacher.firstName} ${selectedTeacher.lastName}`,
           loginId: selectedTeacher.employeeCode,
           email: selectedTeacher.email || selectedTeacher.user?.email || null,
-          temporaryPassword: res.data?.temporaryPassword,
+          temporaryPassword: provData?.temporaryPassword,
+          activationLink: provData?.activationLink,
         });
-        showToast(`Temporary password updated cleanly for ${selectedTeacher.firstName} ${selectedTeacher.lastName}!`);
+        showToast(`Faculty login provisioned and temporary password issued for ${selectedTeacher.employeeCode}!`);
+        void loadTeachers();
       }
     } catch (err: unknown) {
       setPasswordError(formatApiError(err, 'Failed to update password'));
@@ -704,7 +724,15 @@ export default function AdminTeachersPage() {
             <p className="text-xs text-slate-400 mt-1">Try adjusting your search criteria or add a new faculty member.</p>
           </div>
         ) : (
-          teachers.map((teacher) => (
+          teachers.map((teacher) => {
+            const lifecycle = resolveAccountLifecycle({
+              profileId: teacher.profileId,
+              provisioningStatus: teacher.provisioningStatus,
+              entityStatus: teacher.status,
+              accountStatus: teacher.accountStatus,
+              mustChangePassword: teacher.mustChangePassword,
+            });
+            return (
             <Card key={teacher.id} className="p-5 flex flex-col justify-between hover:shadow-md transition-shadow border-slate-200">
               <div>
                 {/* Card Header: Avatar, Name & Code */}
@@ -722,8 +750,8 @@ export default function AdminTeachersPage() {
                       </p>
                     </div>
                   </div>
-                  <Badge variant={teacher.status === 'active' ? 'success' : 'danger'} className="text-[10px] uppercase font-bold">
-                    {teacher.status}
+                  <Badge variant={lifecycle.badgeVariant} className="text-[10px] font-bold">
+                    {lifecycle.label}
                   </Badge>
                 </div>
 
@@ -824,7 +852,8 @@ export default function AdminTeachersPage() {
                 </div>
               </div>
             </Card>
-          ))
+            );
+          })
         )}
       </div>
 
@@ -999,16 +1028,25 @@ export default function AdminTeachersPage() {
               )}
             </div>
 
-            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+            <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-100">
               <Button variant="outline" onClick={() => setIsViewModalOpen(false)}>
                 Close
               </Button>
+              {selectedTeacher.profileId && (
+                <Button
+                  variant="outline"
+                  onClick={() => void handleRevokeSessions(selectedTeacher.profileId!, `${selectedTeacher.firstName} ${selectedTeacher.lastName}`)}
+                  className="gap-1.5 text-xs text-amber-800 border-amber-300"
+                >
+                  <LogOut className="w-3.5 h-3.5" /> Revoke Sessions
+                </Button>
+              )}
               <Button
                 variant="outline"
                 onClick={() => { setIsViewModalOpen(false); handleOpenPasswordModal(selectedTeacher); }}
                 className="gap-1.5 text-xs text-indigo-700 border-indigo-200"
               >
-                <KeyRound className="w-3.5 h-3.5" /> Set Password
+                <KeyRound className="w-3.5 h-3.5" /> {selectedTeacher.profileId ? 'Set Password' : 'Issue Credentials'}
               </Button>
               <Button onClick={() => { setIsViewModalOpen(false); handleOpenEdit(selectedTeacher); }}>
                 Edit Faculty

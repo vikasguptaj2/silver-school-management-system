@@ -20,6 +20,7 @@ import {
   type StudentGuardianItem,
   type StudentVaultDocumentItem,
 } from '../../../components/admin/StudentProfileModal';
+import { resolveAccountLifecycle } from '@sdicusasa/shared';
 import { api, formatApiError } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
 import { useAcademicSession } from '../../../hooks/useAcademicSession';
@@ -104,7 +105,7 @@ export default function AdminStudentsPage() {
     email: '',
     password: '',
   });
-  const [studentDetail, setStudentDetail] = useState<{ enrollments: StudentEnrollmentHistory[]; guardians: StudentGuardianItem[] } | null>(null);
+  const [studentDetail, setStudentDetail] = useState<{ student?: Partial<UnifiedStudentItem> | null; enrollments: StudentEnrollmentHistory[]; guardians: StudentGuardianItem[] } | null>(null);
   const [studentVaultDocs, setStudentVaultDocs] = useState<StudentVaultDocumentItem[]>([]);
   const [vaultUploading, setVaultUploading] = useState(false);
   const [vaultDocType, setVaultDocType] = useState('student_document');
@@ -293,6 +294,7 @@ export default function AdminStudentsPage() {
       ]);
       if (histRes.status === 'fulfilled' && histRes.value.data) {
         setStudentDetail({
+          student: histRes.value.data.student || null,
           enrollments: histRes.value.data.enrollments || [],
           guardians: histRes.value.data.guardians || [],
         });
@@ -430,9 +432,45 @@ export default function AdminStudentsPage() {
     }
   };
 
-  const handleRetryProvisioning = async (student: UnifiedStudentItem) => {
+  const handleLinkExistingGuardian = async (
+    guardianId: string,
+    relationship: 'father' | 'mother' | 'legal_guardian' | 'sibling' | 'grandparent' | 'other',
+    accessScope: 'full' | 'academics_only' | 'fees_only'
+  ) => {
+    if (!selectedStudent) return;
     try {
-      const res = await api.students.retryProvisioning(student.id);
+      const res = await api.guardians.inviteAndLink({
+        studentId: selectedStudent.id,
+        guardianId,
+        relationship,
+        accessScope,
+        isPrimary: false,
+      });
+      const data = res.data as {
+        guardianCode?: string;
+        loginEmail?: string;
+        temporaryPassword?: string | null;
+        activationLink?: string | null;
+      };
+      if (data?.temporaryPassword || data?.activationLink) {
+        setIssuedCredential({
+          title: 'Linked Existing Guardian Account',
+          loginId: data.guardianCode || selectedStudent.admissionNumber,
+          email: data.loginEmail || null,
+          temporaryPassword: data.temporaryPassword,
+          activationLink: data.activationLink,
+        });
+      }
+      showToast('Existing verified guardian linked cleanly!');
+      void handleOpenStudentOverview(selectedStudent);
+    } catch (err: unknown) {
+      alert(formatApiError(err, 'Failed to link existing guardian'));
+    }
+  };
+
+  const handleRetryProvisioning = async (student: UnifiedStudentItem, initialPassword?: string) => {
+    try {
+      const res = await api.students.retryProvisioning(student.id, initialPassword ? { initialPassword } : undefined);
       const data = res.data as {
         provisioningStatus?: string;
         error?: string;
@@ -452,9 +490,41 @@ export default function AdminStudentsPage() {
           ? `Student login provisioned cleanly for ${student.admissionNumber}!`
           : `Provisioning retry failed: ${data?.error || 'Check auth settings'}`
       );
+      if (selectedStudent?.id === student.id) {
+        void handleOpenStudentOverview(student);
+      }
       void loadData();
     } catch (err: unknown) {
       alert(formatApiError(err, 'Provisioning retry failed'));
+    }
+  };
+
+  const handleToggleSuspend = async (student: UnifiedStudentItem) => {
+    const isCurrentlySuspended = student.accountStatus === 'suspended' || student.membershipStatus === 'suspended';
+    const nextAccountStatus = isCurrentlySuspended ? 'active' : 'suspended';
+    try {
+      await api.students.update(student.id, { accountStatus: nextAccountStatus });
+      showToast(`Student login ${nextAccountStatus === 'suspended' ? 'suspended' : 'reactivated'} cleanly!`);
+      if (selectedStudent?.id === student.id) {
+        void handleOpenStudentOverview(student);
+      }
+      void loadData();
+    } catch (err: unknown) {
+      alert(formatApiError(err, 'Failed to update login suspension state'));
+    }
+  };
+
+  const handleRevokeStudentSessions = async (student: UnifiedStudentItem) => {
+    const pid = student.profileId || studentDetail?.student?.profileId;
+    if (!pid) return;
+    try {
+      const res = await api.admin.revokeUserSessions(pid, 'Admin revoked student portal sessions');
+      showToast(`Revoked ${res.data?.revokedCount ?? 0} active session(s) for ${student.admissionNumber}.`);
+      if (selectedStudent?.id === student.id) {
+        void handleOpenStudentOverview(student);
+      }
+    } catch (err: unknown) {
+      alert(formatApiError(err, 'Unable to revoke active sessions'));
     }
   };
 
@@ -624,18 +694,40 @@ export default function AdminStudentsPage() {
     setPasswordError(null);
 
     try {
-      const res = await api.students.setPassword(
-        selectedStudent.id,
-        autoGenerate ? undefined : newPassword
-      );
-      if (res.success) {
+      const isProvisioned = Boolean(selectedStudent.profileId);
+      if (isProvisioned) {
+        const res = await api.students.setPassword(
+          selectedStudent.id,
+          autoGenerate ? undefined : newPassword
+        );
+        if (res.success) {
+          setIsPasswordModalOpen(false);
+          setIssuedCredential({
+            title: `Student Password Reset — ${selectedStudent.firstName} ${selectedStudent.lastName}`,
+            loginId: selectedStudent.admissionNumber,
+            temporaryPassword: res.data?.temporaryPassword,
+          });
+          showToast(`Temporary password issued for ${selectedStudent.firstName} ${selectedStudent.lastName}!`);
+          void loadData();
+        }
+      } else {
+        const res = await api.students.retryProvisioning(
+          selectedStudent.id,
+          autoGenerate ? undefined : { initialPassword: newPassword }
+        );
+        const provData = res.data as { temporaryPassword?: string | null; activationLink?: string | null; provisioningStatus?: string; error?: string };
+        if (provData?.provisioningStatus === 'failed') {
+          throw new Error(provData.error || 'Student account provisioning failed');
+        }
         setIsPasswordModalOpen(false);
         setIssuedCredential({
-          title: `Student Password Reset — ${selectedStudent.firstName} ${selectedStudent.lastName}`,
+          title: `Student Login Provisioned — ${selectedStudent.firstName} ${selectedStudent.lastName}`,
           loginId: selectedStudent.admissionNumber,
-          temporaryPassword: res.data?.temporaryPassword,
+          temporaryPassword: provData?.temporaryPassword,
+          activationLink: provData?.activationLink,
         });
-        showToast(`Temporary password issued for ${selectedStudent.firstName} ${selectedStudent.lastName}!`);
+        showToast(`Portal account provisioned and temporary password issued for ${selectedStudent.admissionNumber}!`);
+        void loadData();
       }
     } catch (err: unknown) {
       setPasswordError(formatApiError(err, 'Failed to update password'));
@@ -762,7 +854,17 @@ export default function AdminStudentsPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {students.map((stu) => (
+                {students.map((stu) => {
+                  const lifecycle = resolveAccountLifecycle({
+                    profileId: stu.profileId,
+                    provisioningStatus: stu.provisioningStatus,
+                    entityStatus: stu.identityStatus ?? stu.status,
+                    accountStatus: stu.accountStatus,
+                    membershipStatus: stu.membershipStatus,
+                    mustChangePassword: stu.mustChangePassword,
+                    provisioningError: stu.provisioningError,
+                  });
+                  return (
                   <tr key={stu.id} className="hover:bg-slate-50/80 transition-colors">
                     <td className="px-6 py-4 font-mono font-bold text-indigo-600">
                       {stu.admissionNumber}
@@ -784,8 +886,8 @@ export default function AdminStudentsPage() {
                       <span className="text-[11px] text-slate-400 font-mono">{stu.contactPhone || stu.emergencyContact || 'N/A'}</span>
                     </td>
                     <td className="px-6 py-4">
-                      <Badge variant={stu.status === 'active' ? 'success' : 'danger'} className="text-[10px] uppercase font-bold">
-                        {stu.status}
+                      <Badge variant={lifecycle.badgeVariant} className="text-[10px] font-bold">
+                        {lifecycle.label}
                       </Badge>
                     </td>
                     <td className="px-6 py-4 text-right">
@@ -793,7 +895,7 @@ export default function AdminStudentsPage() {
                         <button
                           onClick={() => handleOpenPasswordModal(stu)}
                           className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 transition-colors cursor-pointer"
-                          title="Set / Change Password"
+                          title={stu.profileId ? 'Set / Reset Temporary Password' : 'Issue Portal Login Credentials'}
                         >
                           <KeyRound className="w-4 h-4" />
                         </button>
@@ -818,7 +920,8 @@ export default function AdminStudentsPage() {
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1085,13 +1188,16 @@ export default function AdminStudentsPage() {
         setGuardianForm={setGuardianForm}
         onClose={() => setSelectedStudent(null)}
         onInviteGuardian={handleInviteGuardian}
+        onLinkExistingGuardian={(guardianId, rel, scope) => void handleLinkExistingGuardian(guardianId, rel, scope)}
         onRevokeGuardian={(linkId) => void handleRevokeGuardian(linkId)}
         onOpenVaultDoc={(assetId, download) => void handleOpenStudentVaultDoc(assetId, download)}
         onUploadVaultDoc={(e) => void handleUploadStudentVaultDoc(e)}
         onIssueCertificate={(certType) => void handleIssueCertificate(certType)}
         onLifecycleWithdraw={() => void handleLifecycleTransfer('withdraw')}
-        onRetryProvisioning={(stu) => void handleRetryProvisioning(stu)}
+        onRetryProvisioning={(stu, initPwd) => void handleRetryProvisioning(stu, initPwd)}
         onToggleStatus={(stu) => void handleToggleStatus(stu)}
+        onToggleSuspend={(stu) => void handleToggleSuspend(stu)}
+        onRevokeSessions={(stu) => void handleRevokeStudentSessions(stu)}
         onOpenPasswordModal={(stu) => handleOpenPasswordModal(stu)}
       />
       <Modal

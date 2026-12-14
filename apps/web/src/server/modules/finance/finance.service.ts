@@ -126,11 +126,14 @@ export async function getStudentFeeStatement(params: {
     const amountPaise = Number(c.amount_paise);
     const discountPaise = Number(c.discount_paise);
     const paidPaise = Number(c.paid_paise);
-    const netDuePaise = Math.max(0, amountPaise - discountPaise);
-    const balancePaise = Math.max(0, netDuePaise - paidPaise);
-    totalDuePaise += netDuePaise;
-    totalPaidPaise += paidPaise;
-    totalOutstandingPaise += balancePaise;
+    const isCancelledOrWaived = c.status === 'cancelled' || c.status === 'waived';
+    const netDuePaise = c.status === 'cancelled' ? 0 : Math.max(0, amountPaise - discountPaise);
+    const balancePaise = isCancelledOrWaived ? 0 : Math.max(0, netDuePaise - paidPaise);
+    if (c.status !== 'cancelled') {
+      totalDuePaise += netDuePaise;
+      totalPaidPaise += paidPaise;
+      totalOutstandingPaise += balancePaise;
+    }
     return {
       ...c,
       amountPaise,
@@ -923,19 +926,36 @@ export async function refundOrReversePayment(params: {
 
     await client.query(`UPDATE public.fee_payments SET status = $2 WHERE id = $1`, [params.paymentId, newPayStatus]);
 
-    // Reverse allocations back onto student_fees non-destructively (never DELETE!)
+    // Reverse allocations back onto student_fees non-destructively (never DELETE!),
+    // subtracting any previously confirmed partial reversals so cumulative partial refunds
+    // advance cleanly across all allocated charges.
     let remainingToReverse = params.amountPaise;
-    const allocs = await client.query<{ id: string; student_fee_id: string; amount_paise: string }>(
-      `SELECT id, student_fee_id, amount_paise::text
-       FROM public.payment_allocations
-       WHERE payment_id = $1 AND is_reversal = false
-       ORDER BY posted_at DESC`,
-      [params.paymentId]
+    const allocs = await client.query<{ id: string; student_fee_id: string; reversible_paise: string }>(
+      `SELECT pa.id,
+              pa.student_fee_id,
+              GREATEST(
+                0,
+                pa.amount_paise - COALESCE((
+                  SELECT SUM(rev.amount_paise)
+                  FROM public.payment_allocations rev
+                  WHERE rev.school_id = pa.school_id
+                    AND rev.reverses_allocation_id = pa.id
+                    AND rev.is_reversal = true
+                ), 0)
+              )::text AS reversible_paise
+       FROM public.payment_allocations pa
+       WHERE pa.school_id = $1
+         AND pa.payment_id = $2
+         AND pa.is_reversal = false
+       ORDER BY pa.posted_at DESC`,
+      [params.actor.schoolId, params.paymentId]
     );
 
     for (const al of allocs.rows) {
       if (remainingToReverse <= 0) break;
-      const revAmount = Math.min(remainingToReverse, Number(al.amount_paise));
+      const reversiblePaise = Number(al.reversible_paise);
+      if (reversiblePaise <= 0) continue;
+      const revAmount = Math.min(remainingToReverse, reversiblePaise);
       await client.query(
         `INSERT INTO public.payment_allocations (school_id, payment_id, student_fee_id, amount_paise, is_reversal, reverses_allocation_id)
          VALUES ($1, $2, $3, $4, true, $5)`,

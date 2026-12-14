@@ -59,20 +59,23 @@ pnpm dlx supabase migration list --db-url $dbUrl
 pnpm dlx supabase db push --db-url $dbUrl
 ```
 
-Apply all **seven canonical migration files in exact order** (never `local_postgres_init.sql`):
-1. `supabase/migrations/202612080001_sms2_core_schema.sql`
-2. `supabase/migrations/202612080002_sms2_finance_media_ops.sql`
-3. `supabase/migrations/202612080003_sms2_rls_and_functions.sql`
+Apply all **eight canonical migration files in exact order** (`supabase/migrations/...`, never `local_postgres_init.sql`):
+1. `202612080001_sms2_core_schema.sql`
+2. `202612080002_sms2_finance_media_ops.sql`
+3. `202612080003_sms2_rls_and_functions.sql`
 4. `202612090001_sms2_lifecycle_integrity.sql`
 5. `202612090002_sms2_rls_hardening.sql`
 6. `202612090003_sms2_production_hardening.sql`
 7. `202612130001_sms2_document_management.sql`
+8. `202612140001_sms2_data_api_lockdown.sql`
 
-Verify live connectivity, migration sync, and RLS coverage:
+Verify live connectivity, migration sync, TLS verification, Data API privilege lockdown, and RLS coverage:
 
 ```powershell
 node scripts/verify-live-supabase.mjs
 ```
+
+> Before cutting over to production, also execute the backup & restore rehearsal documented in `docs/PRODUCTION_DEPLOYMENT.md` against an isolated disposable PostgreSQL target.
 
 ---
 

@@ -631,10 +631,10 @@ class ApiClient {
           body: JSON.stringify(newPassword ? { newPassword } : {}),
         }
       ),
-    retryProvisioning: (id: string) =>
+    retryProvisioning: (id: string, body?: { initialPassword?: string }) =>
       this.request<ApiResponse<any>>(`/students/${id}/retry-provisioning`, {
         method: 'POST',
-        body: JSON.stringify({}),
+        body: JSON.stringify(body ?? {}),
       }),
     getDocuments: (id: string, academicSessionId?: string, signal?: AbortSignal) =>
       this.request<ApiResponse<any[]>>(

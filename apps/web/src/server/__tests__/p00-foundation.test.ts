@@ -1,5 +1,8 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { PoolClient } from 'pg';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { resolveAccountLifecycle } from '@sdicusasa/shared';
 import type { AuthenticatedActor } from '../auth/auth.service';
 
 const mockState = vi.hoisted(() => ({
@@ -380,6 +383,57 @@ describe('P00 Foundation Stabilization (ERP-001, ERP-002, ERP-003)', () => {
     ).toThrow(/production/i);
 
     expect(() =>
+      evaluateDemoSeedSafety({ env: { ...baseEnv, NODE_ENV: 'production' }, cli: {} })
+    ).toThrow(/production/i);
+
+    expect(() =>
+      evaluateDemoSeedSafety({ env: { ...baseEnv, VERCEL_ENV: 'production' }, cli: {} })
+    ).toThrow(/production/i);
+
+    // RC-001: Strict local vs hosted isolation — mixed combinations MUST fail
+    expect(() =>
+      evaluateDemoSeedSafety({
+        env: {
+          ...baseEnv,
+          DATABASE_URL: 'postgresql://sms_user:sms_password@127.0.0.1:5432/sdicusasa_sms_dev',
+        },
+        cli: {},
+      })
+    ).toThrow(/mixed local\/hosted/i);
+
+    expect(() =>
+      evaluateDemoSeedSafety({
+        env: {
+          ...baseEnv,
+          NEXT_PUBLIC_SUPABASE_URL: 'http://127.0.0.1:54321',
+        },
+        cli: {},
+      })
+    ).toThrow(/mixed local\/hosted/i);
+
+    expect(() =>
+      evaluateDemoSeedSafety({
+        env: {
+          ...baseEnv,
+          NEXT_PUBLIC_SUPABASE_URL: 'https://unknown.example.com',
+        },
+        cli: {},
+      })
+    ).toThrow(/unable to resolve/i);
+
+    expect(() =>
+      evaluateDemoSeedSafety({
+        env: {
+          ...baseEnv,
+          NEXT_PUBLIC_SUPABASE_URL: 'http://127.0.0.1:54321',
+          DATABASE_URL: 'postgresql://sms_user:sms_password@127.0.0.1:5432/sdicusasa_sms_dev',
+          DEMO_TARGET_PROJECT_REF: '',
+        },
+        cli: {},
+      })
+    ).not.toThrow();
+
+    expect(() =>
       evaluateDemoSeedSafety({ env: { ...baseEnv, DEMO_MODE: 'false' }, cli: {} })
     ).toThrow(/DEMO_MODE=true/i);
 
@@ -436,5 +490,36 @@ describe('P00 Foundation Stabilization (ERP-001, ERP-002, ERP-003)', () => {
     expect(isSyntheticDemoEmail('teacher.1@silverdemo.invalid')).toBe(true);
     expect(isSyntheticDemoEmail('admin@gmail.com')).toBe(false);
     expect(isSyntheticDemoEmail('principal@sdicusasa.org')).toBe(false);
+  });
+
+  it('RC-03 & RC-04: verifies Supabase Data API lockdown migration invariants and 7 canonical account lifecycle states', () => {
+    const repoRootDir = path.resolve(process.cwd(), '..', '..');
+    const lockdownSqlPath = fs.existsSync(
+      path.join(repoRootDir, 'supabase', 'migrations', '202612140001_sms2_data_api_lockdown.sql')
+    )
+      ? path.join(repoRootDir, 'supabase', 'migrations', '202612140001_sms2_data_api_lockdown.sql')
+      : path.join(process.cwd(), 'supabase', 'migrations', '202612140001_sms2_data_api_lockdown.sql');
+    const sql = fs.readFileSync(lockdownSqlPath, 'utf8');
+
+    expect(sql).toContain('p.must_change_password = false');
+    expect(sql).toContain('REVOKE ALL ON FUNCTION app_security.');
+    expect(sql).toContain('GRANT UPDATE (is_read, read_at) ON public.notifications TO authenticated');
+    expect(sql).toContain('REVOKE INSERT, UPDATE, DELETE ON');
+    expect(sql).toContain('public.admissions,');
+    expect(sql).toContain('public.student_marks,');
+    expect(sql).toContain('DROP POLICY IF EXISTS homework_submissions_write ON public.homework_submissions;');
+    expect(sql).toContain('CREATE POLICY admissions_admin_read ON public.admissions FOR SELECT TO authenticated');
+    expect(sql).not.toContain('FOR ALL TO authenticated USING (app_security.');
+
+    // Canonical 7 account lifecycle states from shared helper
+    expect(resolveAccountLifecycle({ entityStatus: 'suspended' }).state).toBe('suspended');
+    expect(resolveAccountLifecycle({ entityStatus: 'withdrawn' }).state).toBe('deactivated');
+    expect(resolveAccountLifecycle({ provisioningStatus: 'failed' }).state).toBe('failed');
+    expect(resolveAccountLifecycle({ profileId: null, provisioningStatus: 'pending' }).state).toBe('pending');
+    expect(resolveAccountLifecycle({ profileId: null }).state).toBe('not_provisioned');
+    expect(resolveAccountLifecycle({ profileId: 'p-1', mustChangePassword: true }).state).toBe('temp_password');
+    expect(
+      resolveAccountLifecycle({ profileId: 'p-1', accountStatus: 'active', membershipStatus: 'active', mustChangePassword: false }).state
+    ).toBe('active');
   });
 });

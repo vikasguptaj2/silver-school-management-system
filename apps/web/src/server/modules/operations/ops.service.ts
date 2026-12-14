@@ -1777,6 +1777,25 @@ export async function submitStudentHomework(params: {
         assetId: params.attachmentAssetId,
         allowedPurposes: ['homework_submission'],
       });
+      const ownerRes = await client.query<{ owner_type: string | null; owner_id: string | null }>(
+        `SELECT owner_type, owner_id
+         FROM public.media_assets
+         WHERE id = $1 AND school_id = $2
+         LIMIT 1`,
+        [params.attachmentAssetId, params.actor.schoolId]
+      );
+      const ownerRow = ownerRes.rows[0];
+      if (
+        !ownerRow ||
+        (ownerRow.owner_type && ownerRow.owner_type !== 'student') ||
+        (ownerRow.owner_type === 'student' && ownerRow.owner_id && ownerRow.owner_id !== params.actor.studentId)
+      ) {
+        throw new DomainError({
+          code: ERROR_CODES.ACCESS_DENIED,
+          message: 'Homework submission attachment belongs to another student.',
+          httpStatus: 403,
+        });
+      }
     }
 
     const enrRes = await client.query<{ id: string }>(
@@ -1878,10 +1897,16 @@ export async function reviewHomeworkSubmission(params: {
   requestId: string;
 }) {
   return withTransaction(async (client) => {
-    const hwRes = await client.query<{ id: string; academic_session_id: string; section_id: string }>(
-      `SELECT id, academic_session_id, section_id
-       FROM public.homework
-       WHERE id = $1 AND school_id = $2
+    const hwRes = await client.query<{
+      id: string;
+      academic_session_id: string;
+      section_id: string;
+      session_status: string;
+    }>(
+      `SELECT hw.id, hw.academic_session_id, hw.section_id, sess.status AS session_status
+       FROM public.homework hw
+       JOIN public.academic_sessions sess ON sess.id = hw.academic_session_id
+       WHERE hw.id = $1 AND hw.school_id = $2
        LIMIT 1`,
       [params.homeworkId, params.actor.schoolId]
     );
@@ -1891,6 +1916,13 @@ export async function reviewHomeworkSubmission(params: {
         code: ERROR_CODES.RESOURCE_NOT_FOUND,
         message: 'Homework not found.',
         httpStatus: 404,
+      });
+    }
+    if (hw.session_status === 'archived') {
+      throw new DomainError({
+        code: ERROR_CODES.SESSION_LOCKED,
+        message: 'Homework reviews are locked for archived academic sessions.',
+        httpStatus: 409,
       });
     }
     await assertTeacherSectionScope(params.actor, hw.academic_session_id, hw.section_id, 'homework');

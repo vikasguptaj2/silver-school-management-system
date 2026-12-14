@@ -1,11 +1,12 @@
 import { ERROR_CODES } from '@sdicusasa/shared';
 import { type AuthenticatedActor, adminSetPasswordForUser } from '../../auth/auth.service';
-import { assertStudentProfileAccess, hasTeacherTaskScope, requirePermission } from '../../auth/guards';
+import { assertStudentProfileAccess, hasPermission, hasTeacherTaskScope, requirePermission } from '../../auth/guards';
 import { dbQuery, enqueueOutboxEvent, withRlsTransaction, withTransaction, writeAuditLog } from '../../db/pool';
 import { DomainError } from '../../observability/http';
 import { resolveSessionYearCode } from '../academics/session-year';
 import { provisionAuthProfileIfNeeded, provisionEnrolledStudentAccount } from '../admissions/admissions.service';
 import { generateInitialEnrollmentFeesTx } from '../finance/finance.service';
+import { assertAttachableMediaAsset } from '../media/media.service';
 import { assertSectionCapacityAvailable } from '../promotion/promotion.service';
 
 export async function listScopedStudents(
@@ -131,8 +132,57 @@ export async function listScopedStudents(
     }
   );
 
+  let enrichedItems = items;
+  if (items.length > 0 && hasPermission(actor, 'students.read')) {
+    const stuIds = items.map((row) => String((row as { id: string }).id));
+    const acctRes = await dbQuery<{
+      student_id: string;
+      profile_id: string | null;
+      email: string | null;
+      account_status: string | null;
+      must_change_password: boolean | null;
+      last_login_at: Date | null;
+      membership_status: string | null;
+    }>(
+      `SELECT st.id AS student_id,
+              st.profile_id,
+              p.email,
+              p.status AS account_status,
+              p.must_change_password,
+              p.last_login_at,
+              (
+                SELECT sm.status
+                FROM public.school_memberships sm
+                WHERE sm.school_id = st.school_id
+                  AND sm.user_id = st.profile_id
+                  AND sm.role = 'student'
+                LIMIT 1
+              ) AS membership_status
+       FROM public.students st
+       LEFT JOIN public.profiles p ON p.id = st.profile_id
+       WHERE st.school_id = $1 AND st.id = ANY($2::uuid[])`,
+      [actor.schoolId, stuIds]
+    );
+    const byStudentId = new Map(acctRes.rows.map((r) => [r.student_id, r]));
+    enrichedItems = items.map((row) => {
+      const id = String((row as { id: string }).id);
+      const acct = byStudentId.get(id);
+      return acct
+        ? {
+            ...row,
+            profile_id: acct.profile_id,
+            email: acct.email,
+            account_status: acct.account_status,
+            must_change_password: acct.must_change_password,
+            last_login_at: acct.last_login_at,
+            membership_status: acct.membership_status,
+          }
+        : row;
+    });
+  }
+
   return {
-    items,
+    items: enrichedItems,
     meta: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
   };
 }
@@ -140,12 +190,13 @@ export async function listScopedStudents(
 export async function getStudentWithEnrollmentHistory(actor: AuthenticatedActor, studentId: string) {
   await assertStudentProfileAccess(actor, studentId);
 
-  return withRlsTransaction({ userId: actor.userId, role: 'authenticated' }, async (client) => {
+  const history = await withRlsTransaction({ userId: actor.userId, role: 'authenticated' }, async (client) => {
     const stuRes = await client.query(
       `SELECT s.id, s.school_id, s.admission_number, s.first_name, s.middle_name, s.last_name,
               s.date_of_birth, s.gender, s.blood_group, s.category, s.initial_admitted_at,
               s.contact_phone, s.address_line1, s.address_line2, s.city, s.state, s.pincode,
-              s.emergency_contact, s.identity_status, s.profile_photo_asset_id
+              s.emergency_contact, s.identity_status, s.provisioning_status, s.provisioning_error,
+              s.profile_photo_asset_id
        FROM public.students s
        WHERE s.id = $1 AND s.school_id = $2
        LIMIT 1`,
@@ -174,7 +225,7 @@ export async function getStudentWithEnrollmentHistory(actor: AuthenticatedActor,
     );
 
     const guardiansRes = await client.query(
-      `SELECT sg.id AS link_id, g.id AS guardian_id, g.full_name, g.email, g.phone,
+      `SELECT sg.id AS link_id, g.id AS guardian_id, g.full_name, g.email, g.phone, g.status AS guardian_status,
               sg.relationship, sg.verification_status, sg.access_scope, sg.is_primary, sg.revoked_at
        FROM public.student_guardians sg
        JOIN public.guardians g ON g.id = sg.guardian_id
@@ -188,6 +239,85 @@ export async function getStudentWithEnrollmentHistory(actor: AuthenticatedActor,
       guardians: guardiansRes.rows,
     };
   });
+
+  if (hasPermission(actor, 'students.read')) {
+    const [stuAcct, guardAcct] = await Promise.all([
+      dbQuery<{
+        profile_id: string | null;
+        provisioning_status: string | null;
+        provisioning_error: string | null;
+        email: string | null;
+        account_status: string | null;
+        must_change_password: boolean | null;
+        last_login_at: Date | null;
+        membership_status: string | null;
+        active_sessions_count: string;
+      }>(
+        `SELECT s.profile_id, s.provisioning_status, s.provisioning_error,
+                p.email, p.status AS account_status, p.must_change_password, p.last_login_at,
+                (SELECT sm.status FROM public.school_memberships sm WHERE sm.school_id = s.school_id AND sm.user_id = s.profile_id AND sm.role = 'student' LIMIT 1) AS membership_status,
+                (SELECT count(*)::text FROM public.user_sessions us WHERE us.school_id = s.school_id AND us.user_id = s.profile_id AND us.revoked_at IS NULL AND us.expires_at > now()) AS active_sessions_count
+         FROM public.students s
+         LEFT JOIN public.profiles p ON p.id = s.profile_id
+         WHERE s.id = $1 AND s.school_id = $2
+         LIMIT 1`,
+        [studentId, actor.schoolId]
+      ),
+      dbQuery<{
+        guardian_id: string;
+        profile_id: string | null;
+        account_status: string | null;
+        must_change_password: boolean | null;
+        guardian_code: string | null;
+      }>(
+        `SELECT g.id AS guardian_id, g.profile_id, p.status AS account_status, p.must_change_password,
+                (
+                  SELECT upper(li.identifier_normalized)
+                  FROM public.login_identifiers li
+                  WHERE li.school_id = g.school_id
+                    AND li.user_id = g.profile_id
+                    AND li.identifier_type = 'staff_code'
+                    AND li.is_active = true
+                  ORDER BY li.created_at ASC LIMIT 1
+                ) AS guardian_code
+         FROM public.student_guardians sg
+         JOIN public.guardians g ON g.id = sg.guardian_id
+         LEFT JOIN public.profiles p ON p.id = g.profile_id
+         WHERE sg.student_id = $1 AND sg.school_id = $2`,
+        [studentId, actor.schoolId]
+      ),
+    ]);
+
+    const sa = stuAcct.rows[0];
+    if (sa) {
+      Object.assign(history.student, {
+        profile_id: sa.profile_id,
+        provisioning_status: sa.provisioning_status,
+        provisioning_error: sa.provisioning_error,
+        email: sa.email,
+        account_status: sa.account_status,
+        must_change_password: sa.must_change_password,
+        last_login_at: sa.last_login_at,
+        membership_status: sa.membership_status,
+        active_sessions_count: Number(sa.active_sessions_count || 0),
+      });
+    }
+    const guardById = new Map(guardAcct.rows.map((r) => [r.guardian_id, r]));
+    history.guardians = history.guardians.map((g) => {
+      const gm = guardById.get(String((g as { guardian_id: string }).guardian_id));
+      return gm
+        ? {
+            ...g,
+            profile_id: gm.profile_id,
+            account_status: gm.account_status,
+            must_change_password: gm.must_change_password,
+            guardian_code: gm.guardian_code,
+          }
+        : g;
+    });
+  }
+
+  return history;
 }
 
 export async function listGuardiansForAdmin(
@@ -316,9 +446,10 @@ async function resolveOrAssignGuardianCode(params: {
 export async function inviteAndLinkGuardian(params: {
   actor: AuthenticatedActor;
   studentId: string;
-  fullName: string;
+  guardianId?: string;
+  fullName?: string;
   email?: string;
-  phone: string;
+  phone?: string;
   relationship: 'father' | 'mother' | 'legal_guardian' | 'sibling' | 'grandparent' | 'other';
   accessScope: 'full' | 'academics_only' | 'fees_only';
   isPrimary: boolean;
@@ -335,47 +466,147 @@ export async function inviteAndLinkGuardian(params: {
     throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Student not found.', httpStatus: 404 });
   }
 
-  const normalizedPhone = params.phone.replace(/\s+/g, '');
-  const loginEmail = (params.email || `${normalizedPhone}@guardian.${params.actor.schoolCode.toLowerCase()}.local`).toLowerCase();
+  let matchedGuardian: {
+    id: string;
+    profile_id: string | null;
+    full_name: string;
+    email: string | null;
+    phone: string;
+  } | null = null;
+
+  if (params.guardianId) {
+    const gRes = await dbQuery<{
+      id: string;
+      profile_id: string | null;
+      full_name: string;
+      email: string | null;
+      phone: string;
+    }>(
+      `SELECT id, profile_id, full_name, email, phone
+       FROM public.guardians
+       WHERE id = $1 AND school_id = $2
+       LIMIT 1`,
+      [params.guardianId, params.actor.schoolId]
+    );
+    if (!gRes.rows[0]) {
+      throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Selected guardian record was not found.', httpStatus: 404 });
+    }
+    matchedGuardian = gRes.rows[0];
+  } else {
+    const candidatePhone = (params.phone || '').replace(/\s+/g, '');
+    const candidateEmail = params.email ? params.email.trim().toLowerCase() : null;
+    const matchRes = await dbQuery<{
+      id: string;
+      profile_id: string | null;
+      full_name: string;
+      email: string | null;
+      phone: string;
+    }>(
+      `SELECT id, profile_id, full_name, email, phone
+       FROM public.guardians
+       WHERE school_id = $1
+         AND (
+           ($2::text <> '' AND phone = $2)
+           OR ($3::text IS NOT NULL AND lower(COALESCE(email, '')) = $3)
+         )
+       ORDER BY (profile_id IS NOT NULL) DESC, created_at ASC`,
+      [params.actor.schoolId, candidatePhone, candidateEmail]
+    );
+    if (matchRes.rows.length > 1) {
+      const uniqueProfileIds = Array.from(new Set(matchRes.rows.map((r) => r.id)));
+      if (uniqueProfileIds.length > 1) {
+        throw new DomainError({
+          code: ERROR_CODES.VERSION_CONFLICT,
+          message: 'Entered phone and email match multiple existing guardian records. Please select the existing parent from the directory search.',
+          httpStatus: 409,
+        });
+      }
+    }
+    matchedGuardian = matchRes.rows[0] ?? null;
+  }
+
+  const effectiveFullName = (params.fullName || matchedGuardian?.full_name || '').trim();
+  const normalizedPhone = (params.phone || matchedGuardian?.phone || '').replace(/\s+/g, '');
+  if (!effectiveFullName || !normalizedPhone) {
+    throw new DomainError({
+      code: ERROR_CODES.VALIDATION_FAILED,
+      message: 'Parent full name and mobile phone number are required.',
+      httpStatus: 422,
+    });
+  }
+
+  const normalizedEmailInput = params.email?.trim().toLowerCase() || matchedGuardian?.email?.trim().toLowerCase() || null;
+  const loginEmail = (
+    normalizedEmailInput || `${normalizedPhone}@guardian.${params.actor.schoolCode.toLowerCase()}.local`
+  ).toLowerCase();
+
+  let existingProfileEmail: string | null = null;
+  if (matchedGuardian?.profile_id) {
+    const profEmailRes = await dbQuery<{ email: string }>(
+      `SELECT email FROM public.profiles WHERE id = $1 LIMIT 1`,
+      [matchedGuardian.profile_id]
+    );
+    existingProfileEmail = profEmailRes.rows[0]?.email?.toLowerCase() ?? null;
+  }
+
   const guardianCode = await resolveOrAssignGuardianCode({
     schoolId: params.actor.schoolId,
-    loginEmail,
+    loginEmail: existingProfileEmail || loginEmail,
     normalizedPhone,
+    profileId: matchedGuardian?.profile_id ?? null,
   });
 
   const authInfo = await provisionAuthProfileIfNeeded({
     schoolId: params.actor.schoolId,
-    email: loginEmail,
-    fullName: params.fullName,
+    email: existingProfileEmail || loginEmail,
+    fullName: effectiveFullName,
     phone: normalizedPhone,
     role: 'guardian',
+    existingUserId: matchedGuardian?.profile_id ?? null,
     initialPassword: params.initialPassword,
     loginIdentifiers: [
-      { value: loginEmail, type: 'email' },
+      { value: existingProfileEmail || loginEmail, type: 'email' },
       { value: normalizedPhone, type: 'phone' },
       { value: guardianCode, type: 'staff_code' },
     ],
   });
 
   const linkRow = await withTransaction(async (client) => {
-    const gRes = await client.query<{ id: string }>(
-      `INSERT INTO public.guardians (school_id, profile_id, full_name, email, phone, status)
-       VALUES ($1, $2, $3, $4, $5, 'active')
-       ON CONFLICT (school_id, profile_id) DO UPDATE SET
-         full_name = EXCLUDED.full_name,
-         phone = EXCLUDED.phone,
-         email = COALESCE(EXCLUDED.email, public.guardians.email),
-         status = 'active',
-         updated_at = now()
-       RETURNING id`,
-      [params.actor.schoolId, authInfo.userId, params.fullName, loginEmail, normalizedPhone]
-    );
+    let guardianRowId = matchedGuardian?.id ?? null;
+    if (guardianRowId) {
+      await client.query(
+        `UPDATE public.guardians
+         SET profile_id = COALESCE(profile_id, $2),
+             full_name = COALESCE(NULLIF($3, ''), full_name),
+             phone = COALESCE(NULLIF($4, ''), phone),
+             email = COALESCE(email, $5),
+             status = 'active',
+             updated_at = now()
+         WHERE id = $1 AND school_id = $6`,
+        [guardianRowId, authInfo.userId, effectiveFullName, normalizedPhone, normalizedEmailInput, params.actor.schoolId]
+      );
+    } else {
+      const gRes = await client.query<{ id: string }>(
+        `INSERT INTO public.guardians (school_id, profile_id, full_name, email, phone, status)
+         VALUES ($1, $2, $3, $4, $5, 'active')
+         ON CONFLICT (school_id, profile_id) DO UPDATE SET
+           full_name = COALESCE(NULLIF(EXCLUDED.full_name, ''), public.guardians.full_name),
+           phone = COALESCE(NULLIF(EXCLUDED.phone, ''), public.guardians.phone),
+           email = COALESCE(public.guardians.email, EXCLUDED.email),
+           status = 'active',
+           updated_at = now()
+         RETURNING id`,
+        [params.actor.schoolId, authInfo.userId, effectiveFullName, loginEmail, normalizedPhone]
+      );
+      guardianRowId = gRes.rows[0]!.id;
+    }
 
     const linkRes = await client.query(
       `INSERT INTO public.student_guardians (
          school_id, student_id, guardian_id, relationship, verification_status, access_scope, is_primary, verified_by, verified_at
        ) VALUES ($1, $2, $3, $4, 'verified', $5, $6, $7, now())
        ON CONFLICT (school_id, student_id, guardian_id) DO UPDATE SET
+         relationship = EXCLUDED.relationship,
          verification_status = 'verified',
          access_scope = EXCLUDED.access_scope,
          is_primary = EXCLUDED.is_primary,
@@ -385,7 +616,7 @@ export async function inviteAndLinkGuardian(params: {
          verified_at = now(),
          updated_at = now()
        RETURNING *`,
-      [params.actor.schoolId, params.studentId, gRes.rows[0]!.id, params.relationship, params.accessScope, params.isPrimary, params.actor.userId]
+      [params.actor.schoolId, params.studentId, guardianRowId, params.relationship, params.accessScope, params.isPrimary, params.actor.userId]
     );
 
     await writeAuditLog(client, {
@@ -396,7 +627,13 @@ export async function inviteAndLinkGuardian(params: {
       resourceType: 'student_guardian',
       resourceId: linkRes.rows[0].id,
       requestId: params.requestId,
-      changes: { studentId: params.studentId, accessScope: params.accessScope, guardianCode },
+      changes: {
+        studentId: params.studentId,
+        guardianId: guardianRowId,
+        accessScope: params.accessScope,
+        guardianCode,
+        reusedExistingGuardian: Boolean(matchedGuardian),
+      },
     });
 
     return linkRes.rows[0];
@@ -405,7 +642,7 @@ export async function inviteAndLinkGuardian(params: {
   return {
     ...linkRow,
     guardianCode,
-    loginEmail,
+    loginEmail: existingProfileEmail || loginEmail,
     provisioningMode: authInfo.provisioningMode,
     createdNewAccount: authInfo.createdNewAccount,
     activationLink: authInfo.activationLink,
@@ -870,6 +1107,7 @@ export async function updateStudentRecord(params: {
   pincode?: string;
   bloodGroup?: string | null;
   identityStatus?: 'active' | 'graduated' | 'transferred' | 'withdrawn' | 'inactive';
+  accountStatus?: 'active' | 'inactive' | 'suspended';
   academicSessionId?: string;
   sectionId?: string;
   rollNumber?: string | null;
@@ -998,14 +1236,35 @@ export async function updateStudentRecord(params: {
       }
     }
 
-    if (params.identityStatus && existing.profile_id) {
-      const memberStatus = params.identityStatus === 'active' ? 'active' : 'suspended';
+    if ((params.identityStatus || params.accountStatus) && existing.profile_id) {
+      const nextProfileStatus =
+        params.accountStatus ??
+        (params.identityStatus === 'active'
+          ? 'active'
+          : params.identityStatus
+            ? 'inactive'
+            : undefined);
+      const effectiveMemberActive =
+        (nextProfileStatus ? nextProfileStatus === 'active' : true) &&
+        (params.identityStatus ? params.identityStatus === 'active' : existing.identity_status === 'active');
+      const memberStatus = effectiveMemberActive ? 'active' : 'suspended';
+
+      if (nextProfileStatus) {
+        await client.query(
+          `UPDATE public.profiles SET status = $2, updated_at = now() WHERE id = $1`,
+          [existing.profile_id, nextProfileStatus]
+        );
+      }
+
       await client.query(
-        `UPDATE public.school_memberships SET status = $3, updated_at = now()
+        `UPDATE public.school_memberships
+         SET status = $3,
+             revoked_at = CASE WHEN $3 = 'active' THEN NULL ELSE revoked_at END,
+             updated_at = now()
          WHERE school_id = $1 AND user_id = $2 AND role = 'student'`,
         [params.actor.schoolId, existing.profile_id, memberStatus]
       );
-      if (params.identityStatus !== 'active') {
+      if (!effectiveMemberActive) {
         await client.query(
           `UPDATE public.user_sessions SET revoked_at = now()
            WHERE school_id = $1 AND user_id = $2 AND revoked_at IS NULL`,
@@ -1022,7 +1281,11 @@ export async function updateStudentRecord(params: {
       resourceType: 'student',
       resourceId: params.studentId,
       requestId: params.requestId,
-      changes: { identityStatus: params.identityStatus, sectionId: params.sectionId },
+      changes: {
+        identityStatus: params.identityStatus,
+        accountStatus: params.accountStatus,
+        sectionId: params.sectionId,
+      },
     });
 
     const out = await client.query(`SELECT * FROM public.students WHERE id = $1`, [params.studentId]);
@@ -1062,6 +1325,7 @@ export async function resetStudentPassword(params: {
 export async function retryStudentProvisioning(params: {
   actor: AuthenticatedActor;
   studentId: string;
+  initialPassword?: string;
   requestId: string;
 }) {
   requirePermission(params.actor, 'students.manage');
@@ -1069,6 +1333,7 @@ export async function retryStudentProvisioning(params: {
     schoolId: params.actor.schoolId,
     schoolCode: params.actor.schoolCode,
     studentId: params.studentId,
+    initialPassword: params.initialPassword,
   });
 
   await dbQuery(
@@ -1184,31 +1449,35 @@ export async function attachStudentVaultDocument(params: {
       throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Student not found.', httpStatus: 404 });
     }
 
+    const verifiedAsset = await assertAttachableMediaAsset(client, {
+      schoolId: params.actor.schoolId,
+      assetId: params.mediaAssetId,
+      allowedPurposes: ['student_document', 'student_photo', 'certificate', 'report_card'],
+    });
+
     const assetRes = await client.query<{
       id: string;
-      status: string;
       owner_type: string | null;
       owner_id: string | null;
+      application_draft_id: string | null;
     }>(
-      `SELECT id, status, owner_type, owner_id
+      `SELECT id, owner_type, owner_id, application_draft_id
        FROM public.media_assets
-       WHERE id = $1 AND school_id = $2 AND status = 'verified'
+       WHERE id = $1 AND school_id = $2
        FOR UPDATE
        LIMIT 1`,
-      [params.mediaAssetId, params.actor.schoolId]
+      [verifiedAsset.id, params.actor.schoolId]
     );
     const asset = assetRes.rows[0];
-    if (!asset) {
-      throw new DomainError({
-        code: ERROR_CODES.UPLOAD_REJECTED,
-        message: 'Verified media asset not found.',
-        httpStatus: 422,
-      });
-    }
-    if (asset.owner_type === 'student' && asset.owner_id && asset.owner_id !== params.studentId) {
+    if (
+      !asset ||
+      asset.application_draft_id ||
+      (asset.owner_type && asset.owner_type !== 'student') ||
+      (asset.owner_type === 'student' && asset.owner_id && asset.owner_id !== params.studentId)
+    ) {
       throw new DomainError({
         code: ERROR_CODES.ACCESS_DENIED,
-        message: 'Media asset is already bound to another student record.',
+        message: 'Media asset is already bound to another entity or student record.',
         httpStatus: 403,
       });
     }

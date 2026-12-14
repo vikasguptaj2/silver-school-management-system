@@ -7,6 +7,7 @@ import { Badge } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import { api, formatApiError } from '../../lib/api';
 import { formatCurrency, formatDate } from '../../lib/utils';
+import { resolveAccountLifecycle } from '@sdicusasa/shared';
 import {
   FileText,
   Download,
@@ -21,10 +22,14 @@ import {
   BookOpen,
   User,
   ShieldCheck,
+  LogOut,
+  Search,
+  UserPlus,
 } from 'lucide-react';
 
 export interface UnifiedStudentItem {
   id: string;
+  profileId?: string | null;
   admissionNumber: string;
   rollNumber?: string | null;
   firstName: string;
@@ -39,6 +44,12 @@ export interface UnifiedStudentItem {
   emergencyContact?: string | null;
   status: string;
   identityStatus?: string;
+  email?: string | null;
+  accountStatus?: string | null;
+  membershipStatus?: string | null;
+  mustChangePassword?: boolean | null;
+  lastLoginAt?: string | null;
+  activeSessionsCount?: number;
   provisioningStatus?: string;
   provisioningError?: string | null;
   class?: { name?: string } | null;
@@ -57,10 +68,13 @@ export interface StudentEnrollmentHistory {
 
 export interface StudentGuardianItem {
   linkId: string;
+  guardianId?: string;
+  guardianCode?: string | null;
   fullName: string;
   relationship: string;
   phone: string;
   verificationStatus: string;
+  accessScope?: string;
 }
 
 export interface StudentVaultDocumentItem {
@@ -93,6 +107,7 @@ interface Props {
   selectedSessionId: string;
   isReadOnlySession: boolean;
   studentDetail: {
+    student?: Partial<UnifiedStudentItem> | null;
     enrollments: StudentEnrollmentHistory[];
     guardians: StudentGuardianItem[];
   } | null;
@@ -123,13 +138,16 @@ interface Props {
   >;
   onClose: () => void;
   onInviteGuardian: (e: React.FormEvent) => void;
+  onLinkExistingGuardian: (guardianId: string, relationship: 'father' | 'mother' | 'legal_guardian' | 'sibling' | 'grandparent' | 'other', accessScope: 'full' | 'academics_only' | 'fees_only') => void;
   onRevokeGuardian: (linkId: string) => void;
   onOpenVaultDoc: (mediaAssetId: string, download?: boolean) => void;
   onUploadVaultDoc: (e: React.ChangeEvent<HTMLInputElement>) => void;
   onIssueCertificate: (type: 'bonafide' | 'transfer' | 'character' | 'fee_clearance') => void;
   onLifecycleWithdraw: () => void;
-  onRetryProvisioning: (stu: UnifiedStudentItem) => void;
+  onRetryProvisioning: (stu: UnifiedStudentItem, initialPassword?: string) => void;
   onToggleStatus: (stu: UnifiedStudentItem) => void;
+  onToggleSuspend: (stu: UnifiedStudentItem) => void;
+  onRevokeSessions: (stu: UnifiedStudentItem) => void;
   onOpenPasswordModal: (stu: UnifiedStudentItem) => void;
 }
 
@@ -149,6 +167,7 @@ export function StudentProfileModal({
   setGuardianForm,
   onClose,
   onInviteGuardian,
+  onLinkExistingGuardian,
   onRevokeGuardian,
   onOpenVaultDoc,
   onUploadVaultDoc,
@@ -156,6 +175,8 @@ export function StudentProfileModal({
   onLifecycleWithdraw,
   onRetryProvisioning,
   onToggleStatus,
+  onToggleSuspend,
+  onRevokeSessions,
   onOpenPasswordModal,
 }: Props) {
   const prevStudentIdRef = useRef<string | null>(null);
@@ -179,6 +200,40 @@ export function StudentProfileModal({
   } | null>(null);
   const [tabLoading, setTabLoading] = useState(false);
   const [tabError, setTabError] = useState<string | null>(null);
+  const [guardianSearchQuery, setGuardianSearchQuery] = useState('');
+  const [matchedExistingGuardians, setMatchedExistingGuardians] = useState<
+    Array<{ id: string; guardianCode?: string | null; fullName: string; phone: string; email?: string | null; linkedStudents?: Array<{ studentName: string }> }>
+  >([]);
+  const [isSearchingGuardians, setIsSearchingGuardians] = useState(false);
+  const [provisionTempPassword, setProvisionTempPassword] = useState('');
+
+  useEffect(() => {
+    if (activeTab !== 'parents' || !guardianSearchQuery.trim()) {
+      const clearTimer = setTimeout(() => {
+        setMatchedExistingGuardians([]);
+        setIsSearchingGuardians(false);
+      }, 0);
+      return () => clearTimeout(clearTimer);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      setIsSearchingGuardians(true);
+      try {
+        const res = await api.guardians.listAdmin({ search: guardianSearchQuery.trim() }, controller.signal);
+        if (!controller.signal.aborted && Array.isArray(res.data)) {
+          setMatchedExistingGuardians(res.data.slice(0, 6));
+        }
+      } catch {
+        // Ignore transient cancellation
+      } finally {
+        if (!controller.signal.aborted) setIsSearchingGuardians(false);
+      }
+    }, 250);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [activeTab, guardianSearchQuery]);
 
   useEffect(() => {
     if (!student?.id) return;
@@ -241,30 +296,50 @@ export function StudentProfileModal({
     { id: 'account', label: 'Account', icon: ShieldCheck },
   ];
 
+  const mergedStudent: UnifiedStudentItem | null = student
+    ? {
+        ...student,
+        ...(studentDetail?.student || {}),
+        identityStatus: studentDetail?.student?.identityStatus ?? student.identityStatus ?? student.status,
+      }
+    : null;
+
+  const accountLifecycle = mergedStudent
+    ? resolveAccountLifecycle({
+        profileId: mergedStudent.profileId,
+        provisioningStatus: mergedStudent.provisioningStatus,
+        entityStatus: mergedStudent.identityStatus ?? mergedStudent.status,
+        accountStatus: mergedStudent.accountStatus,
+        membershipStatus: mergedStudent.membershipStatus,
+        mustChangePassword: mergedStudent.mustChangePassword,
+        provisioningError: mergedStudent.provisioningError,
+      })
+    : null;
+
   return (
     <Modal
-      isOpen={Boolean(student)}
+      isOpen={Boolean(mergedStudent)}
       onClose={onClose}
-      title={student ? `${student.firstName} ${student.lastName} — Unified Profile` : 'Student Profile'}
+      title={mergedStudent ? `${mergedStudent.firstName} ${mergedStudent.lastName} — Unified Profile` : 'Student Profile'}
       maxWidth="xl"
     >
-      {student && (
+      {mergedStudent && accountLifecycle && (
         <div className="space-y-4 text-xs">
           {/* Student Header Card */}
           <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 bg-slate-900 text-white rounded-2xl">
             <div className="flex items-center gap-3">
               <div className="w-12 h-12 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-black text-base shadow-sm shrink-0">
-                {student.firstName?.[0]}{student.lastName?.[0]}
+                {mergedStudent.firstName?.[0]}{mergedStudent.lastName?.[0]}
               </div>
               <div>
                 <div className="flex items-center gap-2 flex-wrap">
-                  <h4 className="font-black text-sm">{student.firstName} {student.middleName || ''} {student.lastName}</h4>
-                  <Badge variant={student.status === 'active' ? 'success' : 'danger'} className="text-[10px] uppercase">
-                    {student.status}
+                  <h4 className="font-black text-sm">{mergedStudent.firstName} {mergedStudent.middleName || ''} {mergedStudent.lastName}</h4>
+                  <Badge variant={accountLifecycle.badgeVariant} className="text-[10px]">
+                    {accountLifecycle.label}
                   </Badge>
                 </div>
                 <p className="font-mono text-indigo-300 font-bold text-[11px] mt-0.5">
-                  {student.admissionNumber} • {student.class?.name || 'Enrolled'} • Roll: {student.rollNumber || '--'}
+                  {mergedStudent.admissionNumber} • {mergedStudent.class?.name || 'Enrolled'} • Roll: {mergedStudent.rollNumber || '--'}
                 </p>
               </div>
             </div>
@@ -322,19 +397,19 @@ export function StudentProfileModal({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
                   <span className="text-slate-400 font-semibold block">Date of Birth / Gender</span>
-                  <strong className="text-slate-800">{formatDate(student.dateOfBirth)} ({student.gender})</strong>
+                  <strong className="text-slate-800">{formatDate(mergedStudent.dateOfBirth)} ({mergedStudent.gender})</strong>
                 </div>
                 <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
                   <span className="text-slate-400 font-semibold block">Father / Guardian</span>
-                  <strong className="text-slate-800">{student.fatherName || 'Not specified'}</strong>
+                  <strong className="text-slate-800">{mergedStudent.fatherName || 'Not specified'}</strong>
                 </div>
                 <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
                   <span className="text-slate-400 font-semibold block">Primary &amp; Emergency Phone</span>
-                  <strong className="text-slate-800 font-mono">{student.contactPhone || student.emergencyContact || 'N/A'}</strong>
+                  <strong className="text-slate-800 font-mono">{mergedStudent.contactPhone || mergedStudent.emergencyContact || 'N/A'}</strong>
                 </div>
                 <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
                   <span className="text-slate-400 font-semibold block">Initial Admission Date</span>
-                  <strong className="text-slate-800">{formatDate(student.admissionDate || student.initialAdmittedAt)}</strong>
+                  <strong className="text-slate-800">{formatDate(mergedStudent.admissionDate || mergedStudent.initialAdmittedAt)}</strong>
                 </div>
               </div>
             )}
@@ -370,7 +445,7 @@ export function StudentProfileModal({
                     <Button type="button" size="sm" variant="outline" onClick={() => onIssueCertificate('transfer')}>
                       Issue Transfer Certificate (TC)
                     </Button>
-                    {student.status === 'active' && !isReadOnlySession && (
+                    {mergedStudent.status === 'active' && !isReadOnlySession && (
                       <Button type="button" size="sm" variant="outline" onClick={onLifecycleWithdraw} className="text-rose-700 border-rose-200 hover:bg-rose-50">
                         Withdraw Student
                       </Button>
@@ -463,7 +538,7 @@ export function StudentProfileModal({
                       </div>
                     </div>
                     <div className="flex justify-end">
-                      <Link href={`/admin/fees?studentId=${encodeURIComponent(student.id)}`}>
+                      <Link href={`/admin/fees?studentId=${encodeURIComponent(mergedStudent.id)}`}>
                         <Button size="sm" variant="outline">Open in Fee Collection Workspace</Button>
                       </Link>
                     </div>
@@ -550,20 +625,67 @@ export function StudentProfileModal({
                 </div>
 
                 {(studentDetail?.guardians || []).map((g) => (
-                  <div key={g.linkId} className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between">
+                  <div key={g.linkId} className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
                     <span>
-                      <strong>{g.fullName}</strong> ({g.relationship}) • {g.phone} <Badge variant={g.verificationStatus === 'verified' ? 'success' : 'default'}>{g.verificationStatus}</Badge>
+                      <strong>{g.fullName}</strong> ({g.relationship.replace('_', ' ')}) • {g.phone}
+                      {g.guardianCode ? <span className="ml-1.5 font-mono text-indigo-600">[{g.guardianCode}]</span> : null}{' '}
+                      <Badge variant={g.verificationStatus === 'verified' ? 'success' : 'default'}>{g.verificationStatus}</Badge>
                     </span>
                     {g.verificationStatus === 'verified' && (
-                      <button type="button" onClick={() => onRevokeGuardian(g.linkId)} className="text-rose-600 font-semibold hover:underline cursor-pointer">
+                      <button type="button" onClick={() => onRevokeGuardian(g.linkId)} className="text-rose-600 font-semibold hover:underline cursor-pointer shrink-0">
                         Revoke
                       </button>
                     )}
                   </div>
                 ))}
 
+                {/* Search Existing Guardian Before Creating Duplicate */}
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                  <label className="font-bold text-slate-700 flex items-center gap-1.5">
+                    <Search className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>Search Existing Parent Account (Prevent Duplicates for Siblings)</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={guardianSearchQuery}
+                    onChange={(e) => setGuardianSearchQuery(e.target.value)}
+                    placeholder="Search existing guardian by name, phone, GRD code, or email..."
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white"
+                  />
+                  {isSearchingGuardians && <p className="text-slate-400">Searching parent directory...</p>}
+                  {matchedExistingGuardians.length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      {matchedExistingGuardians.map((mg) => (
+                        <div key={mg.id} className="p-2 rounded-lg bg-white border border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <strong className="text-slate-900">{mg.fullName}</strong>{' '}
+                            {mg.guardianCode && <span className="font-mono text-[10px] text-indigo-600">({mg.guardianCode})</span>}
+                            <span className="block text-[11px] text-slate-500">
+                              Phone: {mg.phone}{mg.email ? ` • ${mg.email}` : ''}
+                              {mg.linkedStudents?.length ? ` • Linked: ${mg.linkedStudents.map((c) => c.studentName).join(', ')}` : ''}
+                            </span>
+                          </div>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => {
+                              onLinkExistingGuardian(mg.id, guardianForm.relationship, guardianForm.accessScope);
+                              setGuardianSearchQuery('');
+                              setMatchedExistingGuardians([]);
+                            }}
+                            className="gap-1 text-indigo-700 border-indigo-200"
+                          >
+                            <UserPlus className="w-3 h-3" /> Link Existing Parent
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
                 <form onSubmit={onInviteGuardian} className="p-3 rounded-xl bg-indigo-50/50 border border-indigo-200 space-y-2">
-                  <strong className="text-indigo-950 block">Link New or Existing Parent Account</strong>
+                  <strong className="text-indigo-950 block">Or Register &amp; Link New Parent Account</strong>
                   <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
                     <input
                       type="text"
@@ -635,29 +757,79 @@ export function StudentProfileModal({
 
             {activeTab === 'account' && (
               <div className="space-y-3">
-                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
-                  <p><strong>Login Admission ID:</strong> <span className="font-mono text-indigo-700">{student.admissionNumber}</span></p>
-                  <p><strong>Account Email:</strong> {student.user?.email || 'Auto-provisioned email'}</p>
-                  <p><strong>Portal Status:</strong> {student.provisioningStatus || 'ready'}</p>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {(student.provisioningStatus === 'failed' || student.provisioningStatus === 'pending' || student.provisioningStatus === 'not_started') && (
-                    <Button type="button" size="sm" variant="outline" onClick={() => onRetryProvisioning(student)}>
-                      Retry Portal Account Setup
-                    </Button>
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-slate-200/70">
+                    <span className="font-bold text-slate-800">Portal Access Status</span>
+                    <Badge variant={accountLifecycle.badgeVariant}>{accountLifecycle.label}</Badge>
+                  </div>
+                  <p className="text-[11px] text-slate-500">{accountLifecycle.description}</p>
+                  <p><strong>Login Admission ID:</strong> <span className="font-mono text-indigo-700">{mergedStudent.admissionNumber}</span></p>
+                  <p><strong>Account Email:</strong> {mergedStudent.email || mergedStudent.user?.email || <span className="text-slate-400 italic">Not yet provisioned</span>}</p>
+                  <p><strong>Active Browser Sessions:</strong> {mergedStudent.profileId ? (mergedStudent.activeSessionsCount ?? 0) : 0}</p>
+                  {mergedStudent.lastLoginAt && (
+                    <p><strong>Last Sign-In:</strong> {formatDate(mergedStudent.lastLoginAt)}</p>
                   )}
-                  <Button type="button" size="sm" variant="outline" onClick={() => onOpenPasswordModal(student)} className="gap-1.5">
-                    <KeyRound className="w-3.5 h-3.5" /> Set / Reset Password
-                  </Button>
+                  {mergedStudent.provisioningError && (
+                    <p className="text-rose-700 font-medium"><strong>Last Provisioning Error:</strong> {mergedStudent.provisioningError}</p>
+                  )}
+                </div>
+
+                {!mergedStudent.profileId || accountLifecycle.state === 'failed' || accountLifecycle.state === 'pending' || accountLifecycle.state === 'not_provisioned' ? (
+                  <div className="p-3 rounded-xl bg-indigo-50/60 border border-indigo-200 space-y-2">
+                    <strong className="text-indigo-950 block">Issue Student Portal Login Credentials</strong>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="password"
+                        minLength={8}
+                        placeholder="Temp password (min 8 chars, auto-generated if blank)"
+                        value={provisionTempPassword}
+                        onChange={(e) => setProvisionTempPassword(e.target.value)}
+                        className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => {
+                          onRetryProvisioning(mergedStudent, provisionTempPassword.trim() || undefined);
+                          setProvisionTempPassword('');
+                        }}
+                      >
+                        <KeyRound className="w-3.5 h-3.5 mr-1" />
+                        {accountLifecycle.state === 'failed' ? 'Retry Portal Account Setup' : 'Provision Portal Credentials'}
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="flex flex-wrap gap-2">
+                  {mergedStudent.profileId && (
+                    <>
+                      <Button type="button" size="sm" variant="outline" onClick={() => onOpenPasswordModal(mergedStudent)} className="gap-1.5">
+                        <KeyRound className="w-3.5 h-3.5" /> Reset Temporary Password
+                      </Button>
+                      <Button type="button" size="sm" variant="outline" onClick={() => onRevokeSessions(mergedStudent)} className="gap-1.5 text-amber-800 border-amber-300 hover:bg-amber-50">
+                        <LogOut className="w-3.5 h-3.5" /> Sign Out Active Sessions
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => onToggleSuspend(mergedStudent)}
+                        className={accountLifecycle.state === 'suspended' ? 'text-emerald-700 border-emerald-200' : 'text-amber-800 border-amber-200'}
+                      >
+                        {accountLifecycle.state === 'suspended' ? 'Unsuspend Login' : 'Suspend Login'}
+                      </Button>
+                    </>
+                  )}
                   <Button
                     type="button"
                     size="sm"
                     variant="outline"
-                    onClick={() => onToggleStatus(student)}
-                    className={student.status === 'active' ? 'text-rose-700 border-rose-200' : 'text-emerald-700 border-emerald-200'}
+                    onClick={() => onToggleStatus(mergedStudent)}
+                    className={mergedStudent.status === 'active' ? 'text-rose-700 border-rose-200' : 'text-emerald-700 border-emerald-200'}
                   >
                     <Power className="w-3.5 h-3.5 mr-1" />
-                    {student.status === 'active' ? 'Deactivate Student' : 'Reactivate Student'}
+                    {mergedStudent.status === 'active' ? 'Deactivate Student' : 'Reactivate Student'}
                   </Button>
                 </div>
               </div>

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { ERROR_CODES } from '@sdicusasa/shared';
 import { requireActor, requirePermission } from '@/server/auth/guards';
 import { camelizeRow, withTransaction, writeAuditLog } from '@/server/db/pool';
+import { assertAttachableMediaAsset } from '@/server/modules/media/media.service';
 import { DomainError, getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
 const createImageSchema = z.object({
@@ -41,25 +42,29 @@ export async function POST(req: NextRequest) {
       let resolvedHeight = body.height ?? null;
 
       if (body.mediaAssetId) {
+        const verifiedAsset = await assertAttachableMediaAsset(client, {
+          schoolId: actor.schoolId,
+          assetId: body.mediaAssetId,
+          allowedPurposes: ['gallery_image'],
+        });
         const assetRes = await client.query<{
           public_id: string;
           secure_url: string | null;
           format: string | null;
           width: number | null;
           height: number | null;
-          status: string;
-          purpose: string;
         }>(
-          `SELECT public_id, secure_url, format, width, height, status, purpose
+          `SELECT public_id, secure_url, format, width, height
            FROM public.media_assets
-           WHERE id = $1 AND school_id = $2 LIMIT 1`,
-          [body.mediaAssetId, actor.schoolId]
+           WHERE id = $1 AND school_id = $2
+           LIMIT 1`,
+          [verifiedAsset.id, actor.schoolId]
         );
         const asset = assetRes.rows[0];
-        if (!asset || asset.status !== 'verified' || asset.purpose !== 'gallery_image' || !asset.secure_url) {
+        if (!asset || !asset.secure_url) {
           throw new DomainError({
             code: ERROR_CODES.UPLOAD_REJECTED,
-            message: 'Gallery photo must come from a verified gallery upload.',
+            message: 'Gallery photo must come from a verified gallery upload with a public URL.',
             httpStatus: 422,
           });
         }

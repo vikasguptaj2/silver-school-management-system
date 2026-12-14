@@ -12,12 +12,18 @@ const mockState = vi.hoisted(() => ({
   // Timetable mock controls
   sectionConflict: false,
   teacherConflict: false,
-  // Finance refund mock controls
+  // Finance refund & statement mock controls
   paymentAmountPaise: 100000,
   alreadyRefundedPaise: 60000,
   paymentStatus: 'partially_refunded',
-  // Homework attachment mock control
+  allocationRows: [
+    { id: 'alloc-1', student_fee_id: 'sf-1', reversible_paise: '40000' },
+  ] as Array<{ id: string; student_fee_id: string; reversible_paise: string }>,
+  feeStatementRows: [] as Array<Record<string, unknown>>,
+  // Homework mock controls
   attachmentStatus: 'verified' as string,
+  homeworkSessionStatus: 'active' as 'active' | 'archived',
+  submissionAttachmentOwner: { owner_type: 'student' as string | null, owner_id: 'stu-1' as string | null },
 }));
 
 vi.mock('../db/pool', async (importOriginal) => {
@@ -68,11 +74,26 @@ vi.mock('../db/pool', async (importOriginal) => {
             academic_session_id: mockState.sessionId,
             section_id: 'sec-1',
             status: 'published',
-            session_status: 'active',
+            session_status: mockState.homeworkSessionStatus,
           },
         ],
         rowCount: 1,
       };
+    }
+    if (text.includes('SELECT owner_type, owner_id') && text.includes('FROM public.media_assets')) {
+      return { rows: [mockState.submissionAttachmentOwner], rowCount: 1 };
+    }
+    if (text.includes('UPDATE public.homework_submissions')) {
+      return {
+        rows: [{ id: String(params[0]), status: 'reviewed', teacher_feedback: String(params[2]) }],
+        rowCount: 1,
+      };
+    }
+    if (text.includes('FROM public.student_fees sf')) {
+      return { rows: mockState.feeStatementRows, rowCount: mockState.feeStatementRows.length };
+    }
+    if (text.includes('FROM public.fee_payments fp') && text.includes('LEFT JOIN public.receipts r')) {
+      return { rows: [], rowCount: 0 };
     }
     if (text.includes('FROM public.media_assets') && text.includes('FOR UPDATE')) {
       return {
@@ -112,8 +133,8 @@ vi.mock('../db/pool', async (importOriginal) => {
     }
     if (text.includes('FROM public.payment_allocations') && text.includes('is_reversal = false')) {
       return {
-        rows: [{ id: 'alloc-1', student_fee_id: 'sf-1', amount_paise: '100000' }],
-        rowCount: 1,
+        rows: mockState.allocationRows,
+        rowCount: mockState.allocationRows.length,
       };
     }
     return { rows: [], rowCount: 0 };
@@ -126,6 +147,10 @@ vi.mock('../db/pool', async (importOriginal) => {
     completeIdempotencyKey: vi.fn(async () => undefined),
     writeAuditLog: vi.fn(async () => undefined),
     enqueueOutboxEvent: vi.fn(async () => undefined),
+    withRlsTransaction: vi.fn(
+      async <T>(_ctx: unknown, fn: (client: PoolClient) => Promise<T>): Promise<T> =>
+        fn({ query: runSql } as unknown as PoolClient)
+    ),
     withTransaction: vi.fn(
       async <T>(fn: (client: PoolClient) => Promise<T>): Promise<T> =>
         fn({ query: runSql } as unknown as PoolClient)
@@ -133,8 +158,8 @@ vi.mock('../db/pool', async (importOriginal) => {
   };
 });
 
-import { refundOrReversePayment } from '../modules/finance/finance.service';
-import { createTimetableSlot, submitStudentHomework } from '../modules/operations/ops.service';
+import { getStudentFeeStatement, refundOrReversePayment } from '../modules/finance/finance.service';
+import { createTimetableSlot, reviewHomeworkSubmission, submitStudentHomework } from '../modules/operations/ops.service';
 import { generateReport, MAX_CSV_EXPORT_ROWS, renderReportCsv } from '../modules/reports/reports.service';
 import { getSchoolLocalDateIso } from '../utils/school-date';
 
@@ -170,7 +195,11 @@ describe('P03–P08 Enterprise Controls (Timetable, Homework, Finance Refunds, C
     mockState.paymentAmountPaise = 100000;
     mockState.alreadyRefundedPaise = 60000;
     mockState.paymentStatus = 'partially_refunded';
+    mockState.allocationRows = [{ id: 'alloc-1', student_fee_id: 'sf-1', reversible_paise: '40000' }];
+    mockState.feeStatementRows = [];
     mockState.attachmentStatus = 'verified';
+    mockState.homeworkSessionStatus = 'active';
+    mockState.submissionAttachmentOwner = { owner_type: 'student', owner_id: 'stu-1' };
   });
 
   it('ERP-024: reports expose totalCount, paginate previews cleanly, export >2000 rows without silent truncation, honor resultStatus & scope admissions/promotions', async () => {
@@ -343,5 +372,109 @@ describe('P03–P08 Enterprise Controls (Timetable, Homework, Finance Refunds, C
 
     // IST school date helper always outputs YYYY-MM-DD
     expect(getSchoolLocalDateIso(new Date('2026-12-14T20:00:00Z'))).toBe('2026-12-15');
+  });
+
+  it('RC-03 & RC-04: reverses multi-allocation cumulative partial refunds accurately, excludes cancelled statement rows, and blocks cross-student or archived homework mutations', async () => {
+    const accountant = makeActor({
+      activeRole: 'accountant',
+      availableRoles: ['accountant'],
+      permissions: new Set(['finance.read', 'finance.manage', 'finance.refund']),
+    });
+
+    // Multi-charge payment (sf-1 60,000 + sf-2 40,000 = 100,000), 1st refund already took 20,000 from sf-2.
+    // 2nd partial refund of 50,000 must consume remaining 20,000 from alloc-2 and 30,000 from alloc-1.
+    mockState.paymentAmountPaise = 100000;
+    mockState.alreadyRefundedPaise = 20000;
+    mockState.allocationRows = [
+      { id: 'alloc-2', student_fee_id: 'sf-2', reversible_paise: '20000' },
+      { id: 'alloc-1', student_fee_id: 'sf-1', reversible_paise: '60000' },
+    ];
+    const multiRefund = await refundOrReversePayment({
+      actor: accountant,
+      paymentId: 'pay-multi',
+      amountPaise: 50000,
+      reason: 'Cumulative refund across allocations',
+      idempotencyKey: 'ref-multi-2',
+      requestId: 'req-ref-multi',
+    });
+    expect(multiRefund).toMatchObject({ status: 'confirmed', paymentStatus: 'partially_refunded' });
+    const revInserts = mockState.queries.filter((q) => q.text.includes('INSERT INTO public.payment_allocations'));
+    expect(revInserts).toHaveLength(2);
+    expect(revInserts[0]!.params).toEqual([mockState.schoolId, 'pay-multi', 'sf-2', 20000, 'alloc-2']);
+    expect(revInserts[1]!.params).toEqual([mockState.schoolId, 'pay-multi', 'sf-1', 30000, 'alloc-1']);
+
+    // Cancelled fees do not inflate student statement balances
+    mockState.feeStatementRows = [
+      {
+        id: 'sf-cancelled',
+        enrollment_id: 'enr-1',
+        academic_session_id: mockState.sessionId,
+        session_name: '2026-27',
+        category_name: 'Tuition',
+        period_key: '2026-04',
+        month_label: 'April 2026',
+        description_snapshot: 'Cancelled Fee',
+        amount_paise: '150000',
+        discount_paise: '0',
+        paid_paise: '0',
+        reserved_paise: '0',
+        status: 'cancelled',
+        due_date: '2026-04-30',
+      },
+      {
+        id: 'sf-active',
+        enrollment_id: 'enr-1',
+        academic_session_id: mockState.sessionId,
+        session_name: '2026-27',
+        category_name: 'Tuition',
+        period_key: '2026-05',
+        month_label: 'May 2026',
+        description_snapshot: 'May Fee',
+        amount_paise: '150000',
+        discount_paise: '10000',
+        paid_paise: '40000',
+        reserved_paise: '0',
+        status: 'partial',
+        due_date: '2026-05-31',
+      },
+    ];
+    const stmt = await getStudentFeeStatement({ actor: accountant, studentId: 'stu-1' });
+    expect(stmt.summary).toEqual({
+      totalDuePaise: 140000,
+      totalPaidPaise: 40000,
+      totalOutstandingPaise: 100000,
+    });
+    expect(stmt.charges[0]!.balancePaise).toBe(0);
+
+    // Cross-student homework attachment fails 403
+    const student = makeActor({
+      activeRole: 'student',
+      availableRoles: ['student'],
+      studentId: 'stu-1',
+      permissions: new Set(['student.self']),
+    });
+    mockState.attachmentStatus = 'verified';
+    mockState.submissionAttachmentOwner = { owner_type: 'student', owner_id: 'other-student-99' };
+    await expect(
+      submitStudentHomework({
+        actor: student,
+        homeworkId: 'hw-1',
+        submissionText: 'Attempt using peer attachment',
+        attachmentAssetId: '99999999-9999-9999-9999-999999999999',
+        requestId: 'hw-idor-1',
+      })
+    ).rejects.toMatchObject({ httpStatus: 403 });
+
+    // Review homework in archived academic session rejects 409 SESSION_LOCKED
+    mockState.homeworkSessionStatus = 'archived';
+    await expect(
+      reviewHomeworkSubmission({
+        actor: makeActor(),
+        homeworkId: 'hw-1',
+        submissionId: 'sub-1',
+        teacherFeedback: 'Too late to review archived term',
+        requestId: 'hw-arch-1',
+      })
+    ).rejects.toMatchObject({ httpStatus: 409 });
   });
 });

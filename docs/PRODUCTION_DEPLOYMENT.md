@@ -36,9 +36,9 @@
 
 ---
 
-## 3. Canonical Database Migrations (All 7 Ordered Files)
+## 3. Canonical Database Migrations (All 8 Ordered Files)
 
-Apply all **seven canonical migration files** in order on your isolated target Supabase project (never run `supabase/local_postgres_init.sql` or `supabase/seed.sql` against hosted/production Supabase):
+Apply all **eight canonical migration files** in order on your isolated target Supabase project (never run `supabase/local_postgres_init.sql` or `supabase/seed.sql` against hosted/production Supabase):
 
 1. `supabase/migrations/202612080001_sms2_core_schema.sql`
 2. `supabase/migrations/202612080002_sms2_finance_media_ops.sql`
@@ -47,6 +47,7 @@ Apply all **seven canonical migration files** in order on your isolated target S
 5. `supabase/migrations/202612090002_sms2_rls_hardening.sql`
 6. `supabase/migrations/202612090003_sms2_production_hardening.sql`
 7. `supabase/migrations/202612130001_sms2_document_management.sql`
+8. `supabase/migrations/202612140001_sms2_data_api_lockdown.sql`
 
 Remote Supabase CLI push example (Windows PowerShell 5.1; supports `--remote` when PAT is set or `--db-url $dbUrl` direct connection):
 
@@ -58,6 +59,8 @@ pnpm dlx supabase db push --db-url $dbUrl
 Remove-Variable dbUrl -ErrorAction SilentlyContinue
 node scripts/verify-live-supabase.mjs
 ```
+
+> `node scripts/verify-live-supabase.mjs` fails non-zero unless all canonical migrations are applied, RLS is active on every `public` table, `authenticated` has zero unapproved table/column write privileges (allowing column-scoped `notifications(is_read, read_at)` only), all `app_security.*` functions have pinned `search_path` and revoke `PUBLIC`/`anon` execution, and TLS verification (`verify-full`/`verify-ca`) is active.
 
 ---
 
@@ -93,4 +96,18 @@ When self-hosting on Linux instead of Vercel:
    ```
 2. Follow [deploy/nginx/README.md](../../deploy/nginx/README.md) and install [deploy/nginx/school-management.conf.example](../../deploy/nginx/school-management.conf.example) proxying HTTPS `:443` to `127.0.0.1:3000`.
 3. Configure system cron to call `POST /api/cron/outbox` and `POST /api/cron/reconcile-payments` with `Authorization: Bearer $CRON_SECRET`.
-4. Verify `/api/v1/health` returns HTTP `200` and backup restoration has been rehearsed against an isolated recovery database prior to go-live.
+4. Complete the Staging Backup & Restore Rehearsal in Section 7 before go-live.
+
+---
+
+## 7. Staging Backup & Restore Rehearsal Runbook
+
+Before production launch or major annual upgrades, rehearse backup restoration into a **disposable recovery database** (never restore over production or active dev):
+
+1. **Snapshot / Backup Export:** Confirm automated daily backups + PITR are active in Supabase Dashboard -> Database -> Backups, and export a manual logical verification backup (`pg_dump --format=custom --no-owner --no-acl --file=backup_staging.dump "$SOURCE_DB_URL"`).
+2. **Isolated Target Restore:** Create an empty disposable database (isolated local Postgres container or temporary staging Supabase project) with SSL configured, and restore (`pg_restore --no-owner --no-acl --dbname="$RECOVERY_DB_URL" backup_staging.dump`).
+3. **Verify Integrity & Row Parity:** Run migration/security checks and row-count queries against `$RECOVERY_DB_URL`:
+   - Confirm `supabase_migrations.schema_migrations` lists all 8 canonical versions (`202612080001` through `202612140001`).
+   - Confirm all `public` tables have `relrowsecurity = true` and `relforcerowsecurity = true` (`verify-live-supabase.mjs` / `verify-local-db.mjs`).
+   - Spot-check record parity across `schools`, `academic_sessions`, `students`, `student_enrollments`, `fee_payments`, `receipts`, `report_cards`, `media_assets`, and verify sample private document stream tokens and official fee receipt rendering against an isolated app instance pointed at `$RECOVERY_DB_URL`.
+4. **Tear Down Disposal Target:** Drop or delete the disposable recovery instance after recording the rehearsal date, duration, RTO/RPO, and verifier output in release notes.

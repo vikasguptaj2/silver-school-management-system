@@ -1764,8 +1764,9 @@ export async function deleteMediaAsset(params: {
       resource_type: 'image' | 'raw' | 'video';
       delivery_mode: 'public' | 'authenticated';
       status: string;
+      metadata: Record<string, unknown> | null;
     }>(
-      `SELECT id, purpose, public_id, resource_type, delivery_mode, status
+      `SELECT id, purpose, public_id, resource_type, delivery_mode, status, metadata
        FROM public.media_assets
        WHERE id = $1 AND school_id = $2 AND status <> 'deleted'
        FOR UPDATE`,
@@ -1787,6 +1788,23 @@ export async function deleteMediaAsset(params: {
       requireAnyPermission(params.actor, ['exams.manage', 'content.manage']);
     } else {
       requirePermission(params.actor, 'content.manage');
+    }
+
+    const activeClaim =
+      asset.metadata && typeof asset.metadata.deletionClaim === 'object' && asset.metadata.deletionClaim !== null
+        ? (asset.metadata.deletionClaim as { status?: string; claimedAt?: string })
+        : null;
+    const claimedAtMs = activeClaim?.claimedAt ? Date.parse(activeClaim.claimedAt) : Number.NaN;
+    if (
+      activeClaim?.status === 'claimed' &&
+      Number.isFinite(claimedAtMs) &&
+      Date.now() - claimedAtMs < 15 * 60 * 1000
+    ) {
+      throw new DomainError({
+        code: ERROR_CODES.VERSION_CONFLICT,
+        message: 'Media asset deletion is already in progress.',
+        httpStatus: 409,
+      });
     }
 
     const refCheck = await client.query<{ id: string }>(
@@ -1824,7 +1842,7 @@ export async function deleteMediaAsset(params: {
     return asset;
   });
 
-  if (claimedAsset.status === 'verified' || claimedAsset.status === 'quarantined') {
+  if (claimedAsset.public_id) {
     try {
       await destroyCloudinaryAsset(
         claimedAsset.public_id,
@@ -1852,14 +1870,21 @@ export async function deleteMediaAsset(params: {
   }
 
   await withTransaction(async (client) => {
-    await client.query(
-      `UPDATE public.media_assets
+    const updRes = await client.query(
+      `UPDATE public.media_assets target
        SET status = 'deleted',
-           metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('deletedAt', now()::text) - 'deletionClaim',
+           metadata = COALESCE(target.metadata, '{}'::jsonb) || jsonb_build_object('deletedAt', now()::text) - 'deletionClaim',
            updated_at = now()
-       WHERE id = $1`,
-      [claimedAsset.id]
+       WHERE target.id = $1 AND target.school_id = $2 AND ${refSqlTarget}`,
+      [claimedAsset.id, params.actor.schoolId]
     );
+    if ((updRes.rowCount ?? 0) === 0) {
+      throw new DomainError({
+        code: ERROR_CODES.VERSION_CONFLICT,
+        message: 'Media asset could not be deleted because it became referenced concurrently.',
+        httpStatus: 409,
+      });
+    }
     await writeAuditLog(client, {
       schoolId: params.actor.schoolId,
       actorId: params.actor.userId,
