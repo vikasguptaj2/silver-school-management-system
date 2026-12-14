@@ -31,14 +31,14 @@
    - Set `ADMISSION_DRAFT_TTL_DAYS=7`, `DOCUMENT_ACCESS_TTL_SECONDS=120`, `ORPHAN_ASSET_GRACE_HOURS=24`.
    - Keep `ENABLE_MEDIA_ORPHAN_CLEANUP=false` until orphan dry-runs have been verified in your isolated staging/demo environment; set `true` only once ready for scheduled cleanup.
 5. Financial Mode (Cash-First V1.0 / V1.1 vs Deferred V1.2 Razorpay UPI):
-   - Keep `ENABLE_ONLINE_PAYMENT_ACTIVATION=false` (and `NEXT_PUBLIC_ENABLE_ONLINE_PAYMENT_ACTIVATION=false` if referenced) for **V1.0 Demo** and **V1.1 Commercial Cash Release**. Counter cash billing, allocations, official receipts, cash closings, and audited reversals run without Razorpay keys.
+   - Keep `ENABLE_ONLINE_PAYMENT=false` for **V1.0 Demo** and **V1.1 Commercial Cash Release**. Counter cash billing, allocations, official receipts, cash closings, and audited reversals run without Razorpay keys.
    - When activating **V1.2 Razorpay UPI** after merchant sign-off: set `NEXT_PUBLIC_RAZORPAY_KEY_ID` (`rzp_live_*` strictly for production; non-production rejects `rzp_live_*`), `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, and configure Razorpay Webhook URL to **`https://<your-school-domain>/api/webhooks/razorpay`** subscribing to `payment.captured`, `payment.failed`, and `refund.processed`.
 
 ---
 
-## 3. Canonical Database Migrations (All 8 Ordered Files)
+## 3. Canonical Database Migrations (All 9 Ordered Files)
 
-Apply all **eight canonical migration files** in order on your isolated target Supabase project (never run `supabase/local_postgres_init.sql` or `supabase/seed.sql` against hosted/production Supabase):
+Apply all **nine canonical migration files** in order on your isolated target Supabase project (never run `supabase/local_postgres_init.sql` or `supabase/seed.sql` against hosted/production Supabase):
 
 1. `supabase/migrations/202612080001_sms2_core_schema.sql`
 2. `supabase/migrations/202612080002_sms2_finance_media_ops.sql`
@@ -48,6 +48,7 @@ Apply all **eight canonical migration files** in order on your isolated target S
 6. `supabase/migrations/202612090003_sms2_production_hardening.sql`
 7. `supabase/migrations/202612130001_sms2_document_management.sql`
 8. `supabase/migrations/202612140001_sms2_data_api_lockdown.sql`
+9. `supabase/migrations/202612140002_sms2_security_boundary_audit.sql`
 
 Remote Supabase CLI push example (Windows PowerShell 5.1; supports `--remote` when PAT is set or `--db-url $dbUrl` direct connection):
 
@@ -77,11 +78,21 @@ node scripts/verify-live-supabase.mjs
 
 ## 5. Primary Hosting: Vercel (`apps/web/vercel.json`)
 
-1. Connect the repository with build command `pnpm --filter @sdicusasa/shared build; pnpm --filter web build` (or Root Directory `apps/web`).
-2. Verify Vercel Cron schedules in `apps/web/vercel.json` match your hosting plan quota:
-   - `/api/cron/outbox` (`0 * * * *`)
-   - `/api/cron/reconcile-payments` (`30 2 * * *` — safely no-ops UPI checks when `ENABLE_ONLINE_PAYMENT_ACTIVATION=false`)
-3. Set `CRON_SECRET` in Vercel Environment Variables (`Authorization: Bearer <CRON_SECRET>`).
+1. **Monorepo Build Settings**:
+   - **Root Directory:** `apps/web` (or run root `pnpm install --frozen-lockfile` + `pnpm build` when building from repository root). `apps/web/next.config.ts` compiles workspace `@sdicusasa/shared` directly (`transpilePackages`) and `package.json` pins `"engines": { "node": "22.x" }`.
+   - Set **every** required server variable in Vercel -> Project -> Settings -> Environment Variables (never commit `.env*` files):
+     - `APP_ENV` (`staging` / `demo` / `production`), `NEXT_PUBLIC_APP_URL` (exact deployed HTTPS origin, required for CSRF origin checks and secure cookies)
+     - `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `DATABASE_URL` (Supabase Transaction Pooler `:6543`), `DATABASE_SSL_MODE=verify-full`
+     - `DATABASE_SSL_CA`: Paste the **full PEM content** of `prod-ca-2021.crt` (starting with `-----BEGIN CERTIFICATE-----`) directly in Vercel; do **not** put Windows-specific file paths in Vercel environment variables.
+     - `CLOUDINARY_CLOUD_NAME`, `NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`, `CLOUDINARY_UPLOAD_FOLDER`, `CLOUDINARY_FOLDER_MODE`
+     - `AUTH_COOKIE_SECRET` (>= 32 random chars), `CRON_SECRET` (>= 32 random chars, never `NEXT_PUBLIC_*`)
+     - `ENABLE_MEDIA_ORPHAN_CLEANUP=false`, `ENABLE_ONLINE_PAYMENT=false` (deferred Razorpay; cash billing remains active)
+2. **Vercel Hobby vs Pro Cron Schedule (`apps/web/vercel.json`)**:
+   - Vercel Hobby enforces **once-daily maximum frequency** per cron job. `apps/web/vercel.json` is configured with daily expressions:
+     - `/api/cron/outbox` -> `0 20 * * *` (daily at 20:00 UTC / 01:30 AM IST; processes bounded outbox batches up to 200 items within an 8.5s serverless budget and runs orphan media inspection in dry-run mode when `ENABLE_MEDIA_ORPHAN_CLEANUP=false`)
+     - `/api/cron/reconcile-payments` -> `30 2 * * *` (daily at 02:30 UTC / 08:00 AM IST; when `ENABLE_ONLINE_PAYMENT=false`, skips safely if no pending intents or Razorpay keys are absent while preserving recovery for previously initiated intents if Razorpay is configured)
+   - **Synchronous vs Daily Background Latency**: Student/teacher provisioning, admission approval, cash payment collection, receipts, marks submission, and exam publication commit synchronously inside transactional API routes. Only asynchronous outbox notification retries, dead-letter recovery, and scheduled media cleanup dry-runs wait for cron—or can be executed immediately by a school owner under **Admin -> Settings -> Advanced Settings (`Process Outbox Queue`)** without exposing `CRON_SECRET` to browsers.
+   - **Commercial / High-Frequency Scheduling**: For commercial school deployments requiring sub-daily outbox drainage, upgrade to Vercel Pro (changing schedule to `0 * * * *`) or invoke `GET`/`POST https://<your-school-domain>/api/cron/outbox` with header `Authorization: Bearer <CRON_SECRET>` from an authorized scheduler. Vercel Hobby is restricted to personal, non-commercial use.
 
 ---
 
@@ -107,7 +118,7 @@ Before production launch or major annual upgrades, rehearse backup restoration i
 1. **Snapshot / Backup Export:** Confirm automated daily backups + PITR are active in Supabase Dashboard -> Database -> Backups, and export a manual logical verification backup (`pg_dump --format=custom --no-owner --no-acl --file=backup_staging.dump "$SOURCE_DB_URL"`).
 2. **Isolated Target Restore:** Create an empty disposable database (isolated local Postgres container or temporary staging Supabase project) with SSL configured, and restore (`pg_restore --no-owner --no-acl --dbname="$RECOVERY_DB_URL" backup_staging.dump`).
 3. **Verify Integrity & Row Parity:** Run migration/security checks and row-count queries against `$RECOVERY_DB_URL`:
-   - Confirm `supabase_migrations.schema_migrations` lists all 8 canonical versions (`202612080001` through `202612140001`).
-   - Confirm all `public` tables have `relrowsecurity = true` and `relforcerowsecurity = true` (`verify-live-supabase.mjs` / `verify-local-db.mjs`).
+   - Confirm `supabase_migrations.schema_migrations` lists all 9 canonical versions (`202612080001` through `202612140002`).
+   - Confirm all `public` tables have `relrowsecurity = true` (`verify-live-supabase.mjs` / `verify-local-db.mjs`).
    - Spot-check record parity across `schools`, `academic_sessions`, `students`, `student_enrollments`, `fee_payments`, `receipts`, `report_cards`, `media_assets`, and verify sample private document stream tokens and official fee receipt rendering against an isolated app instance pointed at `$RECOVERY_DB_URL`.
 4. **Tear Down Disposal Target:** Drop or delete the disposable recovery instance after recording the rehearsal date, duration, RTO/RPO, and verifier output in release notes.

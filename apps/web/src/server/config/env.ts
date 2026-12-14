@@ -39,6 +39,8 @@ const envSchema = z.object({
   RAZORPAY_WEBHOOK_SECRET: z.string().optional(),
   RAZORPAY_PREVIOUS_WEBHOOK_SECRET: z.string().optional(),
   CRON_SECRET: z.string().optional(),
+  ENABLE_ONLINE_PAYMENT: z.string().optional(),
+  ENABLE_MEDIA_ORPHAN_CLEANUP: z.string().optional(),
   ALLOW_LOCAL_PG_AUTH_FALLBACK: z.string().optional(),
 });
 
@@ -154,7 +156,8 @@ export function isRazorpayConfigured(): boolean {
 }
 
 export function isOnlinePaymentActivated(): boolean {
-  return process.env.ENABLE_ONLINE_PAYMENT === 'true' && isRazorpayConfigured();
+  const e = getServerEnv();
+  return e.ENABLE_ONLINE_PAYMENT === 'true' && isRazorpayConfigured();
 }
 
 export function isDemoModeEnabled(): boolean {

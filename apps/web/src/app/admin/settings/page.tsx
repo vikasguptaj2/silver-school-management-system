@@ -392,7 +392,14 @@ export default function AdminSettingsPage() {
     try {
       const res = await api.admin.runOpsAction({ action });
       const data = res.data as {
-        batchResult?: { processed?: number; retried?: number } | null;
+        batchResult?: {
+          claimed?: number;
+          processed?: number;
+          retried?: number;
+          deadLettered?: number;
+          remainingDueCount?: number;
+          stopReason?: string;
+        } | null;
         mediaCleanupResult?: {
           scannedDrafts?: number;
           expiredDrafts?: number;
@@ -423,8 +430,13 @@ export default function AdminSettingsPage() {
           setOpsMsg(`Cleanup complete: ${cleaned} of ${orphans} orphan assets purged.`);
         }
       } else if (data?.batchResult) {
+        const b = data.batchResult;
+        const suffix =
+          (b.remainingDueCount ?? 0) > 0
+            ? ` (${b.remainingDueCount} due items remaining — click again to continue draining)`
+            : ' (due queue drained)';
         setOpsMsg(
-          `Outbox processed: ${data.batchResult.processed ?? 0} succeeded, ${data.batchResult.retried ?? 0} retried.`
+          `Outbox processed: ${b.processed ?? 0} succeeded, ${b.retried ?? 0} retried${b.deadLettered ? `, ${b.deadLettered} dead-lettered` : ''}${suffix}.`
         );
       }
     } catch (err: unknown) {

@@ -21,7 +21,7 @@ function loadOptionalSslCa(caInput?: string): string | undefined {
   };
 
   if (caInput && caInput.trim()) {
-    const trimmed = caInput.trim();
+    const trimmed = caInput.trim().replace(/^(['"])([\s\S]*)\1$/, '$2').trim();
     if (trimmed.includes('-----BEGIN CERTIFICATE-----')) {
       return trimmed.replace(/\\n/g, '\n');
     }

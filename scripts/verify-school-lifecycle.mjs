@@ -256,6 +256,77 @@ function pickNonHolidayWorkday(activeSess, holidays) {
   throw new Error('Could not find a non-holiday weekday within the active academic session.');
 }
 
+function addOneYearIso(isoDate) {
+  const [yStr, mStr, dStr] = String(isoDate).slice(0, 10).split('-');
+  const nextYear = Number(yStr) + 1;
+  const month = Number(mStr);
+  const day = Number(dStr);
+  const maxDay = new Date(Date.UTC(nextYear, month, 0)).getUTCDate();
+  const clampedDay = Math.min(day, maxDay);
+  return `${nextYear}-${String(month).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
+}
+
+function deriveNextConsecutiveSessionSpec(activeSess, existingSessions) {
+  const allSessions = Array.isArray(existingSessions) ? existingSessions : [];
+  const startMatch = String(activeSess?.startDate || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const nameMatch = String(activeSess?.name || '').match(/^(\d{4})-(\d{2})/);
+  const baseStartDate = startMatch
+    ? `${startMatch[1]}-${startMatch[2]}-${startMatch[3]}`
+    : `${Number(nameMatch?.[1] || new Date().getUTCFullYear())}-04-01`;
+  const endMatch = String(activeSess?.endDate || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const baseEndDate = endMatch
+    ? `${endMatch[1]}-${endMatch[2]}-${endMatch[3]}`
+    : `${Number(baseStartDate.slice(0, 4)) + 1}-03-31`;
+
+  let candidateStart = addOneYearIso(baseStartDate);
+  let candidateEnd = addOneYearIso(baseEndDate);
+
+  // Advance consecutively year-by-year from the active session calendar; never jump with synthetic timestamp offsets.
+  for (let step = 0; step < 25; step++) {
+    const startYear = Number(candidateStart.slice(0, 4));
+    const endYear = Number(candidateEnd.slice(0, 4));
+    const candidateName = `${startYear}-${String(endYear).slice(-2)}`;
+
+    const exactDraft = allSessions.find(
+      (s) =>
+        s.id !== activeSess.id &&
+        s.status === 'draft' &&
+        (String(s.name).trim() === candidateName ||
+          String(s.startDate || '').slice(0, 10) === candidateStart)
+    );
+    if (exactDraft) {
+      return {
+        existingDraftId: exactDraft.id,
+        name: String(exactDraft.name),
+        startDate: String(exactDraft.startDate || candidateStart).slice(0, 10),
+        endDate: String(exactDraft.endDate || candidateEnd).slice(0, 10),
+      };
+    }
+
+    const overlapsExisting = allSessions.some((s) => {
+      const sStart = String(s.startDate || '').slice(0, 10);
+      const sEnd = String(s.endDate || '').slice(0, 10);
+      if (String(s.name).trim() === candidateName) return true;
+      if (!sStart || !sEnd) return false;
+      return candidateStart <= sEnd && candidateEnd >= sStart;
+    });
+
+    if (!overlapsExisting) {
+      return {
+        existingDraftId: null,
+        name: candidateName,
+        startDate: candidateStart,
+        endDate: candidateEnd,
+      };
+    }
+
+    candidateStart = addOneYearIso(candidateStart);
+    candidateEnd = addOneYearIso(candidateEnd);
+  }
+
+  throw new Error('Could not resolve an unused consecutive academic session window.');
+}
+
 async function main() {
   const args = parseArgs();
   await loadLocalEnvIfUnset();
@@ -279,6 +350,15 @@ async function main() {
       'SAFETY BLOCK: Full lifecycle verification mutates school data. Target an isolated non-production database/server and pass --isolated=true (or ALLOW_LIFECYCLE_MUTATION=true).'
     );
   }
+
+  const targetDbExpected = String(args['target-db'] || process.env.LIFECYCLE_TARGET_DB || '').trim().toLowerCase();
+  const targetSchoolExpected = String(args['target-school'] || process.env.LIFECYCLE_TARGET_SCHOOL || '').trim().toUpperCase();
+  if (!targetDbExpected || !targetSchoolExpected) {
+    throw new Error(
+      'SAFETY BLOCK: Explicit target verification required. Pass --target-db=<local|supabase:<project-ref>|remote-custom> and --target-school=<SCHOOL_CODE>.'
+    );
+  }
+
   if (!isLoopbackBaseUrl(baseUrl) && String(process.env.ALLOW_REMOTE_LIFECYCLE_MUTATION || '').toLowerCase() !== 'true') {
     throw new Error(
       `SAFETY BLOCK: Refusing to run mutating lifecycle suite against non-loopback origin (${baseUrl}) without ALLOW_REMOTE_LIFECYCLE_MUTATION=true.`
@@ -293,18 +373,40 @@ async function main() {
 
   const client = new HttpSessionClient(baseUrl);
   const ts = Date.now().toString().slice(-6);
+  const createdResources = {
+    tag: ts,
+    targetDb: targetDbExpected,
+    targetSchool: targetSchoolExpected,
+    syntheticMediaAssets: [],
+    syntheticDrafts: [],
+    records: {},
+  };
 
-  console.log(`\nRunning Strict Isolated School Lifecycle Verification against ${baseUrl} (tag=${ts})...`);
+  console.log(`\nRunning Strict Isolated School Lifecycle Verification against ${baseUrl} (tag=${ts}, targetDb=${targetDbExpected}, targetSchool=${targetSchoolExpected})...`);
 
-  // 1. Strict Health, Isolation & Public Readiness Checks
+  // 1. Strict Health, Runtime Identity, Isolation & Public Readiness Checks
   const healthRes = await client.call('/api/v1/health');
   assert(healthRes.status === 200 && healthRes.body?.data?.database === 'connected', `Health failed: ${JSON.stringify(healthRes.body)}`);
   assert(healthRes.body?.data?.appEnv !== 'production', 'Target server reported appEnv=production');
-  assert(
-    healthRes.body?.data?.databaseTls?.mode === 'local' ||
-      String(process.env.ALLOW_NONLOCAL_ISOLATED_DB || '').toLowerCase() === 'true',
-    'Target DB is non-local. Run full lifecycle mutations against an isolated local Postgres DB (or pass ALLOW_NONLOCAL_ISOLATED_DB=true for a disposable staging clone).'
-  );
+  assert(Boolean(healthRes.body?.data?.databaseTls?.verified), 'Target DB reported unverified TLS');
+
+  const actualDbIdentity = String(healthRes.body?.data?.databaseIdentity || '').trim().toLowerCase();
+  if (!actualDbIdentity || actualDbIdentity === 'unknown') {
+    throw new Error(`SAFETY BLOCK: Running server returned unknown databaseIdentity (${actualDbIdentity || 'missing'}).`);
+  }
+  if (actualDbIdentity !== targetDbExpected) {
+    throw new Error(
+      `SAFETY BLOCK: Running server databaseIdentity '${actualDbIdentity}' does not match expected --target-db='${targetDbExpected}'.`
+    );
+  }
+  const allowDisposableHosted =
+    args['allow-disposable-hosted'] === 'true' ||
+    String(process.env.ALLOW_DISPOSABLE_HOSTED_LIFECYCLE || '').toLowerCase() === 'true';
+  if (actualDbIdentity !== 'local' && !allowDisposableHosted) {
+    throw new Error(
+      `SAFETY BLOCK: Running server targets hosted database '${actualDbIdentity}' (protecting live/demo data). Pass --allow-disposable-hosted=true strictly on a disposable staging/sandbox DB.`
+    );
+  }
   assert(
     Boolean(healthRes.body?.data?.integrations?.cloudinary),
     'Cloudinary integration is disabled; strict lifecycle verification requires active Cloudinary.'
@@ -312,6 +414,14 @@ async function main() {
 
   const settingsRes = await client.call('/api/v1/school-settings');
   assert(settingsRes.status === 200, 'Public /school-settings returned 200');
+  const actualSchoolCode = String(
+    settingsRes.body?.data?.schoolCode || healthRes.body?.data?.schoolCode || ''
+  ).trim().toUpperCase();
+  if (!actualSchoolCode || actualSchoolCode !== targetSchoolExpected) {
+    throw new Error(
+      `SAFETY BLOCK: Target server schoolCode '${actualSchoolCode || 'missing'}' does not match expected --target-school='${targetSchoolExpected}'.`
+    );
+  }
   const sessions = settingsRes.body?.data?.availableAdmissionSessions || [];
   assert(sessions.length > 0, 'Available admission sessions returned');
   const activeSess = settingsRes.body?.data?.activeAcademicSession || sessions[0];
@@ -330,6 +440,7 @@ async function main() {
   });
   assert(draftRes.status === 201, `Draft creation failed: ${JSON.stringify(draftRes.body)}`);
   const draftData = draftRes.body.data;
+  createdResources.syntheticDrafts.push(draftData.draftId);
   const requiredDocs = (draftData.documentRequirements || []).filter((r) => r.isRequired);
   assert(requiredDocs.length > 0, 'At least one required admission document rule must exist for full lifecycle test');
 
@@ -345,6 +456,7 @@ async function main() {
     draftToken: draftData.draftToken,
     academicSessionId: activeSess.id,
   });
+  createdResources.syntheticMediaAssets.push({ assetId: unfinalizedSign.assetId, stage: 'unfinalized_negative_check' });
   const unauthAccessRes = await new HttpSessionClient(baseUrl).call(`/api/v1/media/${unfinalizedSign.assetId}/access`);
   assert([401, 403, 404].includes(unauthAccessRes.status), `Unauthenticated media access should fail, got ${unauthAccessRes.status}`);
 
@@ -374,15 +486,15 @@ async function main() {
 
   const uploadedDocs = [];
   for (const rule of requiredDocs) {
-    uploadedDocs.push(
-      await uploadSyntheticDocViaCloudinary({
-        client,
-        draftId: draftData.draftId,
-        draftToken: draftData.draftToken,
-        academicSessionId: activeSess.id,
-        reqRule: rule,
-      })
-    );
+    const up = await uploadSyntheticDocViaCloudinary({
+      client,
+      draftId: draftData.draftId,
+      draftToken: draftData.draftToken,
+      academicSessionId: activeSess.id,
+      reqRule: rule,
+    });
+    createdResources.syntheticMediaAssets.push({ assetId: up.mediaAssetId, stage: `admission_${rule.documentType}` });
+    uploadedDocs.push(up);
   }
 
   // Authorized draft owner preview succeeds; anonymous access to verified private asset fails
@@ -495,6 +607,7 @@ async function main() {
     applicationNumber: appNo,
     trackingToken,
   });
+  createdResources.syntheticMediaAssets.push({ assetId: replacedDoc.mediaAssetId, stage: `replacement_${replacementRule.documentType}` });
   const resubmitRes = await new HttpSessionClient(baseUrl).call('/api/v1/admissions/status/resubmit', {
     method: 'POST',
     body: JSON.stringify({
@@ -950,19 +1063,41 @@ async function main() {
   console.log('  [6/11] Independent Guardian activation & linked child access verified');
 
   // 9. Next-Year Session Prep, Promotion Preview/Execute, Rollover Activation & Historical Preservation
-  const nextYearStart = 2028 + Number(ts.slice(-2));
-  const nextSessName = `${nextYearStart}-${String((nextYearStart + 1) % 100).padStart(2, '0')}`;
-  const createNextSess = await client.call('/api/v1/classes/sessions', {
-    method: 'POST',
-    body: JSON.stringify({
-      name: nextSessName,
-      startDate: `${nextYearStart}-04-01`,
-      endDate: `${nextYearStart + 1}-03-31`,
-      setAsDefault: false,
-    }),
-  });
-  assert(createNextSess.status === 201, `Draft next session creation failed: ${JSON.stringify(createNextSess.body)}`);
-  const nextSessId = createNextSess.body.data.id;
+  const allSessRes = await client.call('/api/v1/classes/sessions');
+  assert(allSessRes.status === 200, 'Academic sessions lookup failed');
+  const nextSessSpec = deriveNextConsecutiveSessionSpec(activeSess, allSessRes.body?.data || []);
+  const nextSessName = nextSessSpec.name;
+  let nextSessId = nextSessSpec.existingDraftId;
+  if (!nextSessId) {
+    const createNextSess = await client.call('/api/v1/classes/sessions', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: nextSessSpec.name,
+        startDate: nextSessSpec.startDate,
+        endDate: nextSessSpec.endDate,
+        setAsDefault: false,
+      }),
+    });
+    assert(createNextSess.status === 201, `Draft next session creation failed: ${JSON.stringify(createNextSess.body)}`);
+    nextSessId = createNextSess.body.data.id;
+  }
+
+  createdResources.records = {
+    applicationId,
+    applicationNumber: appNo,
+    studentId,
+    admissionNumber,
+    retryStudentId: unprovId,
+    guardianId: guardianRow.id,
+    teacherId,
+    examId,
+    homeworkId,
+    paymentId,
+    receiptNumber,
+    sourceSessionId: activeSess.id,
+    nextSessionId: nextSessId,
+    nextSessionName: nextSessName,
+  };
 
   const bootNext = await client.call('/api/v1/classes', {
     method: 'POST',
@@ -1036,7 +1171,16 @@ async function main() {
   );
   console.log('  [8/11] Paginated reports JSON & CSV truncation/completeness headers verified');
 
+  // Safe orphan/draft media dry-run inspection (never mutates pre-existing records)
+  const opsDryRun = await client.call('/api/v1/admin/ops-health', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'cleanup_media_dry_run' }),
+  });
+  assert(opsDryRun.status === 200, `Ops media cleanup dry-run check failed: ${JSON.stringify(opsDryRun.body)}`);
+
   const slowCalls = client.timings.filter((t) => t.elapsedMs > 1000);
+  console.log('\nCreated Lifecycle Resource Manifest (preserved cleanly — zero pre-existing data removed):');
+  console.log(JSON.stringify(createdResources, null, 2));
   console.log('\nAPI Latency Summary (Admin Session):');
   for (const t of client.timings) {
     console.log(`   ${t.method.padEnd(5)} ${t.routePath.padEnd(45)} ${t.status} (${t.elapsedMs}ms)`);

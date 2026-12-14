@@ -13,6 +13,7 @@ import { resolveAccountLifecycle } from '@sdicusasa/shared';
 import { api, formatApiError } from '../../lib/api';
 import {
   AlertCircle,
+  Ban,
   CheckCircle,
   KeyRound,
   LogOut,
@@ -45,7 +46,9 @@ interface AdminGuardianItem {
   occupation?: string | null;
   status: 'active' | 'inactive' | 'suspended';
   accountStatus?: string | null;
+  membershipStatus?: string | null;
   mustChangePassword?: boolean;
+  activeSessionsCount?: number;
   provisioningStatus?: 'ready' | 'pending';
   linkedStudents: LinkedChildItem[];
 }
@@ -214,8 +217,10 @@ export function GlobalGuardiansTab({ academicSessionId }: { academicSessionId?: 
     }
   };
 
-  const handleToggleAccountStatus = async (guardian: AdminGuardianItem) => {
-    const nextStatus = guardian.status === 'active' ? 'inactive' : 'active';
+  const handleSetAccountStatus = async (
+    guardian: AdminGuardianItem,
+    nextStatus: 'active' | 'inactive' | 'suspended'
+  ) => {
     try {
       await api.guardians.update(guardian.id, { action: 'set_status', status: nextStatus });
       showToast(`Guardian ${guardian.fullName} set to ${nextStatus}.`);
@@ -230,6 +235,7 @@ export function GlobalGuardiansTab({ academicSessionId }: { academicSessionId?: 
     try {
       const res = await api.admin.revokeUserSessions(guardian.profileId, 'Admin session revocation');
       showToast(`Revoked ${res.data?.revokedCount ?? 0} active session(s) for ${guardian.fullName}.`);
+      void loadData();
     } catch (err: unknown) {
       setErrorMsg(formatApiError(err, 'Unable to revoke sessions.'));
     }
@@ -361,6 +367,7 @@ export function GlobalGuardiansTab({ academicSessionId }: { academicSessionId?: 
               provisioningStatus: g.profileId ? 'ready' : 'not_started',
               entityStatus: g.status,
               accountStatus: g.accountStatus,
+              membershipStatus: g.membershipStatus,
               mustChangePassword: g.mustChangePassword,
             });
             return (
@@ -381,6 +388,9 @@ export function GlobalGuardiansTab({ academicSessionId }: { academicSessionId?: 
                   <p className="text-xs text-slate-500 mt-1">
                     Phone: <span className="font-mono font-semibold text-slate-700">{g.phone}</span>
                     {g.email ? ` • Email: ${g.email}` : ''}
+                    {typeof g.activeSessionsCount === 'number' && g.profileId
+                      ? ` • ${g.activeSessionsCount} active session(s)`
+                      : ''}
                   </p>
                 </div>
 
@@ -419,7 +429,23 @@ export function GlobalGuardiansTab({ academicSessionId }: { academicSessionId?: 
                   )}
                   <button
                     type="button"
-                    onClick={() => void handleToggleAccountStatus(g)}
+                    onClick={() =>
+                      void handleSetAccountStatus(g, g.status === 'suspended' ? 'active' : 'suspended')
+                    }
+                    title={g.status === 'suspended' ? 'Lift Suspension' : 'Suspend Account'}
+                    className={`p-1.5 rounded-lg border cursor-pointer ${
+                      g.status === 'suspended'
+                        ? 'text-amber-800 border-amber-200 bg-amber-50 hover:bg-amber-100'
+                        : 'text-amber-700 border-amber-100 hover:bg-amber-50'
+                    }`}
+                  >
+                    <Ban className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleSetAccountStatus(g, g.status === 'active' ? 'inactive' : 'active')
+                    }
                     title={g.status === 'active' ? 'Deactivate Account' : 'Activate Account'}
                     className={`p-1.5 rounded-lg border cursor-pointer ${
                       g.status === 'active'

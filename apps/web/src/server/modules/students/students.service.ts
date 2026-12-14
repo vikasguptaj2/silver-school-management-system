@@ -366,6 +366,16 @@ export async function listGuardiansForAdmin(
   const res = await dbQuery(
     `SELECT g.id, g.profile_id, g.full_name, g.email, g.phone, g.occupation, g.status,
             p.status AS account_status, p.must_change_password, p.last_login_at,
+            (
+              SELECT sm.status FROM public.school_memberships sm
+              WHERE sm.school_id = g.school_id AND sm.user_id = g.profile_id AND sm.role = 'guardian'
+              LIMIT 1
+            ) AS membership_status,
+            (
+              SELECT count(*)::int FROM public.user_sessions us
+              WHERE us.school_id = g.school_id AND us.user_id = g.profile_id
+                AND us.revoked_at IS NULL AND us.expires_at > now()
+            ) AS active_sessions_count,
             CASE WHEN g.profile_id IS NOT NULL THEN 'ready' ELSE 'pending' END AS provisioning_status,
             (
               SELECT upper(li.identifier_normalized)
@@ -689,6 +699,7 @@ export async function provisionAndVerifyGuardianById(params: {
     fullName: g.full_name,
     phone: normalizedPhone,
     role: 'guardian',
+    existingUserId: g.profile_id,
     initialPassword: params.initialPassword,
     loginIdentifiers: [
       { value: loginEmail, type: 'email' },
@@ -719,6 +730,7 @@ export async function provisionAndVerifyGuardianById(params: {
   return {
     guardianId: g.id,
     guardianCode,
+    loginId: guardianCode,
     loginEmail,
     provisioningMode: authInfo.provisioningMode,
     createdNewAccount: authInfo.createdNewAccount,
@@ -768,11 +780,29 @@ export async function updateGuardianOrLink(params: {
       if (guardian.profile_id) {
         const memStatus = params.status === 'active' ? 'active' : 'suspended';
         await client.query(
-          `UPDATE public.school_memberships SET status = $3, updated_at = now()
+          `UPDATE public.school_memberships
+           SET status = $3,
+               revoked_at = CASE WHEN $3 = 'active' THEN NULL ELSE revoked_at END,
+               updated_at = now()
            WHERE school_id = $1 AND user_id = $2 AND role = 'guardian'`,
           [params.actor.schoolId, guardian.profile_id, memStatus]
         );
-        if (params.status !== 'active') {
+        if (params.status === 'active') {
+          await client.query(
+            `UPDATE public.profiles SET status = 'active', updated_at = now() WHERE id = $1`,
+            [guardian.profile_id]
+          );
+        } else {
+          await client.query(
+            `UPDATE public.profiles p
+             SET status = $2, updated_at = now()
+             WHERE p.id = $1
+               AND NOT EXISTS (
+                 SELECT 1 FROM public.school_memberships m
+                 WHERE m.user_id = p.id AND m.status = 'active' AND m.revoked_at IS NULL
+               )`,
+            [guardian.profile_id, params.status]
+          );
           await client.query(
             `UPDATE public.user_sessions SET revoked_at = now()
              WHERE school_id = $1 AND user_id = $2 AND revoked_at IS NULL`,

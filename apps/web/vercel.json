@@ -4,7 +4,7 @@
   "crons": [
     {
       "path": "/api/cron/outbox",
-      "schedule": "0 * * * *"
+      "schedule": "0 20 * * *"
     },
     {
       "path": "/api/cron/reconcile-payments",

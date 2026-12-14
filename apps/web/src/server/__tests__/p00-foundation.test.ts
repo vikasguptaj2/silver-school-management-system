@@ -522,4 +522,29 @@ describe('P00 Foundation Stabilization (ERP-001, ERP-002, ERP-003)', () => {
       resolveAccountLifecycle({ profileId: 'p-1', accountStatus: 'active', membershipStatus: 'active', mustChangePassword: false }).state
     ).toBe('active');
   });
+
+  it('TASK 07: verifies security boundary audit migration and BYPASSRLS documentation posture', () => {
+    const repoRootDir = path.resolve(process.cwd(), '..', '..');
+    const resolveRepoFile = (relPath: string) =>
+      fs.existsSync(path.join(repoRootDir, relPath))
+        ? path.join(repoRootDir, relPath)
+        : path.join(process.cwd(), relPath);
+
+    const auditSql = fs.readFileSync(
+      resolveRepoFile('supabase/migrations/202612140002_sms2_security_boundary_audit.sql'),
+      'utf8'
+    );
+    expect(auditSql).toContain('DROP POLICY IF EXISTS job_runs_admin_read ON public.job_runs;');
+    expect(auditSql).toContain('p.must_change_password = false');
+    expect(auditSql).toContain('DROP POLICY IF EXISTS teachers_read ON public.teachers;');
+    expect(auditSql).toContain('DROP POLICY IF EXISTS guardians_read ON public.guardians;');
+    expect(auditSql).toContain('DROP POLICY IF EXISTS student_guardians_read ON public.student_guardians;');
+    expect(auditSql).toContain('DROP POLICY IF EXISTS payment_intents_read ON public.payment_intents;');
+    expect(auditSql).toContain("purpose IN ('public_website', 'gallery_image', 'notice_attachment', 'event_cover')");
+
+    const secModelDoc = fs.readFileSync(resolveRepoFile('docs/DATABASE_SECURITY_MODEL.md'), 'utf8');
+    expect(secModelDoc).toContain('BYPASSRLS');
+    expect(secModelDoc).toContain('NOBYPASSRLS');
+    expect(secModelDoc).toContain('sms_app_runtime');
+  });
 });

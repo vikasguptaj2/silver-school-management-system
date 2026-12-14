@@ -137,6 +137,11 @@ async function main() {
     console.log(
       `   Runtime DB role: ${roleMeta?.active_user ?? 'unknown'} (super=${Boolean(roleMeta?.rolsuper)}, bypassrls=${Boolean(roleMeta?.rolbypassrls)})`
     );
+    if (roleMeta?.rolbypassrls) {
+      console.log(
+        '   NOTE: Pooled runtime connects with BYPASSRLS; portal reads downgrade via withRlsTransaction() and least-privilege NOBYPASSRLS cutover steps are documented in docs/DATABASE_SECURITY_MODEL.md.'
+      );
+    }
 
     console.log('\n2. Applied vs Repository Migrations:');
     const localFiles = (await fs.readdir(path.join(repoRoot, 'supabase', 'migrations')))

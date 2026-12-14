@@ -12,7 +12,7 @@ import {
 } from '@sdicusasa/shared';
 import { type AuthenticatedActor } from '../../auth/auth.service';
 import { assertStudentFinanceAccess, requirePermission } from '../../authorization';
-import { isRazorpayConfigured } from '../../config/env';
+import { isOnlinePaymentActivated, isRazorpayConfigured } from '../../config/env';
 import {
   claimIdempotencyKey,
   completeIdempotencyKey,
@@ -1887,6 +1887,47 @@ export async function resolveReconciliationItem(params: {
 }
 
 export async function reconcileStaleUpiPaymentsJob(schoolIdFilter?: string) {
+  const onlineEnabled = isOnlinePaymentActivated();
+  const razorpayReady = isRazorpayConfigured();
+
+  if (!onlineEnabled) {
+    // Check unresolved intents read-only first: never disable recovery of prior intents if Razorpay keys are active,
+    // and never abandon/release reservations if zero intents exist or Razorpay credentials are unavailable.
+    const unresolvedRes = await dbQuery<{ cnt: string }>(
+      `SELECT count(*)::text AS cnt
+       FROM public.payment_intents
+       WHERE status IN ('order_pending', 'checkout_pending', 'uncertain')
+         ${schoolIdFilter ? 'AND school_id = $1' : ''}`,
+      schoolIdFilter ? [schoolIdFilter] : []
+    );
+    const unresolvedReservedCount = Number(unresolvedRes.rows[0]?.cnt ?? 0);
+
+    if (unresolvedReservedCount === 0 || !razorpayReady) {
+      const reason =
+        unresolvedReservedCount === 0
+          ? 'online_payment_disabled_no_pending'
+          : 'razorpay_unavailable_preserving_intents';
+      const summary = {
+        skipped: true,
+        onlinePaymentEnabled: false,
+        razorpayConfigured: razorpayReady,
+        reason,
+        checked: 0,
+        unresolvedReservedCount,
+        postedRecovered: 0,
+        expiredReleased: 0,
+        uncertainSkipped: unresolvedReservedCount,
+      };
+      await dbQuery(
+        `INSERT INTO public.job_runs (job_name, status, details_json, finished_at)
+         VALUES ('finance.reconcile_payments', 'succeeded', $1::jsonb, now())`,
+        [JSON.stringify(summary)]
+      ).catch(() => undefined);
+
+      return summary;
+    }
+  }
+
   const staleIntents = await dbQuery<{
     id: string;
     school_id: string;
@@ -2011,13 +2052,23 @@ export async function reconcileStaleUpiPaymentsJob(schoolIdFilter?: string) {
     }
   }
 
+  const finalSummary = {
+    skipped: false,
+    onlinePaymentEnabled: onlineEnabled,
+    razorpayConfigured: razorpayReady,
+    checked: staleIntents.rowCount ?? 0,
+    postedRecovered,
+    expiredReleased,
+    uncertainSkipped,
+  };
+
   await dbQuery(
     `INSERT INTO public.job_runs (job_name, status, details_json, finished_at)
      VALUES ('finance.reconcile_payments', 'succeeded', $1::jsonb, now())`,
-    [JSON.stringify({ checked: staleIntents.rowCount ?? 0, postedRecovered, expiredReleased, uncertainSkipped })]
-  );
+    [JSON.stringify(finalSummary)]
+  ).catch(() => undefined);
 
-  return { checked: staleIntents.rowCount ?? 0, postedRecovered, expiredReleased, uncertainSkipped };
+  return finalSummary;
 }
 
 export async function getFeeStatsSummary(params: {

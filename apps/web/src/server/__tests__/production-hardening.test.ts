@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import type { NextRequest } from 'next/server';
 
@@ -41,6 +43,19 @@ const harness = {
   },
   promoTargetSessionStatus: 'draft' as 'draft' | 'active',
   promoPreparedGradSources: [] as string[],
+  outboxSlices: [] as Array<
+    Array<{
+      id: string;
+      school_id: string | null;
+      event_type: string;
+      event_key: string;
+      payload_json: Record<string, unknown>;
+      attempt_count: number;
+    }>
+  >,
+  outboxRemainingCount: 0,
+  unresolvedIntentCount: 0,
+  staleIntents: [] as Record<string, unknown>[],
 };
 
 vi.mock('../auth/auth.service', async (importOriginal) => {
@@ -153,6 +168,28 @@ vi.mock('../db/pool', async (importOriginal) => {
     if (text.includes('INSERT INTO public.idempotency_records')) {
       return { rows: [{ id: 'idem-1' }], rowCount: 1 };
     }
+    if (text.includes('SELECT code FROM public.schools')) {
+      return { rows: [{ code: 'SDICUSASA' }], rowCount: 1 };
+    }
+    if (text.includes('AS cnt') && text.includes('FROM public.payment_intents')) {
+      return { rows: [{ cnt: String(harness.unresolvedIntentCount ?? 0) }], rowCount: 1 };
+    }
+    if (text.includes('FROM public.payment_intents pi')) {
+      return { rows: harness.staleIntents ?? [], rowCount: (harness.staleIntents ?? []).length };
+    }
+    if (text.includes('WITH due AS (')) {
+      const nextSlice = harness.outboxSlices.shift() ?? [];
+      return { rows: nextSlice, rowCount: nextSlice.length };
+    }
+    if (text.includes('UPDATE public.outbox_events') && text.includes('RETURNING id')) {
+      return { rows: [{ id: String(params[0] ?? 'evt-1') }], rowCount: 1 };
+    }
+    if (text.includes('UPDATE public.outbox_events')) {
+      return { rows: [], rowCount: 1 };
+    }
+    if (text.includes('AS remaining') && text.includes('FROM public.outbox_events')) {
+      return { rows: [{ remaining: String(harness.outboxRemainingCount) }], rowCount: 1 };
+    }
     return { rows: [], rowCount: 0 };
   };
 
@@ -170,14 +207,18 @@ vi.mock('../db/pool', async (importOriginal) => {
   };
 });
 
-import { resetServerEnvCacheForTests } from '../config/env';
+import { isOnlinePaymentActivated, resetServerEnvCacheForTests } from '../config/env';
+import { verifyCronSecretRequest } from '../auth/cron';
 import { requireActor } from '../authorization';
+import { GET as healthGet } from '../../app/api/v1/health/route';
 import { resolvePgSslOption, resolvePoolMaxConnections } from '../db/pool';
 import {
   generateStudentFeesFromStructure,
   isStructureCompatibleWithPeriod,
   normalizePeriodKeyForSession,
+  reconcileStaleUpiPaymentsJob,
 } from '../modules/finance/finance.service';
+import { processDueOutboxBatch } from '../modules/operations/ops.service';
 import { executePromotionBatch, previewPromotionBatch } from '../modules/promotion/promotion.service';
 import { evaluateExamReadinessIssues, publishExamResults } from '../modules/results/results.service';
 
@@ -500,5 +541,215 @@ describe('TASK 06 & TASK 07 — DB TLS Verification, Pool Sizing & Temp-Password
     await expect(
       requireActor(meReq, { verifyCsrf: false, allowMustChangePassword: true })
     ).resolves.toMatchObject({ userId: 'u-temp', mustChangePassword: true });
+  });
+});
+
+describe('Vercel Deployment & Bounded Cron Reliability', () => {
+  const baselineEnv = { ...process.env };
+
+  beforeEach(() => {
+    harness.txQueries = [];
+    harness.outboxSlices = [];
+    harness.outboxRemainingCount = 0;
+    harness.unresolvedIntentCount = 0;
+    harness.staleIntents = [];
+  });
+
+  afterEach(() => {
+    process.env = { ...baselineEnv };
+    resetServerEnvCacheForTests();
+  });
+
+  it('configures only Hobby-compatible daily cron schedules in apps/web/vercel.json', () => {
+    const candidates = [
+      path.join(process.cwd(), 'vercel.json'),
+      path.join(process.cwd(), 'apps', 'web', 'vercel.json'),
+    ];
+    const vercelJsonPath = candidates.find((p) => fs.existsSync(p));
+    expect(vercelJsonPath).toBeDefined();
+    const parsed = JSON.parse(fs.readFileSync(vercelJsonPath!, 'utf8')) as {
+      crons: Array<{ path: string; schedule: string }>;
+    };
+    expect(parsed.crons).toHaveLength(2);
+    for (const cron of parsed.crons) {
+      const [minute, hour] = cron.schedule.trim().split(/\s+/);
+      expect(/^\d+$/.test(minute || '')).toBe(true);
+      expect(/^\d+$/.test(hour || '')).toBe(true);
+    }
+    expect(parsed.crons.find((c) => c.path === '/api/cron/outbox')?.schedule).toBe('0 20 * * *');
+    expect(parsed.crons.find((c) => c.path === '/api/cron/reconcile-payments')?.schedule).toBe('30 2 * * *');
+  });
+
+  it('rejects missing, placeholder, or invalid CRON_SECRET headers and distinguishes disabled checkout vs existing unresolved intents', async () => {
+    process.env.CRON_SECRET = 'cron-secret-value-at-least-32-chars-ok';
+    process.env.ENABLE_ONLINE_PAYMENT = 'false';
+    process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID = 'rzp_test_present123';
+    process.env.RAZORPAY_KEY_SECRET = 'rzp_secret_present123';
+    resetServerEnvCacheForTests();
+
+    const noAuthReq = new Request('http://localhost:3000/api/cron/outbox') as unknown as NextRequest;
+    expect(() => verifyCronSecretRequest(noAuthReq)).toThrow(/Unauthorized/i);
+
+    const badAuthReq = new Request('http://localhost:3000/api/cron/outbox', {
+      headers: { Authorization: 'Bearer wrong-token' },
+    }) as unknown as NextRequest;
+    expect(() => verifyCronSecretRequest(badAuthReq)).toThrow(/Unauthorized/i);
+
+    const okAuthReq = new Request('http://localhost:3000/api/cron/outbox', {
+      headers: { Authorization: 'Bearer cron-secret-value-at-least-32-chars-ok' },
+    }) as unknown as NextRequest;
+    expect(() => verifyCronSecretRequest(okAuthReq)).not.toThrow();
+
+    // Case 1: Disabled + 0 unresolved intents -> safe no-op
+    expect(isOnlinePaymentActivated()).toBe(false);
+    harness.unresolvedIntentCount = 0;
+    const noPendingRes = await reconcileStaleUpiPaymentsJob();
+    expect(noPendingRes).toMatchObject({
+      skipped: true,
+      reason: 'online_payment_disabled_no_pending',
+      checked: 0,
+      unresolvedReservedCount: 0,
+    });
+    expect(harness.txQueries.some((q) => q.text.includes('UPDATE public.payment_intents'))).toBe(false);
+
+    // Case 2: Disabled + unresolved intents exist + Razorpay unavailable -> preserve intents untouched
+    delete process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
+    delete process.env.RAZORPAY_KEY_SECRET;
+    resetServerEnvCacheForTests();
+    harness.unresolvedIntentCount = 2;
+    const unavailableRes = await reconcileStaleUpiPaymentsJob();
+    expect(unavailableRes).toMatchObject({
+      skipped: true,
+      razorpayConfigured: false,
+      reason: 'razorpay_unavailable_preserving_intents',
+      unresolvedReservedCount: 2,
+      uncertainSkipped: 2,
+    });
+    expect(harness.txQueries.some((q) => q.text.includes('UPDATE public.student_fees'))).toBe(false);
+
+    // Case 3: Disabled checkout + existing unresolved live intent without provider_order_id + Razorpay configured -> preserves recovery pipeline & marks uncertain safely
+    process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID = 'rzp_test_present123';
+    process.env.RAZORPAY_KEY_SECRET = 'rzp_secret_present123';
+    resetServerEnvCacheForTests();
+    harness.unresolvedIntentCount = 1;
+    harness.staleIntents = [
+      {
+        id: 'intent-1',
+        school_id: 'school-1',
+        student_id: 'stu-1',
+        payer_profile_id: 'user-1',
+        amount_paise: '50000',
+        requested_allocations: [{ studentFeeId: 'fee-1', amountPaise: 50000 }],
+        environment: 'live',
+        reservation_expires_at: new Date(Date.now() - 600_000),
+        provider_order_id: null,
+      },
+    ];
+    const recoveryRes = await reconcileStaleUpiPaymentsJob();
+    expect(recoveryRes).toMatchObject({
+      skipped: false,
+      onlinePaymentEnabled: false,
+      razorpayConfigured: true,
+      checked: 1,
+      uncertainSkipped: 1,
+      expiredReleased: 0,
+    });
+    expect(harness.txQueries.some((q) => q.text.includes('UPDATE public.student_fees'))).toBe(false);
+  });
+
+  it('drains outbox queues within bounded batch limits and reports remainingDueCount accurately', async () => {
+    harness.outboxSlices = [
+      [
+        {
+          id: 'evt-1',
+          school_id: 'school-1',
+          event_type: 'admission.received',
+          event_key: 'adm:1',
+          payload_json: { applicationNumber: 'APP-1' },
+          attempt_count: 0,
+        },
+        {
+          id: 'evt-2',
+          school_id: 'school-1',
+          event_type: 'admission.received',
+          event_key: 'adm:2',
+          payload_json: { applicationNumber: 'APP-2' },
+          attempt_count: 0,
+        },
+      ],
+      [
+        {
+          id: 'evt-3',
+          school_id: 'school-1',
+          event_type: 'admission.received',
+          event_key: 'adm:3',
+          payload_json: { applicationNumber: 'APP-3' },
+          attempt_count: 0,
+        },
+        {
+          id: 'evt-4',
+          school_id: 'school-1',
+          event_type: 'admission.received',
+          event_key: 'adm:4',
+          payload_json: { applicationNumber: 'APP-4' },
+          attempt_count: 0,
+        },
+      ],
+    ];
+    harness.outboxRemainingCount = 7;
+
+    const limited = await processDueOutboxBatch({
+      batchSize: 2,
+      maxTotalRecords: 4,
+      maxDurationMs: 5000,
+    });
+    expect(limited.claimed).toBe(4);
+    expect(limited.processed).toBe(4);
+    expect(limited.remainingDueCount).toBe(7);
+    expect(limited.stoppedEarly).toBe(true);
+    expect(limited.stopReason).toBe('record_limit');
+  });
+
+  it('parses quoted PEM DATABASE_SSL_CA certificates cleanly for Vercel runtime env vars', () => {
+    const sslQuotedPem = resolvePgSslOption(
+      'postgresql://postgres:secret@db.wagvcxzrdxquekkqnnog.supabase.co:6543/postgres',
+      {
+        caInput: '"-----BEGIN CERTIFICATE-----\\nVERCEL_PEM_LINE\\n-----END CERTIFICATE-----"',
+        sslMode: 'verify-full',
+      }
+    );
+    expect(sslQuotedPem).toEqual({
+      rejectUnauthorized: true,
+      ca: '-----BEGIN CERTIFICATE-----\nVERCEL_PEM_LINE\n-----END CERTIFICATE-----',
+    });
+  });
+
+  it('uses canonical ENABLE_ONLINE_PAYMENT strictly and exposes non-secret databaseIdentity/schoolCode in /api/v1/health', async () => {
+    process.env.APP_ENV = 'demo';
+    process.env.DEMO_MODE = 'false';
+    process.env.DATABASE_URL = 'postgresql://postgres:secret_pw@db.wagvcxzrdxquekkqnnog.supabase.co:5432/postgres';
+    process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID = 'rzp_test_present123';
+    process.env.RAZORPAY_KEY_SECRET = 'rzp_secret_present123';
+    process.env.ENABLE_ONLINE_PAYMENT_ACTIVATION = 'true';
+    process.env.ENABLE_ONLINE_PAYMENT = 'false';
+    resetServerEnvCacheForTests();
+
+    expect(isOnlinePaymentActivated()).toBe(false);
+
+    const healthReq = new Request('http://localhost:3000/api/v1/health') as unknown as NextRequest;
+    const res = await healthGet(healthReq);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.data).toMatchObject({
+      status: 'healthy',
+      database: 'connected',
+      databaseIdentity: 'supabase:wagvcxzrdxquekkqnnog',
+      schoolCode: 'SDICUSASA',
+      integrations: {
+        onlinePaymentActivated: false,
+      },
+    });
+    expect(JSON.stringify(body)).not.toContain('secret_pw');
+    expect(JSON.stringify(body)).not.toContain('postgresql://');
   });
 });

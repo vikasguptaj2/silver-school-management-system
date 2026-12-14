@@ -1,25 +1,12 @@
 import { NextRequest } from 'next/server';
-import { ERROR_CODES } from '@sdicusasa/shared';
-import { getServerEnv } from '@/server/config/env';
+import { verifyCronSecretRequest } from '@/server/auth/cron';
 import { reconcileStaleUpiPaymentsJob } from '@/server/modules/finance/finance.service';
-import { DomainError, getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
-
-function verifyCronSecret(req: NextRequest): void {
-  const env = getServerEnv();
-  const authHeader = req.headers.get('authorization');
-  if (!env.CRON_SECRET || authHeader !== `Bearer ${env.CRON_SECRET}`) {
-    throw new DomainError({
-      code: ERROR_CODES.ACCESS_DENIED,
-      message: 'Unauthorized scheduler call.',
-      httpStatus: 401,
-    });
-  }
-}
+import { getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
 export async function GET(req: NextRequest) {
   const requestId = getRequestId(req);
   try {
-    verifyCronSecret(req);
+    verifyCronSecretRequest(req);
     const result = await reconcileStaleUpiPaymentsJob();
     return jsonOk(result, requestId);
   } catch (err) {

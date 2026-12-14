@@ -588,7 +588,60 @@ async function main() {
       await client.query('ROLLBACK').catch(() => undefined);
       throw err;
     }
-    console.log('  PASS: RC-003 Data API write lockdown, anon helper lock & temp-password RLS gate verified');
+
+    // 17. TASK 07 Security Boundary Audit: self-read policies & job_runs block temp-password/suspended profiles, anon media_assets scope
+    await client.query('BEGIN');
+    try {
+      await client.query(`UPDATE public.profiles SET must_change_password = true WHERE id = $1`, [USER_GUARD_1]);
+      await client.query('SET LOCAL ROLE authenticated');
+      await client.query("SELECT set_config('request.jwt.claim.sub', $1, true)", [USER_GUARD_1]);
+      const hiddenGuard = await client.query(`SELECT id FROM public.guardians`);
+      const hiddenLinks = await client.query(`SELECT id FROM public.student_guardians`);
+      const hiddenIntents = await client.query(`SELECT id FROM public.payment_intents`);
+      assert(hiddenGuard.rowCount === 0, 'Guardian with must_change_password=true read guardians row via RLS');
+      assert(hiddenLinks.rowCount === 0, 'Guardian with must_change_password=true read student_guardians via RLS');
+      assert(hiddenIntents.rowCount === 0, 'User with must_change_password=true read payment_intents via RLS');
+      await client.query('ROLLBACK');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    }
+
+    await client.query('BEGIN');
+    try {
+      await client.query(`UPDATE public.profiles SET must_change_password = true WHERE id = $1`, [USER_TEACH_2]);
+      await client.query('SET LOCAL ROLE authenticated');
+      await client.query("SELECT set_config('request.jwt.claim.sub', $1, true)", [USER_TEACH_2]);
+      const hiddenTeacher = await client.query(`SELECT id FROM public.teachers`);
+      const hiddenAllocs = await client.query(`SELECT id FROM public.teacher_allocations`);
+      assert(hiddenTeacher.rowCount === 0, 'Teacher with must_change_password=true read teachers row via RLS');
+      assert(hiddenAllocs.rowCount === 0, 'Teacher with must_change_password=true read allocations via RLS');
+      await client.query('ROLLBACK');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    }
+
+    await client.query('BEGIN');
+    try {
+      await client.query(`UPDATE public.profiles SET status = 'suspended' WHERE id = $1`, [USER_ACC_A]);
+      await client.query('SET LOCAL ROLE authenticated');
+      await client.query("SELECT set_config('request.jwt.claim.sub', $1, true)", [USER_ACC_A]);
+      const hiddenJobs = await client.query(`SELECT id FROM public.job_runs`);
+      assert(hiddenJobs.rowCount === 0, 'Suspended profile read job_runs via RLS');
+      await client.query('ROLLBACK');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    }
+
+    await runAs(client, 'anon', null, async (c) => {
+      const privMedia = await c.query(
+        `SELECT id, purpose FROM public.media_assets WHERE purpose NOT IN ('public_website', 'gallery_image', 'notice_attachment', 'event_cover')`
+      );
+      assert(privMedia.rowCount === 0, 'anon read non-public-surface media_assets row');
+    });
+    console.log('  PASS: RC-003 Data API write lockdown, self-read/job_runs temp-password/suspended & anon media boundary verified');
 
     console.log('\nAll PostgreSQL SMS 2.0 security & integrity checks passed!');
   } finally {

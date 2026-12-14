@@ -46,7 +46,14 @@ export async function POST(req: NextRequest) {
 
     let result: Record<string, unknown>;
     if (body.action === 'process_due') {
-      result = { batchResult: await processDueOutboxBatch(25, actor.schoolId) };
+      result = {
+        batchResult: await processDueOutboxBatch({
+          batchSize: 25,
+          maxTotalRecords: 100,
+          maxDurationMs: 8500,
+          schoolId: actor.schoolId,
+        }),
+      };
     } else if (body.action === 'cleanup_media_dry_run' || body.action === 'cleanup_media') {
       await getOperationsHealthSummary(actor);
       result = {

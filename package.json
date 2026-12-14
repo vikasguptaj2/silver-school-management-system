@@ -24,5 +24,8 @@
     "db:types": "supabase gen types typescript --local > packages/shared/src/types/supabase.generated.ts",
     "verify:release": "pnpm typecheck && pnpm lint && pnpm test && pnpm build"
   },
+  "engines": {
+    "node": "22.x"
+  },
   "packageManager": "pnpm@11.24.0"
 }

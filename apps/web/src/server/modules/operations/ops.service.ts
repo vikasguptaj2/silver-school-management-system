@@ -1538,88 +1538,205 @@ async function dispatchOutboxEvent(
   }
 }
 
-export async function processDueOutboxBatch(limit = 25, schoolId?: string) {
-  const claimed = await withTransaction(async (client) => {
-    const dueRes = await client.query<{
-      id: string;
-      school_id: string | null;
-      event_type: string;
-      event_key: string;
-      payload_json: Record<string, unknown>;
-      attempt_count: number;
-    }>(
-      `WITH due AS (
-         SELECT id
-         FROM public.outbox_events
-         WHERE status IN ('pending', 'processing')
-           AND next_attempt_at <= now()
-           AND (locked_until IS NULL OR locked_until < now())
-           AND ($2::uuid IS NULL OR school_id = $2)
-         ORDER BY created_at ASC
-         LIMIT $1
-         FOR UPDATE SKIP LOCKED
-       )
-       UPDATE public.outbox_events o
-       SET status = 'processing',
-           locked_until = now() + interval '2 minutes'
-       FROM due
-       WHERE o.id = due.id
-       RETURNING o.id, o.school_id, o.event_type, o.event_key, o.payload_json, o.attempt_count`,
-      [limit, schoolId ?? null]
-    );
-    return dueRes.rows;
-  });
+export interface OutboxBatchOptions {
+  batchSize?: number;
+  maxTotalRecords?: number;
+  maxDurationMs?: number;
+  schoolId?: string;
+}
 
+export async function processDueOutboxBatch(
+  limitOrOptions: number | OutboxBatchOptions = 25,
+  schoolIdArg?: string
+) {
+  const opts: OutboxBatchOptions =
+    typeof limitOrOptions === 'number'
+      ? {
+          batchSize: limitOrOptions,
+          maxTotalRecords: Math.max(limitOrOptions, 100),
+          maxDurationMs: 8500,
+          schoolId: schoolIdArg,
+        }
+      : limitOrOptions;
+
+  const batchSize = Math.min(50, Math.max(1, opts.batchSize ?? 25));
+  const maxTotalRecords = Math.min(500, Math.max(batchSize, opts.maxTotalRecords ?? 200));
+  const maxDurationMs = Math.min(45000, Math.max(1000, opts.maxDurationMs ?? 8500));
+  const schoolId = opts.schoolId ?? schoolIdArg;
+  const startedAt = Date.now();
+
+  let claimedTotal = 0;
   let processed = 0;
   let retried = 0;
   let deadLettered = 0;
+  let stoppedEarly = false;
+  let stopReason: 'drained' | 'time_budget' | 'record_limit' = 'drained';
 
-  for (const evt of claimed) {
-    try {
-      await withTransaction(async (client) => {
-        await dispatchOutboxEvent(client, evt);
-        await client.query(
-          `UPDATE public.outbox_events
-           SET status = 'processed', processed_at = now(), last_error = NULL, locked_until = NULL
-           WHERE id = $1`,
-          [evt.id]
-        );
-      });
-      processed++;
-    } catch (err) {
-      const msg = (err instanceof Error ? err.message : String(err)).slice(0, 1000);
-      const nextAttempts = evt.attempt_count + 1;
-      const dead = err instanceof PermanentOutboxError || nextAttempts >= 5;
-      const backoffSec = Math.min(3600, Math.pow(2, nextAttempts) * 15);
-      await dbQuery(
-        `UPDATE public.outbox_events
-         SET status = $2,
-             attempt_count = $3,
-             next_attempt_at = now() + ($4 || ' seconds')::interval,
-             last_error = $5,
-             locked_until = NULL
-         WHERE id = $1`,
-        [evt.id, dead ? 'dead_letter' : 'pending', nextAttempts, String(backoffSec), msg]
+  while (claimedTotal < maxTotalRecords) {
+    if (Date.now() - startedAt >= maxDurationMs) {
+      stoppedEarly = true;
+      stopReason = 'time_budget';
+      break;
+    }
+
+    const sliceLimit = Math.min(batchSize, maxTotalRecords - claimedTotal);
+    const claimed = await withTransaction(async (client) => {
+      const dueRes = await client.query<{
+        id: string;
+        school_id: string | null;
+        event_type: string;
+        event_key: string;
+        payload_json: Record<string, unknown>;
+        attempt_count: number;
+      }>(
+        `WITH due AS (
+           SELECT id
+           FROM public.outbox_events
+           WHERE status IN ('pending', 'processing')
+             AND next_attempt_at <= now()
+             AND (locked_until IS NULL OR locked_until < now())
+             AND ($2::uuid IS NULL OR school_id = $2)
+           ORDER BY created_at ASC
+           LIMIT $1
+           FOR UPDATE SKIP LOCKED
+         )
+         UPDATE public.outbox_events o
+         SET status = 'processing',
+             locked_until = now() + interval '2 minutes'
+         FROM due
+         WHERE o.id = due.id
+         RETURNING o.id, o.school_id, o.event_type, o.event_key, o.payload_json, o.attempt_count`,
+        [sliceLimit, schoolId ?? null]
       );
-      if (dead) deadLettered++;
-      else retried++;
+      return dueRes.rows;
+    });
+
+    if (claimed.length === 0) {
+      stopReason = 'drained';
+      break;
+    }
+
+    claimedTotal += claimed.length;
+    let leaseRenewedAt = Date.now();
+
+    for (let idx = 0; idx < claimed.length; idx++) {
+      const evt = claimed[idx]!;
+      // Renew claim leases every 30s so long-running handlers never allow duplicate parallel workers to steal rows mid-batch.
+      if (Date.now() - leaseRenewedAt >= 30_000) {
+        const remainingIds = claimed.slice(idx).map((item) => item.id);
+        if (remainingIds.length > 0) {
+          await dbQuery(
+            `UPDATE public.outbox_events
+             SET locked_until = now() + interval '2 minutes',
+                 updated_at = now()
+             WHERE id = ANY($1::uuid[])
+               AND status = 'processing'`,
+            [remainingIds]
+          ).catch(() => undefined);
+        }
+        leaseRenewedAt = Date.now();
+      }
+
+      try {
+        await withTransaction(async (client) => {
+          await dispatchOutboxEvent(client, evt);
+          const doneRes = await client.query<{ id: string }>(
+            `UPDATE public.outbox_events
+             SET status = 'processed', processed_at = now(), last_error = NULL, locked_until = NULL
+             WHERE id = $1
+               AND status = 'processing'
+               AND (locked_until IS NULL OR locked_until > now())
+             RETURNING id`,
+            [evt.id]
+          );
+          if (doneRes.rowCount === 0) {
+            throw new Error(`Outbox lease lost before completion for event ${evt.id}`);
+          }
+        });
+        processed++;
+      } catch (err) {
+        const msg = (err instanceof Error ? err.message : String(err)).slice(0, 1000);
+        const nextAttempts = evt.attempt_count + 1;
+        const dead = err instanceof PermanentOutboxError || nextAttempts >= 5;
+        const backoffSec = Math.min(3600, Math.pow(2, nextAttempts) * 15);
+        await dbQuery(
+          `UPDATE public.outbox_events
+           SET status = $2,
+               attempt_count = $3,
+               next_attempt_at = now() + ($4 || ' seconds')::interval,
+               last_error = $5,
+               locked_until = NULL
+           WHERE id = $1
+             AND status = 'processing'`,
+          [evt.id, dead ? 'dead_letter' : 'pending', nextAttempts, String(backoffSec), msg]
+        );
+        if (dead) deadLettered++;
+        else retried++;
+      }
+
+      if (Date.now() - startedAt >= maxDurationMs) {
+        stoppedEarly = true;
+        stopReason = 'time_budget';
+        break;
+      }
+    }
+
+    if (stoppedEarly || claimed.length < sliceLimit) {
+      break;
     }
   }
+
+  const remainingRes = await dbQuery<{ remaining: string }>(
+    `SELECT count(*)::text AS remaining
+     FROM public.outbox_events
+     WHERE status IN ('pending', 'processing')
+       AND next_attempt_at <= now()
+       AND (locked_until IS NULL OR locked_until < now())
+       AND ($1::uuid IS NULL OR school_id = $1)`,
+    [schoolId ?? null]
+  );
+  const remainingDueCount = Number(remainingRes.rows[0]?.remaining ?? 0);
+  if (!stoppedEarly && remainingDueCount > 0 && claimedTotal >= maxTotalRecords) {
+    stoppedEarly = true;
+    stopReason = 'record_limit';
+  }
+  const durationMs = Date.now() - startedAt;
 
   const jobStatus =
     deadLettered > 0 && processed === 0
       ? 'failed'
-      : retried > 0 || deadLettered > 0
+      : retried > 0 || deadLettered > 0 || stoppedEarly
         ? 'partial'
         : 'succeeded';
 
   await dbQuery(
     `INSERT INTO public.job_runs (job_name, status, details_json, finished_at)
      VALUES ('outbox.worker', $1, $2::jsonb, now())`,
-    [jobStatus, JSON.stringify({ claimed: claimed.length, processed, retried, deadLettered })]
+    [
+      jobStatus,
+      JSON.stringify({
+        claimed: claimedTotal,
+        processed,
+        retried,
+        deadLettered,
+        remainingDueCount,
+        durationMs,
+        stoppedEarly,
+        stopReason,
+      }),
+    ]
   );
 
-  return { claimed: claimed.length, processed, retried, deadLettered };
+  return {
+    claimed: claimedTotal,
+    processed,
+    retried,
+    deadLettered,
+    remainingDueCount,
+    durationMs,
+    stoppedEarly,
+    stopReason,
+  };
 }
 
 export async function getOperationsHealthSummary(actor: AuthenticatedActor) {
@@ -1717,7 +1834,14 @@ export async function requeueOutboxEvents(params: {
   });
 
   const batchResult =
-    params.processNow !== false ? await processDueOutboxBatch(25, params.actor.schoolId) : null;
+    params.processNow !== false
+      ? await processDueOutboxBatch({
+          batchSize: 25,
+          maxTotalRecords: 100,
+          maxDurationMs: 8500,
+          schoolId: params.actor.schoolId,
+        })
+      : null;
 
   return { requeuedCount: requeued, batchResult };
 }
