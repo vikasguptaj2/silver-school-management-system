@@ -9,17 +9,36 @@ import { Input } from '../../../components/ui/Input';
 import { Select } from '../../../components/ui/Select';
 import { Modal } from '../../../components/ui/Modal';
 import { api } from '../../../lib/api';
+import { uploadSignedMediaFile } from '../../../lib/media-upload';
+import { formatDate } from '../../../lib/utils';
 import { useAcademicSession } from '../../../hooks/useAcademicSession';
-import { AcademicContextHeader } from '../../../components/academic/AcademicContextHeader';
-import { Calendar, BookOpen, Plus, CheckCircle, AlertCircle, Megaphone, ClipboardCheck } from 'lucide-react';
+import { Calendar, BookOpen, Plus, CheckCircle, AlertCircle, Megaphone, ClipboardCheck, Paperclip, Download } from 'lucide-react';
 
 interface TeacherAllocationItem {
   id: string;
   academicSessionId: string;
+  classOfferingId?: string;
   sectionId: string;
   subjectId: string | null;
+  assignmentType?: string;
   class?: { name?: string };
   subject?: { name?: string };
+}
+
+interface SubjectOptionItem {
+  id: string;
+  name: string;
+  code: string;
+}
+
+interface SectionNoticeItem {
+  id: string;
+  title: string;
+  content: string;
+  category: string;
+  targetAudience: string;
+  publishDate: string;
+  sectionId?: string | null;
 }
 
 interface SlotItem {
@@ -44,12 +63,16 @@ const DAY_NAMES: Record<number, string> = {
 };
 
 export default function TeacherAcademicsOpsPage() {
-  const { selectedSessionId, selectedSession, isReadOnlySession, ensureSessionsLoaded } = useAcademicSession();
+  const { sessions, selectedSessionId, selectedSession, isReadOnlySession, isLoadingSessions, ensureSessionsLoaded } = useAcademicSession();
   const [allAllocations, setAllAllocations] = useState<TeacherAllocationItem[]>([]);
+  const [schoolSubjects, setSchoolSubjects] = useState<SubjectOptionItem[]>([]);
   const [slots, setSlots] = useState<SlotItem[]>([]);
   const [homework, setHomework] = useState<Record<string, unknown>[]>([]);
+  const [sectionNotices, setSectionNotices] = useState<SectionNoticeItem[]>([]);
+  const [hwAttachmentFile, setHwAttachmentFile] = useState<File | null>(null);
   const [hwForm, setHwForm] = useState(() => ({
     allocIndex: 0,
+    subjectId: '',
     title: '',
     instructions: '',
     dueDate: new Date(Date.now() + 3 * 86400_000).toISOString().slice(0, 10),
@@ -111,11 +134,31 @@ export default function TeacherAcademicsOpsPage() {
   const allocations = selectedSessionId
     ? allAllocations.filter((a) => a.academicSessionId === selectedSessionId)
     : allAllocations;
+  const safeHwAllocIndex = hwForm.allocIndex < allocations.length ? hwForm.allocIndex : 0;
+  const safeNoticeAllocIndex = noticeForm.allocIndex < allocations.length ? noticeForm.allocIndex : 0;
+  const selectedHwAlloc = allocations[safeHwAllocIndex] || allocations[0] || null;
+  const isClassTeacherWithoutSubject = Boolean(selectedHwAlloc && !selectedHwAlloc.subjectId);
+  const resolvedHwSubjectId =
+    selectedHwAlloc?.subjectId ||
+    (schoolSubjects.some((s) => s.id === hwForm.subjectId) ? hwForm.subjectId : schoolSubjects[0]?.id) ||
+    '';
   const isReadOnly = isReadOnlySession || (selectedSession ? selectedSession.status !== 'active' : false);
+
+  const handleOpenMediaAsset = async (assetId: string) => {
+    setError(null);
+    try {
+      const res = await api.media.getAccessUrl(assetId, { download: false });
+      if (res.data?.url) {
+        window.open(res.data.url, '_blank', 'noreferrer');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to open homework attachment.');
+    }
+  };
 
   const handlePublishSectionNotice = async (e: React.FormEvent) => {
     e.preventDefault();
-    const alloc = allocations[noticeForm.allocIndex] || allocations[0];
+    const alloc = allocations[safeNoticeAllocIndex] || allocations[0];
     if (!alloc || isReadOnly) {
       setError('Select an assigned class section in an active academic session to publish a notice.');
       return;
@@ -136,6 +179,7 @@ export default function TeacherAcademicsOpsPage() {
       });
       setNoticeForm((prev) => ({ ...prev, title: '', content: '', isImportant: false }));
       setMessage('Class-section circular published to students & verified guardians!');
+      await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to publish section circular.');
     } finally {
@@ -150,14 +194,22 @@ export default function TeacherAcademicsOpsPage() {
   const loadData = async () => {
     setIsLoading(true);
     try {
-      const [meRes, ttRes, hwRes] = await Promise.all([
+      const [meRes, ttRes, hwRes, subRes, noticeRes] = await Promise.all([
         api.auth.me(),
         api.timetable.get({ academicSessionId: selectedSessionId || undefined }),
         api.homework.list({ academicSessionId: selectedSessionId || undefined }),
+        api.classes.getSubjects().catch(() => ({ data: [] })),
+        api.notices.list().catch(() => ({ data: [] })),
       ]);
       setAllAllocations((meRes.data?.profile?.allocations || []) as TeacherAllocationItem[]);
       setSlots((ttRes.data?.slots || []) as SlotItem[]);
       setHomework((hwRes.data || []) as Record<string, unknown>[]);
+      if (Array.isArray(subRes.data)) setSchoolSubjects(subRes.data as SubjectOptionItem[]);
+      if (Array.isArray(noticeRes.data)) {
+        setSectionNotices(
+          (noticeRes.data as SectionNoticeItem[]).filter((n) => n.targetAudience === 'class_section')
+        );
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load teaching schedule.');
     } finally {
@@ -166,19 +218,30 @@ export default function TeacherAcademicsOpsPage() {
   };
 
   useEffect(() => {
+    if (isLoadingSessions || (!selectedSessionId && sessions.length > 0)) return;
     let cancelled = false;
     async function runInitialLoad() {
       setIsLoading(true);
       try {
-        const [meRes, ttRes, hwRes] = await Promise.all([
+        const [meRes, ttRes, hwRes, subRes, noticeRes] = await Promise.all([
           api.auth.me(),
           api.timetable.get({ academicSessionId: selectedSessionId || undefined }),
           api.homework.list({ academicSessionId: selectedSessionId || undefined }),
+          api.classes.getSubjects().catch(() => ({ data: [] })),
+          api.notices.list().catch(() => ({ data: [] })),
         ]);
         if (cancelled) return;
         setAllAllocations((meRes.data?.profile?.allocations || []) as TeacherAllocationItem[]);
         setSlots((ttRes.data?.slots || []) as SlotItem[]);
         setHomework((hwRes.data || []) as Record<string, unknown>[]);
+        if (Array.isArray(subRes.data)) setSchoolSubjects(subRes.data as SubjectOptionItem[]);
+        if (Array.isArray(noticeRes.data)) {
+          setSectionNotices(
+            (noticeRes.data as SectionNoticeItem[]).filter((n) => n.targetAudience === 'class_section')
+          );
+        }
+        setHwForm((prev) => ({ ...prev, allocIndex: 0 }));
+        setNoticeForm((prev) => ({ ...prev, allocIndex: 0 }));
       } catch (err) {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : 'Unable to load teaching schedule.');
@@ -191,29 +254,43 @@ export default function TeacherAcademicsOpsPage() {
     return () => {
       cancelled = true;
     };
-  }, [selectedSessionId]);
+  }, [selectedSessionId, isLoadingSessions, sessions.length]);
 
   const handleAssignHomework = async (e: React.FormEvent) => {
     e.preventDefault();
-    const alloc = allocations[hwForm.allocIndex] || allocations[0];
-    if (!alloc || !alloc.subjectId || isReadOnly) {
-      setError('Select an allocation with an assigned subject in an active session.');
+    const alloc = selectedHwAlloc;
+    if (!alloc || !resolvedHwSubjectId || isReadOnly) {
+      setError('Select an assigned section and subject in an active session.');
+      return;
+    }
+    if (hwAttachmentFile && hwAttachmentFile.size > 5 * 1024 * 1024) {
+      setError('Homework attachment exceeds the 5 MB limit.');
       return;
     }
     setIsSaving(true);
     setError(null);
     setMessage(null);
     try {
+      let attachmentAssetId: string | null = null;
+      if (hwAttachmentFile) {
+        const uploaded = await uploadSignedMediaFile(hwAttachmentFile, {
+          purpose: 'homework_attachment',
+          academicSessionId: alloc.academicSessionId,
+        });
+        attachmentAssetId = uploaded.assetId;
+      }
       await api.homework.create({
         academicSessionId: alloc.academicSessionId,
         sectionId: alloc.sectionId,
-        subjectId: alloc.subjectId,
+        subjectId: resolvedHwSubjectId,
         title: hwForm.title.trim(),
         instructions: hwForm.instructions.trim(),
         dueDate: hwForm.dueDate,
+        attachmentAssetId,
         status: 'published',
       });
       setHwForm((prev) => ({ ...prev, title: '', instructions: '' }));
+      setHwAttachmentFile(null);
       setMessage('Homework published to assigned section students cleanly!');
       await loadData();
     } catch (err) {
@@ -229,7 +306,6 @@ export default function TeacherAcademicsOpsPage() {
       title="My Timetable & Homework Desk"
       subtitle={`Scheduled Periods & Scoped Section Assignments — ${selectedSession?.name || 'Academic Session'}`}
     >
-      <AcademicContextHeader />
       {message && (
         <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center gap-2">
           <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
@@ -277,13 +353,24 @@ export default function TeacherAcademicsOpsPage() {
           <form onSubmit={handleAssignHomework} className="space-y-3 p-4 rounded-xl bg-indigo-50/50 border border-indigo-100">
             <Select
               label="Assigned Class & Subject"
-              value={String(hwForm.allocIndex)}
+              value={String(safeHwAllocIndex)}
               onChange={(e) => setHwForm({ ...hwForm, allocIndex: Number(e.target.value) })}
               options={allocations.map((a, idx) => ({
                 value: String(idx),
-                label: `${a.class?.name || 'Class'} — ${a.subject?.name || 'Subject Required'}`,
+                label: `${a.class?.name || 'Class'} — ${a.subject?.name || 'Class Teacher'}`,
               }))}
             />
+            {isClassTeacherWithoutSubject && schoolSubjects.length > 0 && (
+              <Select
+                label="Subject for This Homework"
+                value={resolvedHwSubjectId}
+                onChange={(e) => setHwForm({ ...hwForm, subjectId: e.target.value })}
+                options={schoolSubjects.map((s) => ({
+                  value: s.id,
+                  label: `${s.name} (${s.code})`,
+                }))}
+              />
+            )}
             <Input
               label="Assignment Title"
               required
@@ -305,8 +392,18 @@ export default function TeacherAcademicsOpsPage() {
               value={hwForm.dueDate}
               onChange={(e) => setHwForm({ ...hwForm, dueDate: e.target.value })}
             />
-            <div className="flex justify-end">
-              <Button type="submit" size="sm" disabled={isReadOnly || allocations.length === 0} isLoading={isSaving} className="gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-200 bg-white text-indigo-700 font-semibold cursor-pointer hover:bg-indigo-50">
+                <Paperclip className="w-3.5 h-3.5" />
+                <span>{hwAttachmentFile ? hwAttachmentFile.name : 'Attach Worksheet / PDF (Optional)'}</span>
+                <input
+                  type="file"
+                  accept=".pdf,image/*"
+                  className="sr-only"
+                  onChange={(e) => setHwAttachmentFile(e.target.files?.[0] || null)}
+                />
+              </label>
+              <Button type="submit" size="sm" disabled={isReadOnly || allocations.length === 0 || !resolvedHwSubjectId} isLoading={isSaving} className="gap-1.5">
                 <Plus className="w-3.5 h-3.5" /> {isReadOnly ? 'Read-Only Session' : 'Publish Homework'}
               </Button>
             </div>
@@ -315,11 +412,23 @@ export default function TeacherAcademicsOpsPage() {
           <div className="space-y-2 max-h-64 overflow-y-auto">
             {homework.map((hw) => (
               <div key={String(hw.id)} className="p-3 rounded-xl border border-slate-200 flex items-center justify-between gap-2">
-                <div>
-                  <strong className="text-slate-900">{String(hw.title)}</strong>
-                  <p className="text-[11px] text-slate-500">{String(hw.className || '')} Sec {String(hw.sectionName || '')} • Due {String(hw.dueDate || '')}</p>
+                <div className="min-w-0">
+                  <strong className="text-slate-900 block truncate">{String(hw.title)}</strong>
+                  <p className="text-[11px] text-slate-500">
+                    {String(hw.className || '')} Sec {String(hw.sectionName || '')} • {String(hw.subjectName || '')} • Due {String(hw.dueDate || '')}
+                  </p>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {hw.attachmentAssetId ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void handleOpenMediaAsset(String(hw.attachmentAssetId))}
+                      className="text-[11px] py-1 px-2 gap-1 cursor-pointer"
+                    >
+                      <Download className="w-3 h-3" /> File
+                    </Button>
+                  ) : null}
                   <Badge variant="success">{String(hw.status)}</Badge>
                   <Button
                     size="sm"
@@ -344,7 +453,7 @@ export default function TeacherAcademicsOpsPage() {
         <form onSubmit={handlePublishSectionNotice} className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <Select
             label="Target Assigned Class Section"
-            value={String(noticeForm.allocIndex)}
+            value={String(safeNoticeAllocIndex)}
             onChange={(e) => setNoticeForm({ ...noticeForm, allocIndex: Number(e.target.value) })}
             options={allocations.map((a, idx) => ({
               value: String(idx),
@@ -381,6 +490,25 @@ export default function TeacherAcademicsOpsPage() {
             </Button>
           </div>
         </form>
+
+        {sectionNotices.length > 0 && (
+          <div className="pt-3 border-t border-slate-100 space-y-2">
+            <h4 className="font-bold text-slate-700 text-[11px] uppercase tracking-wider">
+              Published Section Circulars ({sectionNotices.length})
+            </h4>
+            <div className="space-y-2 max-h-48 overflow-y-auto">
+              {sectionNotices.map((n) => (
+                <div key={n.id} className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <strong className="text-slate-900">{n.title}</strong>
+                    <span className="text-[11px] text-slate-500">{formatDate(n.publishDate)}</span>
+                  </div>
+                  <p className="text-slate-600 text-[11px] line-clamp-2">{n.content}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </Card>
 
       {/* Homework Submissions Review Modal */}
@@ -414,6 +542,18 @@ export default function TeacherAcademicsOpsPage() {
                   <p className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-slate-700">
                     {String(sub.submissionText || '')}
                   </p>
+                  {sub.attachmentAssetId ? (
+                    <div>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void handleOpenMediaAsset(String(sub.attachmentAssetId))}
+                        className="text-[11px] py-1 px-2.5 gap-1 cursor-pointer"
+                      >
+                        <Download className="w-3 h-3" /> View Student Attachment
+                      </Button>
+                    </div>
+                  ) : null}
                   <div className="flex gap-2">
                     <input
                       type="text"

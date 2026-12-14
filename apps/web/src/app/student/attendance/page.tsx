@@ -8,7 +8,7 @@ import { useAuth } from '../../../hooks/useAuth';
 import { useParentChild } from '../../../contexts/ParentChildContext';
 import { api } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
-import { CalendarCheck, Users, Layers } from 'lucide-react';
+import { CalendarCheck, Users, Layers, AlertCircle } from 'lucide-react';
 
 interface ChildItem {
   studentId: string;
@@ -47,30 +47,40 @@ export default function StudentAttendancePage() {
   const parentCtx = useParentChild();
   const [studentSelfId, setStudentSelfId] = useState<string>('');
   const [enrollments, setEnrollments] = useState<EnrollmentOption[]>([]);
+  const [historyLoadedFor, setHistoryLoadedFor] = useState<string>('');
   const [studentSessionId, setStudentSessionId] = useState<string>('');
   const [summary, setSummary] = useState<AttendanceSummaryData | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
   const children = parentCtx.children as ChildItem[];
-  const selectedStudentId = isParent ? parentCtx.selectedChildId : studentSelfId;
+  const selectedStudentId = isParent ? parentCtx.selectedChildId : (user?.studentId || studentSelfId);
   const selectedSessionId = isParent ? parentCtx.selectedSessionId : studentSessionId;
   const setSelectedSessionId = isParent ? parentCtx.setSelectedSessionId : setStudentSessionId;
   const canReadAcademics = isParent ? parentCtx.canReadAcademics : true;
 
   useEffect(() => {
     if (!user || isParent) return;
+    const sp = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+    const querySessionId = sp?.get('academicSessionId') || '';
+    if (user.studentId) {
+      const t = setTimeout(() => {
+        if (querySessionId) setStudentSessionId(querySessionId);
+      }, 0);
+      return () => clearTimeout(t);
+    }
     const controller = new AbortController();
     async function initIdentity() {
       try {
-        const sp = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-        const querySessionId = sp?.get('academicSessionId') || '';
         if (querySessionId) setStudentSessionId(querySessionId);
         const meRes = await api.auth.me(controller.signal);
         const stuId = meRes.data?.profile?.studentId || meRes.data?.user?.studentId || '';
         setStudentSelfId(stuId);
+        if (!stuId) setIsLoading(false);
       } catch (err) {
         if ((err as Error)?.name !== 'AbortError') {
-          console.error('Failed to resolve student attendance context', err);
+          setErrorMsg(err instanceof Error ? err.message : 'Unable to resolve student profile.');
+          setIsLoading(false);
         }
       }
     }
@@ -82,45 +92,79 @@ export default function StudentAttendancePage() {
     if (isParent && parentCtx.isLoadingChildren) return;
     if (!selectedStudentId || !canReadAcademics) {
       const t = setTimeout(() => {
+        setEnrollments([]);
+        setHistoryLoadedFor('');
         setSummary(null);
+        setErrorMsg(
+          isParent && !canReadAcademics
+            ? 'Attendance records are hidden under fees-only guardian access.'
+            : null
+        );
         setIsLoading(false);
       }, 0);
       return () => clearTimeout(t);
     }
+
     const controller = new AbortController();
-    async function loadSessionsAndAttendance() {
+    async function loadHistory() {
       setIsLoading(true);
+      setErrorMsg(null);
+      setSummary(null);
       try {
         const histRes = await api.students.getHistory(selectedStudentId, controller.signal);
+        if (controller.signal.aborted) return;
         const enrList = ((histRes.data as { enrollments?: EnrollmentOption[] })?.enrollments || []) as EnrollmentOption[];
         setEnrollments(enrList);
-        const effectiveSessionId =
-          (selectedSessionId && enrList.some((e) => e.academic_session_id === selectedSessionId)
-            ? selectedSessionId
-            : enrList.find((e) => e.status === 'active')?.academic_session_id ||
-              enrList[0]?.academic_session_id) || '';
-
-        if (!isParent && effectiveSessionId !== selectedSessionId) {
-          setStudentSessionId(effectiveSessionId);
+        if (!isParent) {
+          const sp = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+          const querySessionId = sp?.get('academicSessionId') || '';
+          const preferred =
+            (querySessionId && enrList.some((e) => e.academic_session_id === querySessionId)
+              ? querySessionId
+              : enrList.find((e) => e.status === 'active')?.academic_session_id ||
+                enrList[0]?.academic_session_id) || '';
+          setStudentSessionId((prev) =>
+            prev && enrList.some((e) => e.academic_session_id === prev) ? prev : preferred
+          );
         }
-
-        const res = await api.attendance.getSummary(
-          selectedStudentId,
-          effectiveSessionId || undefined,
-          controller.signal
-        );
-        if (res.data) setSummary(res.data);
+        setHistoryLoadedFor(selectedStudentId);
       } catch (err) {
         if ((err as Error)?.name !== 'AbortError') {
-          console.error('Failed to load student attendance', err);
+          setErrorMsg(err instanceof Error ? err.message : 'Unable to load enrollment history.');
+          setIsLoading(false);
+        }
+      }
+    }
+    void loadHistory();
+    return () => controller.abort();
+  }, [selectedStudentId, isParent, parentCtx.isLoadingChildren, canReadAcademics]);
+
+  useEffect(() => {
+    if (!selectedStudentId || !canReadAcademics || historyLoadedFor !== selectedStudentId) return;
+    const controller = new AbortController();
+    async function loadAttendance() {
+      setIsLoading(true);
+      setErrorMsg(null);
+      try {
+        const res = await api.attendance.getSummary(
+          selectedStudentId,
+          selectedSessionId || undefined,
+          controller.signal
+        );
+        if (!controller.signal.aborted) {
+          setSummary(res.data || null);
+        }
+      } catch (err) {
+        if ((err as Error)?.name !== 'AbortError') {
+          setErrorMsg(err instanceof Error ? err.message : 'Unable to load student attendance records.');
         }
       } finally {
         if (!controller.signal.aborted) setIsLoading(false);
       }
     }
-    void loadSessionsAndAttendance();
+    void loadAttendance();
     return () => controller.abort();
-  }, [selectedStudentId, selectedSessionId, isParent, parentCtx.isLoadingChildren, canReadAcademics]);
+  }, [selectedStudentId, selectedSessionId, historyLoadedFor, canReadAcademics]);
 
   return (
     <PortalLayout
@@ -128,6 +172,13 @@ export default function StudentAttendancePage() {
       title="Attendance Record"
       subtitle="Personal Day-wise Attendance Logs & Academic Session Summary"
     >
+      {errorMsg && (
+        <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+
       {(isParent && children.length > 0) || enrollments.length > 0 ? (
         <Card className="p-4 border-slate-200 flex flex-wrap items-center justify-between gap-4">
           {isParent && children.length > 0 && (
@@ -172,7 +223,11 @@ export default function StudentAttendancePage() {
         <Card className="p-4 bg-indigo-900 text-white text-center">
           <span className="text-xs text-indigo-200 font-semibold block uppercase">Percentage</span>
           <h3 className="text-3xl font-black text-white mt-1">
-            {isLoading ? '...' : (summary ? `${summary.percentage}%` : '0%')}
+            {isLoading
+              ? '...'
+              : summary?.percentage !== null && summary?.percentage !== undefined
+              ? `${summary.percentage}%`
+              : 'No Logs'}
           </h3>
         </Card>
 

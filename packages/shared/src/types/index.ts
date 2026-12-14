@@ -38,6 +38,7 @@ export interface ApiResponse<T = unknown> {
   };
 }
 
+/** @deprecated Legacy Fastify pagination shape; prefer ApiResponse<T[]> with pagination meta. */
 export interface PaginatedResponse<T = unknown> {
   success: boolean;
   data: T[];
@@ -49,7 +50,7 @@ export interface PaginatedResponse<T = unknown> {
   };
 }
 
-// User context stored in JWT and request guard
+/** @deprecated Legacy Fastify JWT payload; SMS 2.0 uses server AuthenticatedActor sessions. */
 export interface AuthUserPayload {
   userId: string;
   email: string;

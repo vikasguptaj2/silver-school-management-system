@@ -1,16 +1,51 @@
 import { NextRequest } from 'next/server';
-import { requireActor } from '@/server/auth/guards';
+import { ERROR_CODES } from '@sdicusasa/shared';
+import { hasAnyPermission, hasTeacherTaskScope, requireActor } from '@/server/auth/guards';
 import { camelizeRows, dbQuery } from '@/server/db/pool';
-import { getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
+import { DomainError, getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
 export async function GET(req: NextRequest, context: { params: Promise<{ id: string }> }) {
   const requestId = getRequestId(req);
   try {
     const actor = await requireActor(req, { verifyCsrf: false });
+    const canSchoolWide = hasAnyPermission(actor, ['students.read', 'academics.manage']);
+    const isScopedTeacher =
+      actor.activeRole === 'teacher' && Boolean(actor.teacherId) && hasTeacherTaskScope(actor, 'roster');
+    if (!canSchoolWide && !isScopedTeacher) {
+      throw new DomainError({
+        code: ERROR_CODES.ACCESS_DENIED,
+        message: 'You do not have permission to view class student rosters.',
+        httpStatus: 403,
+      });
+    }
+
     const { id } = await context.params;
     const sp = req.nextUrl.searchParams;
     const academicSessionId = sp.get('academicSessionId') || undefined;
     const offeringId = sp.get('offeringId') || sp.get('classOfferingId') || undefined;
+
+    if (!canSchoolWide && isScopedTeacher && actor.teacherId) {
+      const allocCheck = await dbQuery<{ id: string }>(
+        `SELECT ta.id
+         FROM public.teacher_allocations ta
+         JOIN public.class_offerings co ON co.id = ta.class_offering_id AND co.school_id = ta.school_id
+         JOIN public.academic_sessions sess ON sess.id = ta.academic_session_id AND sess.school_id = ta.school_id
+         WHERE ta.school_id = $1
+           AND ta.teacher_id = $2
+           AND ta.status = 'active'
+           AND (co.class_id = $3 OR co.id = $3)
+           AND ${academicSessionId ? 'ta.academic_session_id = $4' : 'sess.is_default = true'}
+         LIMIT 1`,
+        academicSessionId ? [actor.schoolId, actor.teacherId, id, academicSessionId] : [actor.schoolId, actor.teacherId, id]
+      );
+      if (allocCheck.rowCount === 0) {
+        throw new DomainError({
+          code: ERROR_CODES.ACCESS_DENIED,
+          message: 'You are not assigned to any section of this class for the selected academic session.',
+          httpStatus: 403,
+        });
+      }
+    }
 
     const conditions = [
       'se.school_id = $1',
@@ -21,6 +56,17 @@ export async function GET(req: NextRequest, context: { params: Promise<{ id: str
     if (offeringId) {
       conditions.push(`se.class_offering_id = $${params.length + 1}`);
       params.push(offeringId);
+    }
+    if (!canSchoolWide && isScopedTeacher && actor.teacherId) {
+      conditions.push(`EXISTS (
+        SELECT 1 FROM public.teacher_allocations ta
+        WHERE ta.school_id = se.school_id
+          AND ta.teacher_id = $${params.length + 1}
+          AND ta.academic_session_id = se.academic_session_id
+          AND ta.section_id = se.section_id
+          AND ta.status = 'active'
+      )`);
+      params.push(actor.teacherId);
     }
 
     const res = await dbQuery(

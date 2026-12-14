@@ -152,11 +152,17 @@ export async function submitSubjectMarks(params: {
       throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Exam subject not found.', httpStatus: 404 });
     }
 
-    // Fixes BUG-006 / SEC-F06: Lock mutations once published or session archived
-    if (es.is_published || es.exam_status === 'archived' || es.session_status === 'archived') {
+    // Fixes BUG-006 / SEC-F06: Lock mutations once reviewed, published, or session archived
+    if (
+      es.is_published ||
+      es.exam_status === 'reviewed' ||
+      es.exam_status === 'published' ||
+      es.exam_status === 'archived' ||
+      es.session_status === 'archived'
+    ) {
       throw new DomainError({
         code: ERROR_CODES.SESSION_LOCKED,
-        message: 'Marks cannot be altered after exam results are published or the academic session is archived.',
+        message: 'Marks cannot be altered once exam submissions are reviewed, published, or archived.',
         httpStatus: 409,
       });
     }
@@ -405,6 +411,7 @@ function buildReportCardSnapshot(params: {
   sectionName: string;
   subjects: {
     subject_name: string;
+    subject_code?: string | null;
     max_marks: number;
     pass_marks: number;
     marks_obtained: string | null;
@@ -448,6 +455,7 @@ function buildReportCardSnapshot(params: {
     resultStatus,
     subjects: params.subjects.map((s) => ({
       subject: s.subject_name,
+      code: s.subject_code || '--',
       maxMarks: s.max_marks,
       passMarks: s.pass_marks,
       obtained: s.marks_obtained !== null ? Number(s.marks_obtained) : null,
@@ -582,6 +590,7 @@ export async function publishExamResults(params: {
       class_name: string;
       section_name: string;
       subject_name: string;
+      subject_code: string | null;
       max_marks: number;
       pass_marks: number;
       marks_obtained: string | null;
@@ -594,6 +603,7 @@ export async function publishExamResults(params: {
               c.name AS class_name,
               sec.name AS section_name,
               sub.name AS subject_name,
+              sub.code AS subject_code,
               es.max_marks, es.pass_marks,
               sm.marks_obtained::text, sm.assessment_status, sm.grade
        FROM public.student_marks sm
@@ -837,6 +847,7 @@ export async function getExamSubjectMarksRoster(params: {
     id: string;
     exam_id: string;
     exam_name: string;
+    exam_status: string;
     is_published: boolean;
     academic_session_id: string;
     class_offering_id: string;
@@ -846,7 +857,7 @@ export async function getExamSubjectMarksRoster(params: {
     max_marks: number;
     pass_marks: number;
   }>(
-    `SELECT es.id, es.exam_id, e.name AS exam_name, e.is_published, e.academic_session_id,
+    `SELECT es.id, es.exam_id, e.name AS exam_name, e.status AS exam_status, e.is_published, e.academic_session_id,
             es.class_offering_id, c.name AS class_name, es.subject_id, sub.name AS subject_name,
             es.max_marks, es.pass_marks
      FROM public.exam_subjects es
@@ -864,9 +875,9 @@ export async function getExamSubjectMarksRoster(params: {
     throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Exam subject not found.', httpStatus: 404 });
   }
 
-  const values: unknown[] = [params.actor.schoolId, es.academic_session_id, es.class_offering_id, es.id];
+  const values: unknown[] = [params.actor.schoolId, es.academic_session_id, es.class_offering_id, es.id, es.subject_id];
   let teacherSectionFilter = '';
-  let idx = 5;
+  let idx = 6;
 
   if (params.sectionId) {
     teacherSectionFilter += ` AND se.section_id = $${idx++}`;
@@ -896,11 +907,26 @@ export async function getExamSubjectMarksRoster(params: {
      FROM public.student_enrollments se
      JOIN public.students st ON st.id = se.student_id
      JOIN public.sections sec ON sec.id = se.section_id
+     JOIN public.subjects sub ON sub.id = $5 AND sub.school_id = se.school_id
+     LEFT JOIN public.class_subjects cs
+       ON cs.school_id = se.school_id
+      AND cs.class_offering_id = se.class_offering_id
+      AND cs.subject_id = $5
      LEFT JOIN public.student_marks sm ON sm.exam_subject_id = $4 AND sm.enrollment_id = se.id AND sm.school_id = se.school_id
      WHERE se.school_id = $1
        AND se.academic_session_id = $2
        AND se.class_offering_id = $3
        AND se.status IN ('active', 'prepared', 'completed', 'retained', 'graduated')
+       AND (
+         COALESCE(cs.is_mandatory, NOT sub.is_optional) = true
+         OR EXISTS (
+           SELECT 1 FROM public.student_subjects ss
+           WHERE ss.school_id = se.school_id
+             AND ss.enrollment_id = se.id
+             AND ss.subject_id = $5
+         )
+         OR sm.id IS NOT NULL
+       )
        ${teacherSectionFilter}
      ORDER BY sec.name ASC, se.roll_number ASC NULLS LAST, st.first_name ASC`,
     values

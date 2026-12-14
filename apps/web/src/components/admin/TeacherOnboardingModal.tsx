@@ -43,28 +43,29 @@ export interface PendingAssignmentRow {
 export const TEACHER_ROLE_PRESETS = {
   subject_teacher: {
     label: 'Subject Teacher',
-    description: 'View assigned students, mark attendance, publish homework, and enter examination marks.',
-    permissions: ['students.read', 'attendance.read', 'attendance.manage', 'academics.manage', 'exams.manage'],
+    description: 'Scoped Classroom Workspace strictly for assigned subjects & sections (roster, attendance, homework & marks).',
+    permissions: ['academics.teacher'],
   },
   class_teacher: {
     label: 'Class Teacher',
-    description: 'Full classroom responsibilities for assigned section: student roster, attendance, homework, marks & class notices.',
-    permissions: ['students.read', 'attendance.read', 'attendance.manage', 'academics.manage', 'exams.manage', 'content.manage'],
+    description: 'Scoped Classroom Workspace strictly for assigned section leadership (roster, attendance, homework, marks & class notices).',
+    permissions: ['academics.teacher'],
   },
   custom: {
     label: 'Custom Responsibilities',
-    description: 'Choose specific tasks the teacher is authorized to perform inside assigned sections.',
-    permissions: ['students.read', 'attendance.read'],
+    description: 'Choose specific scoped capabilities the teacher can use inside assigned sections.',
+    permissions: ['academics.teacher'],
   },
 } as const;
 
 const TEACHER_TASK_LABELS = [
-  { key: 'students.read', label: 'View assigned students' },
-  { key: 'attendance.read', label: 'View section attendance' },
-  { key: 'attendance.manage', label: 'Mark attendance' },
-  { key: 'academics.manage', label: 'Publish & review homework' },
-  { key: 'exams.manage', label: 'Enter examination marks' },
-  { key: 'content.manage', label: 'Publish class notices' },
+  { key: 'academics.teacher', label: 'Standard Scoped Classroom Workspace (All Assigned Section Tasks)' },
+  { key: 'students.read', label: 'View assigned students (read-only)' },
+  { key: 'attendance.read', label: 'View section attendance (read-only)' },
+  { key: 'attendance.manage', label: 'Mark attendance in assigned sections' },
+  { key: 'academics.manage', label: 'Publish & review homework in assigned sections' },
+  { key: 'exams.manage', label: 'Enter examination marks for assigned subjects' },
+  { key: 'content.manage', label: 'Publish class notices for assigned sections' },
 ];
 
 interface Props {

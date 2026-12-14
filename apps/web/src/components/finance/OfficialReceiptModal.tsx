@@ -59,6 +59,7 @@ export function OfficialReceiptModal({
       onClose={onClose}
       title={receipt ? `Official Fee Receipt — ${receipt.receiptNumber}` : 'Official Fee Receipt'}
       maxWidth="lg"
+      printable
     >
       {isLoading ? (
         <div className="py-12 text-center text-xs text-slate-400">Loading verified receipt...</div>
@@ -69,7 +70,7 @@ export function OfficialReceiptModal({
         </div>
       ) : !receipt ? null : (
         <div className="space-y-4 text-xs">
-          <div className="p-5 rounded-2xl border-2 border-slate-200 bg-white space-y-4 print:border-slate-800">
+          <div className="printable-card p-5 rounded-2xl border-2 border-slate-200 bg-white space-y-4 print:border-slate-800">
             <div className="text-center border-b border-slate-200 pb-3 space-y-0.5">
               <div className="flex items-center justify-center gap-1.5 text-indigo-700 font-bold text-[11px] uppercase">
                 <Receipt className="w-3.5 h-3.5" /> Official Fee Payment Receipt

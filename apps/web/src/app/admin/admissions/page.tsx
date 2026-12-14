@@ -14,6 +14,7 @@ import {
 } from '../../../components/admin/IssuedCredentialBanner';
 import { api, formatApiError } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
+import { useAcademicSession } from '../../../hooks/useAcademicSession';
 import { SCHOOL_CLASSES, type AdmissionStatus } from '@sdicusasa/shared';
 import {
   ClipboardList,
@@ -143,6 +144,7 @@ interface AdminAdmissionItem {
 }
 
 export default function AdminAdmissionsPage() {
+  const { selectedSessionId } = useAcademicSession();
   const [admissions, setAdmissions] = useState<AdminAdmissionItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -179,6 +181,7 @@ export default function AdminAdmissionsPage() {
     setIsLoading(true);
     try {
       const res = await api.admissions.list({
+        academicSessionId: selectedSessionId || undefined,
         search: search.trim() || undefined,
         status: statusFilter === 'all' ? undefined : statusFilter,
         classId: classFilter === 'all' ? undefined : classFilter,
@@ -190,7 +193,7 @@ export default function AdminAdmissionsPage() {
     } finally {
       setIsLoading(false);
     }
-  }, [search, statusFilter, classFilter]);
+  }, [selectedSessionId, search, statusFilter, classFilter]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -472,8 +475,10 @@ export default function AdminAdmissionsPage() {
             <option value="received">Received</option>
             <option value="under_review">Under Review</option>
             <option value="correction_requested">Correction Requested</option>
+            <option value="approved">Approved</option>
             <option value="enrolled">Enrolled</option>
             <option value="rejected">Rejected</option>
+            <option value="cancelled">Cancelled</option>
           </select>
 
           <select

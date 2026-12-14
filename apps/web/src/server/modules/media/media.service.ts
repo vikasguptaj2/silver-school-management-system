@@ -6,6 +6,7 @@ import {
   assertStudentDocumentAccess,
   assertTeacherSectionScope,
   hasPermission,
+  hasTeacherTaskScope,
   requireAnyPermission,
   requirePermission,
 } from '../../authorization';
@@ -424,7 +425,15 @@ export async function signUploadRequest(params: {
     } else if (params.purpose === 'student_photo' || params.purpose === 'student_document') {
       requirePermission(params.actor, 'students.manage');
     } else if (params.purpose === 'homework_attachment') {
-      if (params.actor.activeRole !== 'teacher') {
+      if (params.actor.activeRole === 'teacher') {
+        if (!hasTeacherTaskScope(params.actor, 'homework')) {
+          throw new DomainError({
+            code: ERROR_CODES.ACCESS_DENIED,
+            message: 'Teacher homework capability is required to attach files.',
+            httpStatus: 403,
+          });
+        }
+      } else {
         requirePermission(params.actor, 'academics.manage');
       }
     } else if (params.purpose === 'homework_submission') {
@@ -906,10 +915,11 @@ async function resolveAssetAuthorizationSubject(params: {
   // 3. Student permanent vault binding (student_documents)
   const vaultRes = await dbQuery<{
     student_id: string;
+    document_type: string;
     is_visible_to_student: boolean;
     is_visible_to_guardian: boolean;
   }>(
-    `SELECT student_id, is_visible_to_student, is_visible_to_guardian
+    `SELECT student_id, document_type, is_visible_to_student, is_visible_to_guardian
      FROM public.student_documents
      WHERE school_id = $1 AND media_asset_id = $2 AND status = 'active'
      LIMIT 1`,
@@ -919,6 +929,7 @@ async function resolveAssetAuthorizationSubject(params: {
     await assertStudentDocumentAccess(actor, vaultRes.rows[0].student_id, asset.purpose, {
       studentVisible: vaultRes.rows[0].is_visible_to_student,
       guardianVisible: vaultRes.rows[0].is_visible_to_guardian,
+      documentType: vaultRes.rows[0].document_type,
     });
     return actor.userId;
   }

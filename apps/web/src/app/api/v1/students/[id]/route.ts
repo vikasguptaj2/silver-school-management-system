@@ -19,6 +19,7 @@ const patchSchema = z.object({
   bloodGroup: z.string().trim().max(10).nullable().optional(),
   status: z.enum(['active', 'graduated', 'transferred', 'withdrawn', 'inactive']).optional(),
   identityStatus: z.enum(['active', 'graduated', 'transferred', 'withdrawn', 'inactive']).optional(),
+  academicSessionId: z.string().uuid().optional(),
   sectionId: z.string().uuid().optional(),
   rollNumber: z.string().trim().max(32).nullable().optional(),
 });
@@ -56,6 +57,7 @@ export async function PATCH(req: NextRequest, context: { params: Promise<{ id: s
       pincode: body.pincode,
       bloodGroup: body.bloodGroup,
       identityStatus: body.identityStatus ?? body.status,
+      academicSessionId: body.academicSessionId,
       sectionId: body.sectionId,
       rollNumber: body.rollNumber,
       requestId,

@@ -34,13 +34,37 @@ export function formatApiError(err: unknown, fallback = 'Operation failed. Pleas
 class ApiClient {
   private publicCache = new Map<string, { data: unknown; expiresAt: number }>();
   private publicInFlight = new Map<string, Promise<unknown>>();
+  private authRequestGeneration = 1;
+  private activeAuthControllers = new Set<AbortController>();
 
   constructor() {
     if (typeof window !== 'undefined') {
+      window.addEventListener('sms-auth-context-changed', () => {
+        this.advanceAuthRequestGeneration(true);
+      });
       window.addEventListener('site-config-updated', () => {
         this.invalidatePublicCache('/school-settings');
       });
     }
+  }
+
+  getAuthRequestGeneration(): number {
+    return this.authRequestGeneration;
+  }
+
+  advanceAuthRequestGeneration(abortInFlight = true): number {
+    this.authRequestGeneration += 1;
+    if (abortInFlight) {
+      for (const controller of Array.from(this.activeAuthControllers)) {
+        try {
+          controller.abort();
+        } catch {
+          // Ignore abort errors on settled controllers
+        }
+      }
+      this.activeAuthControllers.clear();
+    }
+    return this.authRequestGeneration;
   }
 
   private invalidatePublicCache(prefix?: string): void {
@@ -114,6 +138,31 @@ class ApiClient {
     endpoint: string,
     options: RequestInit & { idempotencyKey?: string } = {}
   ): Promise<T> {
+    const requestGen = this.authRequestGeneration;
+    const isAuthLifecycleEndpoint =
+      endpoint.startsWith('/auth/login') || endpoint.startsWith('/auth/logout');
+    const isPublicEndpoint =
+      endpoint.startsWith('/health') ||
+      endpoint.startsWith('/school-settings') ||
+      endpoint.startsWith('/notices/public');
+    const trackController = !isAuthLifecycleEndpoint && !isPublicEndpoint;
+
+    const requestController = new AbortController();
+    const callerSignal = options.signal;
+    const onCallerAbort = () => {
+      requestController.abort(callerSignal?.reason);
+    };
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        requestController.abort(callerSignal.reason);
+      } else {
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+    }
+    if (trackController) {
+      this.activeAuthControllers.add(requestController);
+    }
+
     const headers: Record<string, string> = {
       ...(options.body ? { 'Content-Type': 'application/json' } : {}),
       ...(options.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : {}),
@@ -124,12 +173,23 @@ class ApiClient {
       ? endpoint
       : `${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
 
-    const res = await fetch(url, {
-      ...options,
-      credentials: 'include',
-      cache: 'no-store',
-      headers,
-    });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        ...options,
+        signal: requestController.signal,
+        credentials: 'include',
+        cache: 'no-store',
+        headers,
+      });
+    } finally {
+      if (trackController) {
+        this.activeAuthControllers.delete(requestController);
+      }
+      if (callerSignal) {
+        callerSignal.removeEventListener('abort', onCallerAbort);
+      }
+    }
 
     const data = await res.json().catch(() => ({}));
 
@@ -138,7 +198,10 @@ class ApiClient {
         res.status === 401 &&
         typeof window !== 'undefined' &&
         !endpoint.includes('/auth/login') &&
-        !endpoint.includes('/auth/me')
+        !endpoint.includes('/auth/me') &&
+        !endpoint.includes('/auth/logout') &&
+        !requestController.signal.aborted &&
+        requestGen === this.authRequestGeneration
       ) {
         window.dispatchEvent(new Event('auth-session-expired'));
       }
@@ -452,10 +515,23 @@ class ApiClient {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    list: (params?: { status?: string; classId?: string; search?: string; page?: number; limit?: number }, signal?: AbortSignal) => {
+    list: (
+      params?: {
+        status?: string;
+        classId?: string;
+        applyingForClass?: string;
+        academicSessionId?: string;
+        search?: string;
+        page?: number;
+        limit?: number;
+      },
+      signal?: AbortSignal
+    ) => {
       const qs = new URLSearchParams();
       if (params?.status) qs.set('status', params.status);
       if (params?.classId) qs.set('classId', params.classId);
+      if (params?.applyingForClass) qs.set('applyingForClass', params.applyingForClass);
+      if (params?.academicSessionId) qs.set('academicSessionId', params.academicSessionId);
       if (params?.search) qs.set('search', params.search);
       if (params?.page) qs.set('page', String(params.page));
       if (params?.limit) qs.set('limit', String(params.limit));
@@ -605,10 +681,11 @@ class ApiClient {
 
   guardians = {
     myChildren: (signal?: AbortSignal) => this.request<ApiResponse<any[]>>('/guardians', { signal }),
-    listAdmin: (params?: { search?: string; status?: string }, signal?: AbortSignal) => {
+    listAdmin: (params?: { search?: string; status?: string; academicSessionId?: string }, signal?: AbortSignal) => {
       const qs = new URLSearchParams();
       if (params?.search) qs.set('search', params.search);
       if (params?.status) qs.set('status', params.status);
+      if (params?.academicSessionId) qs.set('academicSessionId', params.academicSessionId);
       const q = qs.toString();
       return this.request<ApiResponse<any[]>>(`/guardians${q ? `?${q}` : ''}`, { signal });
     },

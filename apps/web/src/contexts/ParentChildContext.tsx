@@ -119,43 +119,64 @@ interface ParentChildContextValue {
 const ParentChildContext = createContext<ParentChildContextValue | undefined>(undefined);
 
 export function ParentChildProvider({ children: reactChildren }: { children: React.ReactNode }) {
-  const { user, isAuthenticated } = useAuth();
+  const { user, isAuthenticated, contextGeneration } = useAuth();
   const isParentUser =
     Boolean(isAuthenticated) &&
     (user?.activeRole === 'guardian' ||
       user?.activeRole === 'parent' ||
       user?.role === 'parent');
+  const currentIdentityKey =
+    isParentUser && user?.userId
+      ? `${user.userId}:${user.activeRole}:${contextGeneration}`
+      : '';
 
   const [linkedChildren, setLinkedChildren] = useState<LinkedChildSummary[]>([]);
   const [isLoadingChildren, setIsLoadingChildren] = useState(false);
+  const [loadedIdentityKey, setLoadedIdentityKey] = useState('');
   const [childrenError, setChildrenError] = useState<string | null>(null);
   const [selectedChildId, setSelectedChildIdState] = useState('');
   const [selectedSessionId, setSelectedSessionIdState] = useState('');
   const loadGenRef = useRef(0);
+  const activeControllerRef = useRef<AbortController | null>(null);
 
-  const syncBrowserUrlIfPortal = useCallback((studentId: string, sessionId: string) => {
-    if (typeof window === 'undefined' || !studentId) return;
-    const path = window.location.pathname;
-    if (path !== '/parent' && !path.startsWith('/student')) return;
-    try {
-      const url = new URL(window.location.href);
-      url.searchParams.set('studentId', studentId);
-      if (sessionId) {
-        url.searchParams.set('academicSessionId', sessionId);
-      } else {
-        url.searchParams.delete('academicSessionId');
+  const syncBrowserUrlIfPortal = useCallback(
+    (studentId: string, sessionId: string, historyMode: 'replace' | 'push' = 'replace') => {
+      if (typeof window === 'undefined' || !studentId) return;
+      const path = window.location.pathname;
+      if (path !== '/parent' && !path.startsWith('/student')) return;
+      try {
+        const url = new URL(window.location.href);
+        const nextUrl = (() => {
+          url.searchParams.set('studentId', studentId);
+          if (sessionId) {
+            url.searchParams.set('academicSessionId', sessionId);
+          } else {
+            url.searchParams.delete('academicSessionId');
+          }
+          return url.toString();
+        })();
+        if (nextUrl === window.location.href) return;
+        if (historyMode === 'push') {
+          window.history.pushState(window.history.state, '', nextUrl);
+        } else {
+          window.history.replaceState(window.history.state, '', nextUrl);
+        }
+      } catch {
+        // Ignore history API failures
       }
-      window.history.replaceState(window.history.state, '', url.toString());
-    } catch {
-      // Ignore history API failures
-    }
-  }, []);
+    },
+    []
+  );
 
   const loadChildren = useCallback(async (signal?: AbortSignal) => {
-    if (!isParentUser) {
+    if (!isParentUser || !currentIdentityKey) {
+      loadGenRef.current += 1;
+      activeControllerRef.current?.abort();
+      activeControllerRef.current = null;
       setLinkedChildren([]);
       setSelectedChildIdState('');
       setSelectedSessionIdState('');
+      setLoadedIdentityKey('');
       setChildrenError(null);
       setIsLoadingChildren(false);
       return;
@@ -173,6 +194,7 @@ export function ParentChildProvider({ children: reactChildren }: { children: Rea
         setSelectedChildIdState('');
         setSelectedSessionIdState('');
         writeStoredSelection('', '');
+        setLoadedIdentityKey(currentIdentityKey);
         return;
       }
 
@@ -197,24 +219,31 @@ export function ParentChildProvider({ children: reactChildren }: { children: Rea
       setSelectedChildIdState(chosenChild.studentId);
       setSelectedSessionIdState(resolvedSessionId);
       writeStoredSelection(chosenChild.studentId, resolvedSessionId);
+      syncBrowserUrlIfPortal(chosenChild.studentId, resolvedSessionId, 'replace');
+      setLoadedIdentityKey(currentIdentityKey);
     } catch (err: unknown) {
       if (signal?.aborted || (err as Error)?.name === 'AbortError' || gen !== loadGenRef.current) return;
       setChildrenError(err instanceof Error ? err.message : 'Unable to load linked child accounts.');
+      setLoadedIdentityKey(currentIdentityKey);
     } finally {
       if (!signal?.aborted && gen === loadGenRef.current) {
         setIsLoadingChildren(false);
       }
     }
-  }, [isParentUser]);
+  }, [isParentUser, currentIdentityKey, syncBrowserUrlIfPortal]);
 
   useEffect(() => {
     const controller = new AbortController();
+    activeControllerRef.current = controller;
     const timer = setTimeout(() => {
       void loadChildren(controller.signal);
     }, 0);
     return () => {
       clearTimeout(timer);
       controller.abort();
+      if (activeControllerRef.current === controller) {
+        activeControllerRef.current = null;
+      }
     };
   }, [loadChildren]);
 
@@ -222,10 +251,16 @@ export function ParentChildProvider({ children: reactChildren }: { children: Rea
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handleAuthChange = () => {
+      loadGenRef.current += 1;
+      activeControllerRef.current?.abort();
+      activeControllerRef.current = null;
       writeStoredSelection('', '');
       setLinkedChildren([]);
       setSelectedChildIdState('');
       setSelectedSessionIdState('');
+      setLoadedIdentityKey('');
+      setChildrenError(null);
+      setIsLoadingChildren(false);
     };
     window.addEventListener(AUTH_CONTEXT_CHANGED_EVENT, handleAuthChange);
     return () => window.removeEventListener(AUTH_CONTEXT_CHANGED_EVENT, handleAuthChange);
@@ -252,29 +287,34 @@ export function ParentChildProvider({ children: reactChildren }: { children: Rea
 
   const setSelectedChildId = useCallback(
     (studentId: string) => {
-      const match = linkedChildren.find((c) => c.studentId === studentId) || null;
+      const match = linkedChildren.find((c) => c.studentId === studentId);
+      if (!match) return;
       const nextSessionId = pickDefaultSessionForChild(match);
-      setSelectedChildIdState(studentId);
+      setSelectedChildIdState(match.studentId);
       setSelectedSessionIdState(nextSessionId);
-      writeStoredSelection(studentId, nextSessionId);
-      syncBrowserUrlIfPortal(studentId, nextSessionId);
+      writeStoredSelection(match.studentId, nextSessionId);
+      syncBrowserUrlIfPortal(match.studentId, nextSessionId, 'push');
     },
     [linkedChildren, syncBrowserUrlIfPortal]
   );
 
   const setSelectedSessionId = useCallback(
     (sessionId: string) => {
+      const activeChildObj = linkedChildren.find((c) => c.studentId === selectedChildId) || null;
+      if (!activeChildObj) return;
+      const validEnrollmentSession = getEnrollmentsForChild(activeChildObj).some(
+        (e) => e.academicSessionId === sessionId
+      );
+      if (!validEnrollmentSession) return;
       setSelectedSessionIdState(sessionId);
-      if (selectedChildId) {
-        writeStoredSelection(selectedChildId, sessionId);
-        syncBrowserUrlIfPortal(selectedChildId, sessionId);
-      }
+      writeStoredSelection(activeChildObj.studentId, sessionId);
+      syncBrowserUrlIfPortal(activeChildObj.studentId, sessionId, 'push');
     },
-    [selectedChildId, syncBrowserUrlIfPortal]
+    [linkedChildren, selectedChildId, syncBrowserUrlIfPortal]
   );
 
   const selectedChild = useMemo(
-    () => linkedChildren.find((c) => c.studentId === selectedChildId) || linkedChildren[0] || null,
+    () => (selectedChildId ? linkedChildren.find((c) => c.studentId === selectedChildId) || linkedChildren[0] || null : linkedChildren[0] || null),
     [linkedChildren, selectedChildId]
   );
 
@@ -286,8 +326,8 @@ export function ParentChildProvider({ children: reactChildren }: { children: Rea
   );
 
   const activeScope = selectedChild?.accessScope || 'full';
-  const canReadAcademics = activeScope === 'full' || activeScope === 'academics_only';
-  const canReadFees = activeScope === 'full' || activeScope === 'fees_only';
+  const canReadAcademics = Boolean(selectedChild) && (activeScope === 'full' || activeScope === 'academics_only');
+  const canReadFees = Boolean(selectedChild) && (activeScope === 'full' || activeScope === 'fees_only');
 
   const childContextQuery = selectedChildId
     ? `?studentId=${encodeURIComponent(selectedChildId)}${
@@ -299,12 +339,15 @@ export function ParentChildProvider({ children: reactChildren }: { children: Rea
     await loadChildren();
   }, [loadChildren]);
 
+  const effectiveIsLoadingChildren =
+    isLoadingChildren || Boolean(currentIdentityKey && loadedIdentityKey !== currentIdentityKey);
+
   return (
     <ParentChildContext.Provider
       value={{
         isParentUser,
         children: linkedChildren,
-        isLoadingChildren,
+        isLoadingChildren: effectiveIsLoadingChildren,
         childrenError,
         selectedChildId,
         selectedChild,

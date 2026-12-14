@@ -1233,7 +1233,15 @@ export async function resubmitAdmissionDocuments(params: {
 
 export async function listAdmissions(
   actor: AuthenticatedActor,
-  filters: { status?: string; search?: string; page?: number; limit?: number }
+  filters: {
+    status?: string;
+    classId?: string;
+    applyingForClass?: string;
+    academicSessionId?: string;
+    search?: string;
+    page?: number;
+    limit?: number;
+  }
 ) {
   requirePermission(actor, 'admissions.manage');
   const page = Math.max(1, filters.page ?? 1);
@@ -1244,9 +1252,21 @@ export async function listAdmissions(
   const values: unknown[] = [actor.schoolId];
   let idx = 2;
 
+  if (filters.academicSessionId) {
+    conditions.push(`a.academic_session_id = $${idx++}`);
+    values.push(filters.academicSessionId);
+  }
   if (filters.status) {
     conditions.push(`a.status = $${idx++}`);
     values.push(filters.status);
+  }
+  const classTerm = filters.applyingForClass?.trim() || filters.classId?.trim();
+  if (classTerm) {
+    conditions.push(
+      `(lower(a.applying_for_class) = lower($${idx}) OR a.class_offering_id::text = $${idx} OR EXISTS (SELECT 1 FROM public.class_offerings co2 WHERE co2.id = a.class_offering_id AND co2.class_id::text = $${idx}))`
+    );
+    values.push(classTerm);
+    idx++;
   }
   if (filters.search) {
     conditions.push(

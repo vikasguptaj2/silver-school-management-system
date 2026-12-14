@@ -65,9 +65,11 @@ function isPortalRoute(pathname: string | null | undefined): boolean {
 }
 
 function emitAuthContextChanged(reason: 'login' | 'logout' | 'role-switch' | 'expired') {
+  api.advanceAuthRequestGeneration(true);
   if (typeof window === 'undefined') return;
   try {
     window.sessionStorage.removeItem('sdic_selected_academic_session_id');
+    window.sessionStorage.removeItem('sdic_parent_child_context');
   } catch {
     // Ignore storage access errors
   }
@@ -284,6 +286,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const login = useCallback(
     async (credentials: LoginCredentials) => {
       try {
+        api.advanceAuthRequestGeneration(true);
+        verifyAbortRef.current?.abort();
+        verifyGenerationRef.current++;
+        inFlightVerifyRef.current = null;
         const res = await api.auth.login(credentials);
         if (res.success && res.data?.user) {
           const authUser = res.data.user as unknown as AuthUser;
@@ -318,6 +324,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const switchRole = useCallback(
     async (role: string) => {
       try {
+        api.advanceAuthRequestGeneration(true);
+        verifyAbortRef.current?.abort();
+        verifyGenerationRef.current++;
+        inFlightVerifyRef.current = null;
         const res = await api.auth.switchRole(role);
         if (res.success && res.data?.user) {
           const authUser = res.data.user as unknown as AuthUser;
@@ -349,6 +359,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(async (): Promise<{ success: boolean; error?: string }> => {
+    api.advanceAuthRequestGeneration(true);
     verifyAbortRef.current?.abort();
     verifyGenerationRef.current++;
     inFlightVerifyRef.current = null;

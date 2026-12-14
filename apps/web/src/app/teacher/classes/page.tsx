@@ -8,7 +8,6 @@ import { Button } from '../../../components/ui/Button';
 import { Badge } from '../../../components/ui/Badge';
 import { api } from '../../../lib/api';
 import { useAcademicSession } from '../../../hooks/useAcademicSession';
-import { AcademicContextHeader } from '../../../components/academic/AcademicContextHeader';
 import {
   BookOpen,
   CalendarCheck,
@@ -23,6 +22,7 @@ interface TeacherAllocation {
   id: string;
   academicSessionId?: string;
   sectionId?: string;
+  roomNumber?: string | null;
   classId: string;
   academicSession?: { id?: string; name?: string } | null;
   class?: { id?: string; name?: string; stream?: string } | null;
@@ -32,6 +32,7 @@ interface TeacherAllocation {
 export default function TeacherClassesPage() {
   const { selectedSessionId, selectedSession, ensureSessionsLoaded } = useAcademicSession();
   const [allAllocations, setAllAllocations] = useState<TeacherAllocation[]>([]);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
@@ -42,6 +43,7 @@ export default function TeacherClassesPage() {
     const controller = new AbortController();
     async function loadAllocations() {
       setIsLoading(true);
+      setErrorMsg(null);
       try {
         const meRes = await api.auth.me(controller.signal);
         if (!controller.signal.aborted && meRes.data?.profile?.allocations) {
@@ -49,7 +51,7 @@ export default function TeacherClassesPage() {
         }
       } catch (err) {
         if ((err as Error)?.name !== 'AbortError') {
-          console.error('Failed to load teacher class allocations', err);
+          setErrorMsg(err instanceof Error ? err.message : 'Unable to load teaching allocations.');
         }
       } finally {
         if (!controller.signal.aborted) setIsLoading(false);
@@ -69,7 +71,12 @@ export default function TeacherClassesPage() {
       title="My Classes & Subjects"
       subtitle={`Teaching Schedule & Allocations — ${selectedSession?.name || 'Academic Session'}`}
     >
-      <AcademicContextHeader />
+      {errorMsg && (
+        <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
       {isLoading ? (
         <div className="py-16 text-center text-slate-400">
           <div className="w-8 h-8 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>
@@ -113,7 +120,7 @@ export default function TeacherClassesPage() {
                 <div className="space-y-2 text-xs text-slate-600 pt-2 border-t border-slate-100">
                   <p className="flex items-center gap-2">
                     <MapPin className="w-4 h-4 text-slate-400 shrink-0" />
-                    <span>Location: Main Academic Wing</span>
+                    <span>Room: <strong className="font-mono text-slate-800">{alloc.roomNumber || 'Not assigned'}</strong></span>
                   </p>
                   <p className="flex items-center gap-2">
                     <Layers className="w-4 h-4 text-slate-400 shrink-0" />
@@ -127,19 +134,19 @@ export default function TeacherClassesPage() {
               </div>
 
               <div className="mt-6 pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-                <Link href="/teacher/students">
-                  <Button size="sm" variant="outline" className="text-xs gap-1.5">
+                <Link href={alloc.sectionId ? `/teacher/students?sectionId=${alloc.sectionId}` : '/teacher/students'}>
+                  <Button size="sm" variant="outline" className="text-xs gap-1.5 cursor-pointer">
                     <Users className="w-3.5 h-3.5" /> View Students
                   </Button>
                 </Link>
                 <div className="flex gap-2">
-                  <Link href="/teacher/attendance">
-                    <Button size="sm" variant="outline" className="text-xs gap-1.5">
+                  <Link href={alloc.sectionId ? `/teacher/attendance?sectionId=${alloc.sectionId}` : '/teacher/attendance'}>
+                    <Button size="sm" variant="outline" className="text-xs gap-1.5 cursor-pointer">
                       <CalendarCheck className="w-3.5 h-3.5 text-emerald-600" /> Attendance
                     </Button>
                   </Link>
-                  <Link href="/teacher/results">
-                    <Button size="sm" className="text-xs gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold">
+                  <Link href={alloc.subject?.id ? `/teacher/results?subjectId=${alloc.subject.id}` : '/teacher/results'}>
+                    <Button size="sm" className="text-xs gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold cursor-pointer">
                       <Award className="w-3.5 h-3.5" /> Marks Entry
                     </Button>
                   </Link>

@@ -120,6 +120,7 @@ export default function AdminStudentsPage() {
   });
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [importCsvText, setImportCsvText] = useState('');
+  const [importSectionId, setImportSectionId] = useState('');
   const [importPreview, setImportPreview] = useState<BulkImportPreview | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -497,16 +498,33 @@ export default function AdminStudentsPage() {
   };
 
   const handleRunBulkImport = async (dryRun: boolean) => {
-    const activeSess = sessions.find((s) => s.isCurrent || s.isDefault) || sessions[0];
-    const defaultSectionId = classes[0]?.sections?.[0]?.id;
+    const activeSess =
+      sessions.find((s) => s.id === selectedSessionId) ||
+      sessions.find((s) => s.isCurrent || s.isDefault) ||
+      sessions[0];
+    const defaultSectionId = importSectionId || classes[0]?.sections?.[0]?.id;
     if (!activeSess || !defaultSectionId) {
       alert('Select or configure an active session and class section first.');
       return;
     }
     const lines = importCsvText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length === 0) {
+      alert('Paste at least one CSV student row before importing.');
+      return;
+    }
     const rows = lines.map((line, i) => {
-      const [firstName = '', lastName = '', dob = '2014-01-01', gender = 'male', phone = '9000000000', rollNumber = ''] =
-        line.split(',').map((c) => c.trim());
+      const [
+        firstName = '',
+        lastName = '',
+        dob = '2014-01-01',
+        gender = 'male',
+        phone = '9000000000',
+        rollNumber = '',
+        addressLine1 = '',
+        city = '',
+        state = '',
+        pincode = '',
+      ] = line.split(',').map((c) => c.trim());
       return {
         rowNumber: i + 1,
         firstName,
@@ -516,10 +534,10 @@ export default function AdminStudentsPage() {
         sectionId: defaultSectionId,
         rollNumber: rollNumber || undefined,
         contactPhone: phone,
-        addressLine1: '',
-        city: '',
-        state: '',
-        pincode: '',
+        addressLine1: addressLine1 || 'Local School Catchment Area',
+        city: city || 'District HQ',
+        state: state || 'Uttar Pradesh',
+        pincode: pincode || '200001',
       };
     });
     try {
@@ -1083,8 +1101,19 @@ export default function AdminStudentsPage() {
         maxWidth="lg"
       >
         <div className="space-y-4 text-xs">
+          <Select
+            label="Target Class &amp; Section"
+            value={importSectionId || classes[0]?.sections?.[0]?.id || ''}
+            onChange={(e) => setImportSectionId(e.target.value)}
+            options={classes.flatMap((c) =>
+              (c.sections || []).map((sec) => ({
+                value: sec.id,
+                label: `${c.displayName || c.name} — Section ${sec.name}`,
+              }))
+            )}
+          />
           <p className="text-slate-600">
-            Paste rows as <code className="bg-slate-100 px-1 rounded">FirstName, LastName, YYYY-MM-DD, gender, phone, rollNumber</code> (one student per line):
+            Paste rows as <code className="bg-slate-100 px-1 rounded">FirstName, LastName, YYYY-MM-DD, gender, phone, rollNumber, addressLine1, city, state, pincode</code> (address columns optional; one student per line):
           </p>
           <textarea
             rows={5}

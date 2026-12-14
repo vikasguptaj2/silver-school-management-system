@@ -87,8 +87,8 @@ export default function AdminDashboardPage() {
     pendingAdmissionsCount: number | null;
     attendanceMarkedSectionsCount: number | null;
     pendingExamReviewsCount: number | null;
-    totalCollectedPaise: number | null;
-    totalOutstandingPaise: number | null;
+    totalCollectedRupees: number | null;
+    totalOutstandingRupees: number | null;
     collectionRate: number | null;
     dueCount: number | null;
   }>({
@@ -99,8 +99,8 @@ export default function AdminDashboardPage() {
     pendingAdmissionsCount: null,
     attendanceMarkedSectionsCount: null,
     pendingExamReviewsCount: null,
-    totalCollectedPaise: null,
-    totalOutstandingPaise: null,
+    totalCollectedRupees: null,
+    totalOutstandingRupees: null,
     collectionRate: null,
     dueCount: null,
   });
@@ -126,17 +126,23 @@ export default function AdminDashboardPage() {
     return keys.some((k) => set.has(k));
   };
 
+  const permissionsKey = (user?.permissions || []).join('|');
+  const canAdmissions =
+    hasFullAdmin || (user?.permissions || []).includes('admissions.manage');
+  const canStudents =
+    hasFullAdmin ||
+    (user?.permissions || []).some((k) => k === 'students.read' || k === 'students.manage');
+  const canFinance =
+    hasFullAdmin ||
+    (user?.permissions || []).some((k) => k === 'finance.read' || k === 'finance.manage');
+
   useEffect(() => {
     void ensureSessionsLoaded();
   }, [ensureSessionsLoaded]);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user?.userId) return;
     const controller = new AbortController();
-
-    const canAdmissions = canPerm(['admissions.manage']);
-    const canStudents = canPerm(['students.read', 'students.manage']);
-    const canFinance = canPerm(['finance.read', 'finance.manage']);
 
     async function loadDashboardData() {
       setIsLoading(true);
@@ -204,14 +210,18 @@ export default function AdminDashboardPage() {
             ? studentsRes.value.data
             : [];
 
-        const collected =
+        const collectedRupees =
           feeFailed
             ? null
-            : feeData?.totalPaid ?? (typeof dash.feeCollectedPaise === 'number' ? dash.feeCollectedPaise : null);
-        const outstanding =
+            : feeData?.totalPaid ??
+              (typeof dash.feeCollectedPaise === 'number' ? dash.feeCollectedPaise / 100 : null);
+        const outstandingRupees =
           feeFailed
             ? null
-            : feeData?.totalDue ?? (typeof dash.feeDuePaise === 'number' ? Math.max(0, dash.feeDuePaise - (dash.feeCollectedPaise || 0)) : null);
+            : feeData?.totalDue ??
+              (typeof dash.feeDuePaise === 'number'
+                ? Math.max(0, dash.feeDuePaise - (dash.feeCollectedPaise || 0)) / 100
+                : null);
 
         setMetrics({
           studentsCount: typeof dash.studentsCount === 'number' ? dash.studentsCount : null,
@@ -226,8 +236,8 @@ export default function AdminDashboardPage() {
               : null,
           pendingExamReviewsCount:
             typeof dash.pendingExamReviewsCount === 'number' ? dash.pendingExamReviewsCount : null,
-          totalCollectedPaise: collected,
-          totalOutstandingPaise: outstanding,
+          totalCollectedRupees: collectedRupees,
+          totalOutstandingRupees: outstandingRupees,
           collectionRate:
             feeFailed || feeData?.collectionRate === undefined ? null : Number(feeData.collectionRate),
           dueCount: feeFailed || feeData?.dueCount === undefined ? null : Number(feeData.dueCount),
@@ -246,8 +256,15 @@ export default function AdminDashboardPage() {
 
     void loadDashboardData();
     return () => controller.abort();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedSessionId, user?.userId, user?.activeRole]);
+  }, [
+    selectedSessionId,
+    user?.userId,
+    user?.activeRole,
+    permissionsKey,
+    canAdmissions,
+    canStudents,
+    canFinance,
+  ]);
 
   const isHistoricalView =
     selectedSession?.status === 'archived' || selectedSession?.status === 'closing';
@@ -366,9 +383,9 @@ export default function AdminDashboardPage() {
             value={
               isLoading
                 ? '...'
-                : feeStatsUnavailable || metrics.totalCollectedPaise === null
+                : feeStatsUnavailable || metrics.totalCollectedRupees === null
                   ? 'Unavailable'
-                  : formatCurrency(metrics.totalCollectedPaise)
+                  : formatCurrency(metrics.totalCollectedRupees)
             }
             description={
               metrics.collectionRate !== null
@@ -386,9 +403,9 @@ export default function AdminDashboardPage() {
             value={
               isLoading
                 ? '...'
-                : feeStatsUnavailable || metrics.totalOutstandingPaise === null
+                : feeStatsUnavailable || metrics.totalOutstandingRupees === null
                   ? 'Unavailable'
-                  : formatCurrency(metrics.totalOutstandingPaise)
+                  : formatCurrency(metrics.totalOutstandingRupees)
             }
             description={
               metrics.dueCount !== null
@@ -396,7 +413,7 @@ export default function AdminDashboardPage() {
                 : 'Outstanding student ledger'
             }
             icon={<AlertCircle className="w-5 h-5" />}
-            color={(metrics.totalOutstandingPaise ?? 0) > 0 ? 'rose' : 'emerald'}
+            color={(metrics.totalOutstandingRupees ?? 0) > 0 ? 'rose' : 'emerald'}
           />
         )}
       </div>

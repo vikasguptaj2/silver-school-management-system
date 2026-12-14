@@ -47,6 +47,7 @@ export async function GET(req: NextRequest) {
           stream_name: string | null;
           section_id: string;
           section_name: string;
+          room_number: string | null;
           subject_id: string | null;
           subject_name: string | null;
           subject_code: string | null;
@@ -54,7 +55,7 @@ export async function GET(req: NextRequest) {
         }>(
           `SELECT ta.id, ta.academic_session_id, sess.name AS session_name,
                   ta.class_offering_id, co.class_id, c.name AS class_name, st.name AS stream_name,
-                  ta.section_id, sec.name AS section_name,
+                  ta.section_id, sec.name AS section_name, sec.room_number,
                   ta.subject_id, sub.name AS subject_name, sub.code AS subject_code,
                   ta.assignment_type
            FROM public.teacher_allocations ta
@@ -84,6 +85,8 @@ export async function GET(req: NextRequest) {
             classOfferingId: a.class_offering_id,
             classId: a.class_id,
             sectionId: a.section_id,
+            sectionName: a.section_name,
+            roomNumber: a.room_number,
             subjectId: a.subject_id,
             assignmentType: a.assignment_type,
             academicSession: { id: a.academic_session_id, name: a.session_name },

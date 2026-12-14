@@ -13,7 +13,7 @@ import { api } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
 import { Plus, Bell, Trash2, Calendar } from 'lucide-react';
 
-type NoticeTargetAudience = 'all' | 'public' | 'teachers' | 'students';
+type NoticeTargetAudience = 'all' | 'public' | 'teachers' | 'students' | 'guardians';
 
 interface AdminNoticeItem {
   id: string;
@@ -202,6 +202,7 @@ export default function AdminNoticesPage() {
                 { label: 'Public Website Only', value: 'public' },
                 { label: 'Teaching Faculty Only', value: 'teachers' },
                 { label: 'Enrolled Students Only', value: 'students' },
+                { label: 'Parents & Guardians Only', value: 'guardians' },
               ]}
             />
           </div>

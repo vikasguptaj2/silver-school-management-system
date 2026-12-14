@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { ERROR_CODES } from '@sdicusasa/shared';
-import { requireActor } from '@/server/auth/guards';
+import { hasTeacherTaskScope, requireActor } from '@/server/auth/guards';
 import { camelizeRow, camelizeRows, dbQuery } from '@/server/db/pool';
 import { getExamSubjectMarksRoster } from '@/server/modules/results/results.service';
 import { DomainError, getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
@@ -41,6 +41,13 @@ export async function GET(req: NextRequest) {
     const values: unknown[] = [actor.schoolId, examId];
     let teacherFilter = '';
     if (actor.activeRole === 'teacher') {
+      if (!hasTeacherTaskScope(actor, 'marks')) {
+        throw new DomainError({
+          code: ERROR_CODES.ACCESS_DENIED,
+          message: 'Teacher marks entry permission required.',
+          httpStatus: 403,
+        });
+      }
       if (!actor.teacherId) return jsonOk([], requestId);
       values.push(actor.teacherId);
       teacherFilter = `AND EXISTS (
@@ -55,7 +62,8 @@ export async function GET(req: NextRequest) {
     }
 
     const res = await dbQuery(
-      `SELECT es.id, es.exam_id, es.class_offering_id, co.class_id, c.name AS class_name,
+      `SELECT es.id, es.exam_id, ex.is_published, ex.status AS exam_status,
+              es.class_offering_id, co.class_id, c.name AS class_name,
               es.subject_id, sub.name AS subject_name, sub.code AS subject_code,
               es.max_marks, es.pass_marks, es.exam_date::text
        FROM public.exam_subjects es

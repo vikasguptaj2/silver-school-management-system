@@ -51,6 +51,9 @@ export async function GET(req: NextRequest) {
     const sp = req.nextUrl.searchParams;
     const data = await listAdmissions(actor, {
       status: sp.get('status') || undefined,
+      classId: sp.get('classId') || undefined,
+      applyingForClass: sp.get('applyingForClass') || undefined,
+      academicSessionId: sp.get('academicSessionId') || undefined,
       search: sp.get('search') || undefined,
       page: Number(sp.get('page') || 1),
       limit: Number(sp.get('limit') || 20),

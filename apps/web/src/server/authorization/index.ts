@@ -30,9 +30,86 @@ export async function requireActor(
   return actor;
 }
 
-export function hasPermission(actor: AuthenticatedActor, permissionKey: string): boolean {
-  if (actor.activeRole === 'owner' || actor.activeRole === 'admin' || actor.permissions.has('*')) {
+export type TeacherTaskScope = 'roster' | 'attendance' | 'attendance_read' | 'homework' | 'marks' | 'notices';
+
+export function isFullAdminActor(
+  actor: Pick<AuthenticatedActor, 'activeRole' | 'permissions'>
+): boolean {
+  return (
+    actor.activeRole === 'owner' ||
+    actor.activeRole === 'admin' ||
+    actor.permissions.has('*')
+  );
+}
+
+export function requireFullAdmin(actor: AuthenticatedActor): void {
+  if (!isFullAdminActor(actor)) {
+    throw new DomainError({
+      code: ERROR_CODES.ACCESS_DENIED,
+      message: 'Full school administrator privileges are required for this action.',
+      httpStatus: 403,
+    });
+  }
+}
+
+export function hasTeacherTaskScope(actor: AuthenticatedActor, task: TeacherTaskScope): boolean {
+  if (isFullAdminActor(actor)) {
     return true;
+  }
+  if (actor.activeRole !== 'teacher') {
+    return false;
+  }
+  if (actor.permissions.has('academics.teacher')) {
+    return true;
+  }
+  switch (task) {
+    case 'roster':
+      return (
+        actor.permissions.has('students.read') ||
+        actor.permissions.has('academics.manage') ||
+        actor.permissions.has('attendance.read') ||
+        actor.permissions.has('attendance.manage') ||
+        actor.permissions.has('exams.manage') ||
+        actor.permissions.has('teacher.students')
+      );
+    case 'attendance_read':
+      return (
+        actor.permissions.has('attendance.read') ||
+        actor.permissions.has('attendance.manage') ||
+        actor.permissions.has('academics.manage') ||
+        actor.permissions.has('teacher.attendance')
+      );
+    case 'attendance':
+      return (
+        actor.permissions.has('attendance.manage') ||
+        actor.permissions.has('academics.manage') ||
+        actor.permissions.has('teacher.attendance')
+      );
+    case 'homework':
+      return actor.permissions.has('academics.manage') || actor.permissions.has('teacher.homework');
+    case 'marks':
+      return (
+        actor.permissions.has('exams.manage') ||
+        actor.permissions.has('academics.manage') ||
+        actor.permissions.has('teacher.marks')
+      );
+    case 'notices':
+      return (
+        actor.permissions.has('content.manage') ||
+        actor.permissions.has('academics.manage') ||
+        actor.permissions.has('teacher.notices')
+      );
+  }
+}
+
+export function hasPermission(actor: AuthenticatedActor, permissionKey: string): boolean {
+  if (isFullAdminActor(actor)) {
+    return true;
+  }
+  // Faculty acting under the 'teacher' role are strictly bounded by teacher_allocations and
+  // teacher task scopes; they never bypass school-wide or section-level guards.
+  if (actor.activeRole === 'teacher') {
+    return false;
   }
   return actor.permissions.has(permissionKey);
 }
@@ -114,7 +191,7 @@ export async function assertStudentProfileAccess(
   if (actor.activeRole === 'guardian' && actor.linkedStudentIds.has(studentId)) {
     return;
   }
-  if (await isTeacherAssignedToStudent(actor, studentId)) {
+  if (hasTeacherTaskScope(actor, 'roster') && (await isTeacherAssignedToStudent(actor, studentId))) {
     return;
   }
   throw new DomainError({
@@ -146,7 +223,7 @@ export async function assertStudentAcademicAccess(
       return;
     }
   }
-  if (await isTeacherAssignedToStudent(actor, studentId)) {
+  if (hasTeacherTaskScope(actor, 'roster') && (await isTeacherAssignedToStudent(actor, studentId))) {
     return;
   }
   throw new DomainError({
@@ -193,8 +270,17 @@ export async function assertStudentDocumentAccess(
   actor: AuthenticatedActor,
   studentId: string,
   purpose: MediaPurpose,
-  visibility?: { studentVisible?: boolean; guardianVisible?: boolean }
+  visibility?: { studentVisible?: boolean; guardianVisible?: boolean; documentType?: string | null }
 ): Promise<void> {
+  const docType = visibility?.documentType || purpose;
+  const academicsAllowedDocTypes = new Set([
+    'report_card',
+    'certificate',
+    'student_photo',
+    'previous_marksheet',
+  ]);
+  const teacherAllowedDocTypes = new Set(['student_photo', 'report_card']);
+
   if (purpose === 'admission_document' || purpose === 'student_document') {
     if (hasAnyPermission(actor, ['admissions.manage', 'students.read', 'students.manage'])) return;
     if (actor.activeRole === 'student' && actor.studentId === studentId && visibility?.studentVisible !== false) {
@@ -203,8 +289,17 @@ export async function assertStudentDocumentAccess(
     if (
       actor.activeRole === 'guardian' &&
       actor.linkedStudentIds.has(studentId) &&
-      actor.linkedStudentScopes.get(studentId) === 'full' &&
       visibility?.guardianVisible !== false
+    ) {
+      const scope = actor.linkedStudentScopes.get(studentId);
+      if (scope === 'full') return;
+      if (scope === 'academics_only' && academicsAllowedDocTypes.has(docType)) return;
+    }
+    if (
+      actor.activeRole === 'teacher' &&
+      hasTeacherTaskScope(actor, 'roster') &&
+      teacherAllowedDocTypes.has(docType) &&
+      (await isTeacherAssignedToStudent(actor, studentId))
     ) {
       return;
     }
@@ -215,7 +310,7 @@ export async function assertStudentDocumentAccess(
       const scope = actor.linkedStudentScopes.get(studentId);
       if (scope === 'full' || scope === 'academics_only') return;
     }
-    if (await isTeacherAssignedToStudent(actor, studentId)) return;
+    if (hasTeacherTaskScope(actor, 'roster') && (await isTeacherAssignedToStudent(actor, studentId))) return;
   } else if (purpose === 'homework_submission') {
     if (hasPermission(actor, 'academics.manage')) return;
     if (actor.activeRole === 'student' && actor.studentId === studentId) return;
@@ -223,7 +318,7 @@ export async function assertStudentDocumentAccess(
       const scope = actor.linkedStudentScopes.get(studentId);
       if (scope === 'full' || scope === 'academics_only') return;
     }
-    if (await isTeacherAssignedToStudent(actor, studentId)) return;
+    if (hasTeacherTaskScope(actor, 'roster') && (await isTeacherAssignedToStudent(actor, studentId))) return;
   } else {
     // student_photo / certificate / general owner-bound student asset
     if (hasAnyPermission(actor, ['students.manage', 'students.read'])) return;
@@ -233,9 +328,18 @@ export async function assertStudentDocumentAccess(
       actor.linkedStudentIds.has(studentId) &&
       visibility?.guardianVisible !== false
     ) {
+      const scope = actor.linkedStudentScopes.get(studentId);
+      if (scope === 'full') return;
+      if (scope === 'academics_only' && academicsAllowedDocTypes.has(docType)) return;
+    }
+    if (
+      actor.activeRole === 'teacher' &&
+      hasTeacherTaskScope(actor, 'roster') &&
+      teacherAllowedDocTypes.has(docType) &&
+      (await isTeacherAssignedToStudent(actor, studentId))
+    ) {
       return;
     }
-    if (purpose === 'student_photo' && (await isTeacherAssignedToStudent(actor, studentId))) return;
   }
 
   throw new DomainError({
@@ -248,13 +352,20 @@ export async function assertStudentDocumentAccess(
 export async function assertTeacherSectionScope(
   actor: AuthenticatedActor,
   academicSessionId: string,
-  sectionId: string
+  sectionId: string,
+  task: TeacherTaskScope = 'attendance'
 ): Promise<void> {
-  if (hasPermission(actor, 'academics.manage')) return;
-  if (actor.activeRole !== 'teacher' || !actor.teacherId) {
+  if (
+    hasPermission(actor, 'academics.manage') ||
+    (task === 'attendance_read' && hasPermission(actor, 'attendance.read')) ||
+    (task === 'attendance' && hasPermission(actor, 'attendance.manage'))
+  ) {
+    return;
+  }
+  if (actor.activeRole !== 'teacher' || !actor.teacherId || !hasTeacherTaskScope(actor, task)) {
     throw new DomainError({
       code: ERROR_CODES.ACCESS_DENIED,
-      message: 'Teacher assignment required for this section.',
+      message: 'Teacher assignment and scoped permission required for this section.',
       httpStatus: 403,
     });
   }
@@ -287,7 +398,7 @@ export async function assertTeacherSubjectScope(
   if (hasPermission(actor, 'exams.manage')) {
     return { unrestricted: true, authorizedSectionIds: null };
   }
-  if (actor.activeRole !== 'teacher' || !actor.teacherId) {
+  if (actor.activeRole !== 'teacher' || !actor.teacherId || !hasTeacherTaskScope(actor, 'marks')) {
     throw new DomainError({
       code: ERROR_CODES.ACCESS_DENIED,
       message: 'Exam marks access denied.',

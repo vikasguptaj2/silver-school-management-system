@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
-import { requireActor } from '@/server/auth/guards';
+import { requireActor, requireFullAdmin } from '@/server/auth/guards';
 import { camelizeRows } from '@/server/db/pool';
 import { cleanupExpiredDraftsAndOrphanMedia } from '@/server/modules/media/media.service';
 import {
@@ -41,6 +41,7 @@ export async function POST(req: NextRequest) {
   const requestId = getRequestId(req);
   try {
     const actor = await requireActor(req);
+    requireFullAdmin(actor);
     const body = opsActionSchema.parse(await req.json().catch(() => null));
 
     let result: Record<string, unknown>;

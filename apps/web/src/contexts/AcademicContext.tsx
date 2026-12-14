@@ -47,6 +47,8 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
   const [isLoadingSessions, setIsLoadingSessions] = useState(false);
   const inFlightRef = useRef<Promise<AcademicSessionOption[]> | null>(null);
   const hasLoadedRef = useRef(false);
+  const requestGenRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const persistSelection = useCallback((id: string) => {
     setSelectedSessionIdState(id);
@@ -61,6 +63,9 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const resetContextOnAuthChange = useCallback(() => {
+    requestGenRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     hasLoadedRef.current = false;
     inFlightRef.current = null;
     setIsLoadingSessions(false);
@@ -81,10 +86,18 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
   const fetchAndSyncSessions = useCallback(async (): Promise<AcademicSessionOption[]> => {
     if (inFlightRef.current) return inFlightRef.current;
 
+    const gen = ++requestGenRef.current;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     const promise = (async () => {
       setIsLoadingSessions(true);
       try {
-        const res = await api.classes.getSessions();
+        const res = await api.classes.getSessions(controller.signal);
+        if (gen !== requestGenRef.current || controller.signal.aborted) {
+          return [];
+        }
         const rows = Array.isArray(res.data) ? (res.data as AcademicSessionOption[]) : [];
         hasLoadedRef.current = true;
         setSessions(rows);
@@ -113,8 +126,11 @@ export function AcademicProvider({ children }: { children: React.ReactNode }) {
       } catch {
         return [];
       } finally {
-        setIsLoadingSessions(false);
-        inFlightRef.current = null;
+        if (gen === requestGenRef.current) {
+          setIsLoadingSessions(false);
+          inFlightRef.current = null;
+          abortControllerRef.current = null;
+        }
       }
     })();
 

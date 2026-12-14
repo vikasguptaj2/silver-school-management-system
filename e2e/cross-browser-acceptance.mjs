@@ -20,6 +20,23 @@ function assert(cond, message) {
   }
 }
 
+async function waitForUrlWithDiagnostics(page, pattern, stepLabel, diagnostics) {
+  try {
+    await page.waitForURL(pattern, { waitUntil: 'domcontentloaded', timeout: 20000 });
+  } catch (err) {
+    const bodySnippet = await page
+      .locator('body')
+      .innerText()
+      .then((t) => t.replace(/\s+/g, ' ').trim().slice(0, 220))
+      .catch(() => '');
+    const recentApi = diagnostics.apiFailures.slice(-5).join(' | ') || 'none';
+    const recentPageErrs = diagnostics.pageErrors.slice(-3).join(' | ') || 'none';
+    throw new Error(
+      `PLAYWRIGHT ACCEPTANCE FAILED [${stepLabel}]: expected URL ${pattern}, actual URL=${page.url()}, apiFailures=[${recentApi}], pageErrors=[${recentPageErrs}], body="${bodySnippet}" (${err instanceof Error ? err.message : String(err)})`
+    );
+  }
+}
+
 async function runBrowserSuite(browserType, browserName) {
   console.log(`\n=== Running Cross-Browser Acceptance Suite on ${browserName} ===`);
   const browser = await browserType.launch({ headless: true });
@@ -32,6 +49,27 @@ async function runBrowserSuite(browserType, browserName) {
     let schoolSettingsCalls = 0;
     let publicNoticesCalls = 0;
     const apiErrors = [];
+    const recentApiStatuses = [];
+    const diagnostics = { apiFailures: [], pageErrors: [] };
+
+    const runRoleStep = async (stepLabel, fn) => {
+      console.log(`  [STEP] ${browserName}: ${stepLabel}...`);
+      try {
+        return await fn();
+      } catch (err) {
+        const me = await context.request.get(`${BASE_URL}/api/v1/auth/me`, { timeout: 5000 }).catch(() => null);
+        const meBody = me ? await me.json().catch(() => null) : null;
+        const cookies = await context.cookies(BASE_URL).catch(() => []);
+        console.error(
+          `  [FAIL] ${browserName}: ${stepLabel}; path=${new URL(page.url()).pathname}; auth/me=${me?.status() ?? 'unavailable'}; role=${meBody?.data?.user?.activeRole ?? 'none'}; error=${meBody?.error?.code ?? 'none'}; cookies=${cookies.map((c) => c.name).join(',') || 'none'}; recentApi=${recentApiStatuses.slice(-12).join(', ')}`
+        );
+        throw err;
+      }
+    };
+
+    page.on('pageerror', (err) => {
+      diagnostics.pageErrors.push(err?.message || String(err));
+    });
 
     page.on('response', (res) => {
       const url = res.url();
@@ -45,6 +83,13 @@ async function runBrowserSuite(browserType, browserName) {
       }
       if (status >= 500) {
         apiErrors.push(`${status} ${url}`);
+      }
+      if (url.includes('/api/v1/')) {
+        recentApiStatuses.push(`${res.request().method()} ${new URL(url).pathname} ${status}`);
+        if (recentApiStatuses.length > 30) recentApiStatuses.shift();
+        if ((status === 401 || status >= 403) && !url.includes('/auth/login')) {
+          diagnostics.apiFailures.push(`${res.request().method()} ${new URL(url).pathname} -> ${status}`);
+        }
       }
     });
 
@@ -100,6 +145,10 @@ async function runBrowserSuite(browserType, browserName) {
     console.log(`  [OK] ${browserName} 3-option login tabs render cleanly without pointer interception`);
 
     if (!ADMIN_PASSWORD) {
+      assert(
+        process.env.E2E_REQUIRE_FULL_E2E !== 'true',
+        `${browserName}: E2E_ADMIN_PASSWORD is required when E2E_REQUIRE_FULL_E2E=true`
+      );
       console.log(`  [SKIP] E2E_ADMIN_PASSWORD not provided; skipping live credential login flow on ${browserName}.`);
       await context.close();
       return;
@@ -206,64 +255,145 @@ async function runBrowserSuite(browserType, browserName) {
     await tab2.close();
     console.log(`  [OK] ${browserName} simplified admin nav, fees tabs, Back/Forward & multi-tab logout verified`);
 
-    // 7. Optional Teacher / Student / Parent account switching cycle + Parent Child Context check
+    // 7. Teacher / Student / Parent account switching cycle + Parent Child Context check
     const optionalAccounts = [
-      { tab: 'Teacher', subButton: null, placeholder: /EMP-/i, id: TEACHER_ID, pwd: TEACHER_PASSWORD, expectedUrl: /\/teacher/ },
-      { tab: 'Student / Parent', subButton: /^Student$/i, placeholder: /ADM-/i, id: STUDENT_ADM_NO, pwd: STUDENT_PASSWORD, expectedUrl: /\/student/ },
-      { tab: 'Student / Parent', subButton: /Parent \/ Guardian/i, placeholder: /GRD-/i, id: GUARDIAN_ID, pwd: GUARDIAN_PASSWORD, expectedUrl: /\/parent/ },
+      { tab: 'Teacher', subButton: null, placeholder: /EMP-/i, id: TEACHER_ID, pwd: TEACHER_PASSWORD, expectedUrl: /\/teacher/, name: 'Teacher' },
+      { tab: 'Student / Parent', subButton: /^Student$/i, placeholder: /ADM-/i, id: STUDENT_ADM_NO, pwd: STUDENT_PASSWORD, expectedUrl: /\/student/, name: 'Student' },
+      { tab: 'Student / Parent', subButton: /Parent \/ Guardian/i, placeholder: /GRD-/i, id: GUARDIAN_ID, pwd: GUARDIAN_PASSWORD, expectedUrl: /\/parent/, name: 'Parent' },
     ];
 
     for (const acc of optionalAccounts) {
-      if (!acc.id || !acc.pwd) continue;
-      await page.getByRole('tablist', { name: 'Portal login options' }).waitFor({ timeout: 10000 });
-      await page.getByRole('tab', { name: acc.tab }).click();
-      if (acc.subButton) await page.getByRole('button', { name: acc.subButton }).click();
-      await page.getByPlaceholder(acc.placeholder).fill(acc.id);
-      await page.getByLabel('Password').fill(acc.pwd);
-      const portalResPromise = page.waitForResponse(
-        (res) => res.url().includes('/api/v1/auth/login') && res.request().method() === 'POST',
-        { timeout: 20000 }
-      );
-      await page.getByRole('button', { name: /Sign In to/i }).click();
-      const portalRes = await portalResPromise;
-      if (portalRes.status() !== 200) {
-        const portalErrBody = await portalRes.json().catch(() => null);
-        throw new Error(
-          `PLAYWRIGHT ACCEPTANCE FAILED: ${browserName}: ${acc.tab} (${acc.id}) login returned HTTP ${portalRes.status()} (${portalErrBody?.error?.code || 'unknown'}: ${portalErrBody?.error?.message || 'no error message'}).`
+      if (!acc.id || !acc.pwd) {
+        assert(
+          process.env.E2E_REQUIRE_FULL_E2E !== 'true' && process.env.E2E_REQUIRE_ALL_ROLES !== 'true',
+          `${browserName}: Missing credentials for ${acc.name} portal cycle`
         );
+        console.log(`  [SKIP] ${browserName}: ${acc.name} credentials not supplied`);
+        continue;
       }
-      await page.waitForURL(acc.expectedUrl, { timeout: 15000 });
-      assert(!http431Seen, `${browserName}: HTTP 431 on ${acc.tab} switch`);
 
-      if (acc.expectedUrl.source.includes('parent')) {
-        await page.waitForLoadState('networkidle');
-        const childSelect = page.getByLabel('Select Linked Child');
-        await childSelect.waitFor({ timeout: 10000 }).catch(() => undefined);
-        if ((await childSelect.count()) > 0) {
-          await childSelect.locator('option').nth(1).waitFor({ timeout: 5000 }).catch(() => undefined);
+      const returnedJson = await runRoleStep(`${acc.name} (${acc.id}) login`, async () => {
+        await page.getByRole('tablist', { name: 'Portal login options' }).waitFor({ timeout: 10000 });
+        await page.getByRole('tab', { name: acc.tab }).click();
+        if (acc.subButton) await page.getByRole('button', { name: acc.subButton }).click();
+        await page.getByPlaceholder(acc.placeholder).fill(acc.id);
+        await page.getByLabel('Password').fill(acc.pwd);
+        const portalResPromise = page.waitForResponse(
+          (res) => res.url().includes('/api/v1/auth/login') && res.request().method() === 'POST',
+          { timeout: 20000 }
+        );
+        await page.getByRole('button', { name: /Sign In to/i }).click();
+        const portalRes = await portalResPromise;
+        const portalJson = await portalRes.json().catch(() => null);
+        if (portalRes.status() !== 200) {
+          throw new Error(
+            `${browserName}: ${acc.name} (${acc.id}) login returned HTTP ${portalRes.status()} (${portalJson?.error?.code || 'unknown'}: ${portalJson?.error?.message || 'no error message'}).`
+          );
+        }
+        return portalJson;
+      });
+
+      const returnedPortalPath = returnedJson?.data?.portalPath;
+      const returnedActiveRole = returnedJson?.data?.user?.activeRole;
+      assert(
+        expectedPathMatches(returnedPortalPath, acc.expectedUrl),
+        `${browserName}: ${acc.name} returned unexpected portalPath="${returnedPortalPath}" (activeRole="${returnedActiveRole}")`
+      );
+      assert(
+        !returnedJson?.data?.user?.mustChangePassword,
+        `${browserName}: ${acc.name} (${acc.id}) has mustChangePassword=true; complete activation before acceptance`
+      );
+
+      await runRoleStep(`${acc.name} dashboard hydration`, async () => {
+        await waitForUrlWithDiagnostics(page, acc.expectedUrl, `${browserName} ${acc.name} login -> dashboard`, diagnostics);
+        await page.getByRole('button', { name: /Sign Out/i }).waitFor({ timeout: 20000 });
+        const meRes = await context.request.get(`${BASE_URL}/api/v1/auth/me`, { timeout: 10000 });
+        assert(meRes.status() === 200, `${browserName}: ${acc.name} /auth/me failed after navigation (${meRes.status()})`);
+        const meBody = await meRes.json();
+        const expectedRole = acc.name === 'Parent' ? 'guardian' : acc.name.toLowerCase();
+        assert(meBody?.data?.user?.activeRole === expectedRole, `${browserName}: ${acc.name} role mismatch (${meBody?.data?.user?.activeRole})`);
+      });
+      assert(!http431Seen, `${browserName}: HTTP 431 on ${acc.name} login`);
+
+      if (acc.name === 'Parent') {
+        await runRoleStep('Parent linked children & multi-page child switching', async () => {
+          await page.waitForLoadState('networkidle');
+          const childSelect = page.getByLabel('Select Linked Child');
+          await childSelect.waitFor({ state: 'visible', timeout: 20000 });
+          await childSelect.locator('option').first().waitFor({ state: 'attached', timeout: 20000 });
+          const requireMulti =
+            process.env.E2E_EXPECT_MULTI_CHILD === 'true' ||
+            ['parent.demo@silverdemo.invalid', 'parent.a@sdicusasa.test', 'grd-001'].includes(acc.id.toLowerCase());
+          if (requireMulti) {
+            await childSelect.locator('option').nth(1).waitFor({ state: 'attached', timeout: 15000 });
+          }
           const opts = await childSelect.locator('option').all();
+          assert(!requireMulti || opts.length >= 2, `${browserName}: Expected >= 2 linked children for multi-child Parent test, got ${opts.length}`);
+
           if (opts.length > 1) {
             const secondVal = await opts[1].getAttribute('value');
-            if (secondVal) {
-              await childSelect.selectOption(secondVal);
-              const attLink = page.locator(`aside a[href*="/student/attendance"][href*="studentId=${secondVal}"]`).first();
-              await attLink.waitFor({ timeout: 5000 });
-              await attLink.click();
-              await page.waitForURL(/\/student\/attendance/, { timeout: 10000 });
+            assert(Boolean(secondVal), `${browserName}: Second child option value is empty`);
+            await childSelect.selectOption(secondVal);
+
+            const navChecks = [
+              { path: '/student/attendance', pattern: /\/student\/attendance/, label: 'Attendance Log', checkParam: true },
+              { path: '/student/results', pattern: /\/student\/results/, label: 'Exam Report Card', checkParam: true },
+              { path: '/student/fees', pattern: /\/student\/fees/, label: 'Fee Payment & Receipts', checkParam: true },
+              { path: '/student/documents', pattern: /\/student\/documents/, label: 'Document Vault', checkParam: true },
+              { path: '/student/notices', pattern: /\/student\/notices/, label: 'Circulars & Notices', checkParam: false },
+            ];
+
+            for (const check of navChecks) {
+              const linkSelector = check.checkParam
+                ? `aside a[href*="${check.path}"][href*="studentId=${secondVal}"]`
+                : `aside a[href="${check.path}"]`;
+              const link = page.locator(linkSelector).first();
+              await link.waitFor({ state: 'visible', timeout: 10000 });
+              await link.click();
+              await waitForUrlWithDiagnostics(page, check.pattern, `${browserName} Parent -> ${check.label}`, diagnostics);
+              if (check.checkParam) {
+                assert(
+                  page.url().includes(`studentId=${secondVal}`),
+                  `${browserName}: Selected child lost on ${check.label} (url=${page.url()})`
+                );
+              }
               assert(
-                page.url().includes(`studentId=${secondVal}`),
-                `${browserName}: Selected child lost across parent sidebar navigation`
+                (await page.getByText('Access Restricted').count()) === 0,
+                `${browserName}: Unexpected Access Restricted screen on ${check.label} for full-access parent`
               );
-              await page.goBack({ waitUntil: 'domcontentloaded' });
             }
+
+            await page.goBack();
+            await waitForUrlWithDiagnostics(page, /\/student\/documents/, `${browserName} Parent browser Back`, diagnostics);
+            assert(
+              page.url().includes(`studentId=${secondVal}`),
+              `${browserName}: Selected child lost on browser Back (url=${page.url()})`
+            );
+
+            const overviewLink = page.locator('aside a[href="/parent"]').first();
+            await overviewLink.click();
+            await waitForUrlWithDiagnostics(page, /\/parent/, `${browserName} Parent -> Family Overview`, diagnostics);
+            const retainedVal = await page.getByLabel('Select Linked Child').inputValue();
+            assert(
+              retainedVal === secondVal,
+              `${browserName}: Selected child reset on Family Overview (expected=${secondVal}, got=${retainedVal})`
+            );
+          } else {
+            console.log(`  [SKIP] ${browserName}: Single-child guardian; multi-child switching skipped`);
           }
-        }
+        });
       }
 
-      await page.getByRole('button', { name: /Sign Out/i }).click();
-      await page.waitForURL(/\/login/, { timeout: 15000 });
-      console.log(`  [OK] ${browserName} ${acc.tab} portal login & clean signout verified`);
+      await runRoleStep(`${acc.name} logout`, async () => {
+        await page.getByRole('button', { name: /Sign Out/i }).click();
+        await waitForUrlWithDiagnostics(page, /\/login/, `${browserName} ${acc.name} sign-out`, diagnostics);
+        const cookies = await context.cookies(BASE_URL);
+        assert(!cookies.some((c) => c.name === 'sms_session'), `${browserName}: sms_session cookie remained after ${acc.name} logout`);
+      });
+      console.log(`  [OK] ${browserName} ${acc.name} portal cycle & clean signout verified`);
     }
+
+    assert(apiErrors.length === 0, `${browserName}: Server 5xx encountered during run: ${apiErrors.join(', ')}`);
 
     // 8. Mobile viewport responsive smoke check (zero horizontal overflow or 431)
     await page.setViewportSize({ width: 390, height: 844 });
@@ -282,14 +412,35 @@ async function runBrowserSuite(browserType, browserName) {
   }
 }
 
+function expectedPathMatches(portalPath, pattern) {
+  return typeof portalPath === 'string' && pattern.test(portalPath);
+}
+
 async function main() {
   const only = (process.env.E2E_BROWSER || '').toLowerCase();
+  const targets = [];
   if (!only || only === 'chromium') {
-    await runBrowserSuite(chromium, 'Chromium');
+    targets.push([chromium, 'Chromium']);
   }
   if (!only || only === 'firefox') {
-    await runBrowserSuite(firefox, 'Firefox');
+    targets.push([firefox, 'Firefox']);
   }
+
+  const failures = [];
+  for (const [browserType, label] of targets) {
+    try {
+      await runBrowserSuite(browserType, label);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`\n[FAIL] ${label}: ${msg}`);
+      failures.push(`${label}: ${msg}`);
+    }
+  }
+
+  if (failures.length > 0) {
+    throw new Error(`Cross-browser acceptance failed in ${failures.length} browser(s):\n - ${failures.join('\n - ')}`);
+  }
+
   console.log('\nALL CROSS-BROWSER PLAYWRIGHT ACCEPTANCE CHECKS PASSED.');
 }
 

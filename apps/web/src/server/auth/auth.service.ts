@@ -68,6 +68,7 @@ export function isFullAdminActor(actor: Pick<AuthenticatedActor, 'activeRole' | 
 }
 
 export const OPERATIONAL_PERMISSION_CATALOG = [
+  { key: 'academics.teacher', label: 'Teacher Classroom Workspace (Assigned Sections & Subjects Only)' },
   { key: 'students.read', label: 'View Students' },
   { key: 'students.manage', label: 'Manage Students & Guardians' },
   { key: 'teachers.manage', label: 'Manage Faculty' },
@@ -75,10 +76,13 @@ export const OPERATIONAL_PERMISSION_CATALOG = [
   { key: 'attendance.read', label: 'View Attendance' },
   { key: 'attendance.manage', label: 'Mark & Edit Attendance' },
   { key: 'exams.manage', label: 'Manage Exams & Marks' },
+  { key: 'promotions.manage', label: 'Manage Annual Promotion & Transfers' },
   { key: 'finance.read', label: 'View Fees & Receipts' },
   { key: 'finance.manage', label: 'Collect Cash & Manage Fees' },
+  { key: 'finance.refund', label: 'Issue Payment Refunds & Reversals' },
   { key: 'admissions.manage', label: 'Review & Approve Admissions' },
   { key: 'content.manage', label: 'Manage Notices, Events & Gallery' },
+  { key: 'settings.manage', label: 'Configure School & Website Settings' },
   { key: 'reports.export', label: 'Export CSV Reports' },
   { key: 'audit.read', label: 'View Audit Logs' },
 ] as const;
@@ -941,7 +945,11 @@ export async function getUserAccessProfile(
     : (['teacher'] as const);
   const availablePermissions =
     callerActor && !callerCanAssignFullAdmin
-      ? OPERATIONAL_PERMISSION_CATALOG.filter((p) => callerActor.permissions.has(p.key))
+      ? OPERATIONAL_PERMISSION_CATALOG.filter(
+          (p) =>
+            callerActor.permissions.has(p.key) ||
+            (p.key === 'academics.teacher' && callerActor.permissions.has('teachers.manage'))
+        )
       : OPERATIONAL_PERMISSION_CATALOG;
 
   return {
@@ -998,7 +1006,11 @@ export async function updateStaffRolesAndPermissions(params: {
         httpStatus: 403,
       });
     }
-    const disallowedPerms = cleanedPerms.filter((p) => !params.actor.permissions.has(p));
+    const disallowedPerms = cleanedPerms.filter(
+      (p) =>
+        !(p === 'academics.teacher' && requestedValidRoles.includes('teacher') && params.actor.permissions.has('teachers.manage')) &&
+        !params.actor.permissions.has(p)
+    );
     if (disallowedPerms.length > 0) {
       throw new DomainError({
         code: ERROR_CODES.ACCESS_DENIED,

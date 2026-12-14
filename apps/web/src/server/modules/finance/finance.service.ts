@@ -95,8 +95,22 @@ export async function getStudentFeeStatement(params: {
          FROM public.fee_payments fp
          LEFT JOIN public.receipts r ON r.payment_id = fp.id
          WHERE fp.school_id = $1 AND fp.student_id = $2
+           ${
+             params.academicSessionId
+               ? `AND EXISTS (
+                    SELECT 1
+                    FROM public.payment_allocations pa
+                    JOIN public.student_fees sf ON sf.id = pa.student_fee_id AND sf.school_id = pa.school_id
+                    WHERE pa.school_id = fp.school_id
+                      AND pa.payment_id = fp.id
+                      AND sf.academic_session_id = $3
+                  )`
+               : ''
+           }
          ORDER BY fp.posted_at DESC`,
-        [params.actor.schoolId, params.studentId]
+        params.academicSessionId
+          ? [params.actor.schoolId, params.studentId, params.academicSessionId]
+          : [params.actor.schoolId, params.studentId]
       );
 
       return { chargesRows: chargesRes.rows, paymentsRows: paymentsRes.rows };

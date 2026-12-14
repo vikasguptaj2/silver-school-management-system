@@ -9,6 +9,7 @@ import { Input } from '../../components/ui/Input';
 import { Select } from '../../components/ui/Select';
 import { Button } from '../../components/ui/Button';
 import { api } from '../../lib/api';
+import { uploadSignedMediaFile } from '../../lib/media-upload';
 import { useSiteConfig } from '../../hooks/useSiteConfig';
 import {
   SCHOOL_CLASSES,
@@ -73,6 +74,8 @@ interface AdmissionLookupResult {
 
 interface DraftDocumentItem extends AdmissionDocument {
   assetId?: string;
+  mediaAssetId?: string;
+  bytes?: number;
   uploadToken?: string;
 }
 
@@ -223,18 +226,25 @@ export default function AdmissionPage() {
                 expiresAt: d.expiresAt,
                 currentStep: d.currentStep,
               });
+              const normalizedDocs: DraftDocumentItem[] = Array.isArray(d.documents)
+                ? d.documents.map((doc) => ({
+                    ...doc,
+                    assetId: doc.assetId || doc.mediaAssetId,
+                    size: doc.size ?? doc.bytes,
+                  }))
+                : [];
               if (d.formSnapshot && Object.keys(d.formSnapshot).length > 0) {
                 setFormData((prev) => ({
                   ...prev,
                   ...d.formSnapshot,
                   academicSession: d.academicSession || prev.academicSession,
-                  documents: Array.isArray(d.documents) ? d.documents : prev.documents,
+                  documents: normalizedDocs.length > 0 ? normalizedDocs : prev.documents,
                 }));
-              } else if (Array.isArray(d.documents) && d.documents.length > 0) {
+              } else if (normalizedDocs.length > 0) {
                 setFormData((prev) => ({
                   ...prev,
                   academicSession: d.academicSession || prev.academicSession,
-                  documents: d.documents || [],
+                  documents: normalizedDocs,
                 }));
               }
               if (d.currentStep && d.currentStep >= 1 && d.currentStep <= 6) {
@@ -393,33 +403,6 @@ export default function AdmissionPage() {
     window.scrollTo({ top: 150, behavior: 'smooth' });
   };
 
-  const buildCloudinaryFormData = (file: File, signedData: {
-    apiKey: string;
-    signature: string;
-    timestamp: number;
-    folder: string;
-    publicId: string;
-    type?: string;
-    uploadType?: string;
-    formFields?: Record<string, string>;
-  }) => {
-    const uploadData = new FormData();
-    uploadData.append('file', file);
-    if (signedData.formFields && typeof signedData.formFields === 'object') {
-      for (const [k, v] of Object.entries(signedData.formFields)) {
-        uploadData.append(k, String(v));
-      }
-    } else {
-      uploadData.append('api_key', signedData.apiKey);
-      uploadData.append('timestamp', String(signedData.timestamp));
-      uploadData.append('signature', signedData.signature);
-      uploadData.append('folder', signedData.folder);
-      uploadData.append('public_id', signedData.publicId);
-      uploadData.append('type', signedData.type || signedData.uploadType || 'authenticated');
-    }
-    return uploadData;
-  };
-
   // Direct Cloudinary Upload via Server-Bound Draft Signature
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>, docType: string) => {
     const file = e.target.files?.[0];
@@ -440,70 +423,36 @@ export default function AdmissionPage() {
 
     try {
       const draft = await ensureActiveServerDraft();
-
-      // 1. Request draft-scoped, category-bound signed upload parameters
-      const paramsRes = await api.media.signUpload({
+      const uploaded = await uploadSignedMediaFile(file, {
         purpose: 'admission_document',
-        fileName: file.name,
-        mimeType: file.type || 'application/octet-stream',
-        bytes: file.size,
         documentType: docType,
         draftId: draft.draftId,
         draftToken: draft.draftToken,
       });
-      if (!paramsRes.data) {
-        throw new Error('Could not retrieve upload signature from server');
-      }
-      const { assetId, uploadUrl, uploadToken } = paramsRes.data;
 
-      const uploadData = buildCloudinaryFormData(file, paramsRes.data);
+      const newDoc: DraftDocumentItem = {
+        assetId: uploaded.assetId,
+        mediaAssetId: uploaded.assetId,
+        uploadToken: uploaded.uploadToken,
+        documentType: docType,
+        fileName: file.name,
+        publicId: uploaded.publicId,
+        secureUrl: uploaded.secureUrl,
+        resourceType: uploaded.resourceType,
+        format: uploaded.format,
+        size: uploaded.size,
+        uploadedAt: new Date().toISOString(),
+      };
 
-      const uploadRes = await fetch(uploadUrl, {
-        method: 'POST',
-        body: uploadData,
+      setFormData((prev) => ({
+        ...prev,
+        documents: [...prev.documents.filter((d) => d.documentType !== docType), newDoc],
+      }));
+      setStepErrors((prev) => {
+        const next = { ...prev };
+        delete next[docType];
+        return next;
       });
-
-      const json = await uploadRes.json();
-      if (json.secure_url && json.public_id) {
-        await api.media.finalize({
-          assetId,
-          publicId: json.public_id,
-          resourceType: json.resource_type || (file.type === 'application/pdf' ? 'raw' : 'image'),
-          format: json.format || (file.type === 'application/pdf' ? 'pdf' : file.name.split('.').pop() || 'jpg'),
-          bytes: Number(json.bytes || file.size),
-          width: json.width,
-          height: json.height,
-          secureUrl: json.secure_url,
-          cloudinaryAssetId: json.asset_id,
-          providerVersion: json.version,
-          uploadToken,
-        });
-
-        const newDoc: DraftDocumentItem = {
-          assetId,
-          uploadToken,
-          documentType: docType,
-          fileName: file.name,
-          publicId: json.public_id,
-          secureUrl: json.secure_url,
-          resourceType: json.resource_type || (file.type === 'application/pdf' ? 'raw' : 'image'),
-          format: json.format || (file.type === 'application/pdf' ? 'pdf' : undefined),
-          size: json.bytes || file.size,
-          uploadedAt: new Date().toISOString(),
-        };
-
-        setFormData((prev) => ({
-          ...prev,
-          documents: [...prev.documents.filter((d) => d.documentType !== docType), newDoc],
-        }));
-        setStepErrors((prev) => {
-          const next = { ...prev };
-          delete next[docType];
-          return next;
-        });
-      } else {
-        throw new Error(json.error?.message || 'Upload failed');
-      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Upload failed. Please try again.';
       setUploadErrors((prev) => ({ ...prev, [docType]: msg }));
@@ -545,9 +494,9 @@ export default function AdmissionPage() {
     try {
       const draft = await ensureActiveServerDraft();
       const attachedDocs = (formData.documents as DraftDocumentItem[])
-        .filter((d) => Boolean(d.assetId && d.uploadToken))
+        .filter((d) => Boolean((d.assetId || d.mediaAssetId) && d.uploadToken))
         .map((d) => ({
-          mediaAssetId: d.assetId!,
+          mediaAssetId: (d.assetId || d.mediaAssetId)!,
           documentType: d.documentType,
           uploadToken: d.uploadToken!,
         }));
@@ -634,44 +583,26 @@ export default function AdmissionPage() {
     setCorrectionMessage(null);
 
     try {
-      const signRes = await api.media.signUpload({
+      const uploaded = await uploadSignedMediaFile(file, {
         purpose: 'admission_document',
-        fileName: file.name,
-        mimeType: file.type || 'application/octet-stream',
-        bytes: file.size,
         documentType: docType,
         applicationNumber: lookupResult.applicationNumber,
         trackingToken: lookupToken.trim(),
       });
-      if (!signRes.data) {
-        throw new Error('Could not authorize replacement document upload.');
+      if (!uploaded.uploadToken) {
+        throw new Error('Could not authorize replacement document upload token.');
       }
-      const { assetId, uploadUrl, uploadToken } = signRes.data;
-      const uploadData = buildCloudinaryFormData(file, signRes.data);
-      const upRes = await fetch(uploadUrl, { method: 'POST', body: uploadData });
-      const json = await upRes.json();
-      if (!json.secure_url || !json.public_id) {
-        throw new Error(json.error?.message || 'Replacement upload failed');
-      }
-
-      await api.media.finalize({
-        assetId,
-        publicId: json.public_id,
-        resourceType: json.resource_type || (file.type === 'application/pdf' ? 'raw' : 'image'),
-        format: json.format || (file.type === 'application/pdf' ? 'pdf' : file.name.split('.').pop() || 'jpg'),
-        bytes: Number(json.bytes || file.size),
-        width: json.width,
-        height: json.height,
-        secureUrl: json.secure_url,
-        cloudinaryAssetId: json.asset_id,
-        providerVersion: json.version,
-        uploadToken,
-      });
 
       await api.admissions.resubmitCorrectionDocs({
         applicationNumber: lookupResult.applicationNumber,
         trackingToken: lookupToken.trim(),
-        documents: [{ mediaAssetId: assetId, documentType: docType, uploadToken }],
+        documents: [
+          {
+            mediaAssetId: uploaded.assetId,
+            documentType: docType,
+            uploadToken: uploaded.uploadToken,
+          },
+        ],
       });
 
       setCorrectionMessage(`Uploaded corrected ${docType.replace('_', ' ')} successfully. Status updated for re-verification.`);

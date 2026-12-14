@@ -54,6 +54,7 @@ export function GlobalGuardiansTab({ academicSessionId }: { academicSessionId?: 
   const [isLoading, setIsLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
+  const [sessionScopeOnly, setSessionScopeOnly] = useState(Boolean(academicSessionId));
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [issuedCredential, setIssuedCredential] = useState<IssuedCredentialNotice | null>(null);
@@ -89,6 +90,7 @@ export function GlobalGuardiansTab({ academicSessionId }: { academicSessionId?: 
       const guardRes = await api.guardians.listAdmin({
         search: search.trim() || undefined,
         status: statusFilter !== 'all' ? statusFilter : undefined,
+        academicSessionId: sessionScopeOnly && academicSessionId ? academicSessionId : undefined,
       });
       if (guardRes.data) setGuardians(guardRes.data);
     } catch (err: unknown) {
@@ -96,7 +98,7 @@ export function GlobalGuardiansTab({ academicSessionId }: { academicSessionId?: 
     } finally {
       setIsLoading(false);
     }
-  }, [search, statusFilter]);
+  }, [search, statusFilter, sessionScopeOnly, academicSessionId]);
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -318,6 +320,16 @@ export function GlobalGuardiansTab({ academicSessionId }: { academicSessionId?: 
             <option value="inactive">Inactive</option>
             <option value="suspended">Suspended</option>
           </select>
+          {academicSessionId && (
+            <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-600 px-3 py-2 rounded-xl border border-slate-200 bg-white cursor-pointer">
+              <input
+                type="checkbox"
+                checked={sessionScopeOnly}
+                onChange={(e) => setSessionScopeOnly(e.target.checked)}
+              />
+              <span>Current Session Families Only</span>
+            </label>
+          )}
         </div>
 
         <Button

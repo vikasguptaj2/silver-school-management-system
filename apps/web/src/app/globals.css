@@ -57,6 +57,29 @@
     background: #ffffff !important;
   }
 
+  body.printing-modal .portal-layout-wrapper {
+    display: none !important;
+  }
+
+  body.printing-modal .modal-print-portal {
+    position: static !important;
+    inset: auto !important;
+    background: #ffffff !important;
+    backdrop-filter: none !important;
+    padding: 0 !important;
+    display: block !important;
+    height: auto !important;
+  }
+
+  body.printing-modal .modal-print-dialog {
+    max-height: none !important;
+    max-width: 100% !important;
+    width: 100% !important;
+    box-shadow: none !important;
+    border: none !important;
+    overflow: visible !important;
+  }
+
   @page {
     size: A4 portrait;
     margin: 15mm;

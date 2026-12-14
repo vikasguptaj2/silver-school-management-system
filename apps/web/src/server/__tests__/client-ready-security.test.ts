@@ -4,6 +4,60 @@ import { resolvePortalPath, resolvePortalRole } from '@sdicusasa/shared';
 const state = {
   targetMemberships: [] as Array<{ role: string; status: string }>,
   queries: [] as Array<{ text: string; params: unknown[] }>,
+  teacherSectionAllocated: true,
+  teacherSubjectAllocations: ['sec-10a'] as string[],
+  teacherStudentAssigned: true,
+  examSubjectRow: {
+    id: 'es-1',
+    exam_id: 'ex-1',
+    class_offering_id: 'off-10',
+    subject_id: 'sub-math',
+    max_marks: 100,
+    is_published: false,
+    exam_status: 'reviewed',
+    session_status: 'active',
+  },
+  studentDocs: [
+    {
+      id: 'sd-1',
+      student_id: 'stu-1',
+      academic_session_id: 'sess-2026',
+      media_asset_id: 'asset-1',
+      document_type: 'student_photo',
+      title: 'Passport Photo',
+      version_number: 1,
+      verification_status: 'verified',
+      is_visible_to_student: true,
+      is_visible_to_guardian: true,
+      status: 'active',
+    },
+    {
+      id: 'sd-2',
+      student_id: 'stu-1',
+      academic_session_id: 'sess-2026',
+      media_asset_id: 'asset-2',
+      document_type: 'birth_certificate',
+      title: 'Birth Certificate',
+      version_number: 1,
+      verification_status: 'verified',
+      is_visible_to_student: true,
+      is_visible_to_guardian: true,
+      status: 'active',
+    },
+    {
+      id: 'sd-3',
+      student_id: 'stu-1',
+      academic_session_id: 'sess-2026',
+      media_asset_id: 'asset-3',
+      document_type: 'report_card',
+      title: 'Term 1 Report Card',
+      version_number: 1,
+      verification_status: 'verified',
+      is_visible_to_student: true,
+      is_visible_to_guardian: true,
+      status: 'active',
+    },
+  ],
 };
 
 vi.mock('../db/pool', async (importOriginal) => {
@@ -80,6 +134,24 @@ vi.mock('../db/pool', async (importOriginal) => {
         rowCount: 2,
       };
     }
+    if (text.includes('SELECT DISTINCT ta.section_id')) {
+      return {
+        rows: state.teacherSubjectAllocations.map((section_id) => ({ section_id })),
+        rowCount: state.teacherSubjectAllocations.length,
+      };
+    }
+    if (text.includes('FROM public.teacher_allocations') && text.includes('academic_session_id = $3')) {
+      return state.teacherSectionAllocated ? { rows: [{ id: 'ta-1' }], rowCount: 1 } : { rows: [], rowCount: 0 };
+    }
+    if (text.includes('JOIN public.teacher_allocations ta') && text.includes('se.student_id = $2')) {
+      return state.teacherStudentAssigned ? { rows: [{ id: 'ta-1' }], rowCount: 1 } : { rows: [], rowCount: 0 };
+    }
+    if (text.includes('FROM public.exam_subjects es')) {
+      return { rows: [state.examSubjectRow], rowCount: 1 };
+    }
+    if (text.includes('FROM public.student_documents sd')) {
+      return { rows: state.studentDocs, rowCount: state.studentDocs.length };
+    }
     if (text.includes('FROM public.notices')) {
       return {
         rows: [
@@ -126,6 +198,16 @@ import {
   updateStaffRolesAndPermissions,
   type AuthenticatedActor,
 } from '../auth/auth.service';
+import {
+  assertStudentDocumentAccess,
+  assertTeacherSectionScope,
+  assertTeacherSubjectScope,
+  hasPermission,
+  hasTeacherTaskScope,
+} from '../authorization';
+import { listScopedNotices } from '../modules/communication/communication.service';
+import { submitSubjectMarks } from '../modules/results/results.service';
+import { listStudentDocuments } from '../modules/students/students.service';
 import { getTeacherDashboardSummary } from '../modules/operations/teacher-dashboard.service';
 
 function makeActor(overrides: Partial<AuthenticatedActor> = {}): AuthenticatedActor {
@@ -153,6 +235,19 @@ describe('Client-ready portal authorization & Teacher dashboard aggregation', ()
   beforeEach(() => {
     state.targetMemberships = [{ role: 'teacher', status: 'active' }];
     state.queries = [];
+    state.teacherSectionAllocated = true;
+    state.teacherSubjectAllocations = ['sec-10a'];
+    state.teacherStudentAssigned = true;
+    state.examSubjectRow = {
+      id: 'es-1',
+      exam_id: 'ex-1',
+      class_offering_id: 'off-10',
+      subject_id: 'sub-math',
+      max_marks: 100,
+      is_published: false,
+      exam_status: 'reviewed',
+      session_status: 'active',
+    };
   });
 
   it('maps delegated office roles to admin portal shell while preserving least-privilege activeRole & permissions', () => {
@@ -240,8 +335,23 @@ describe('Client-ready portal authorization & Teacher dashboard aggregation', ()
     const scopedProfile = await getUserAccessProfile('school-1', 'target-user-1', delegatedManager);
     expect(scopedProfile.canAssignAdminRole).toBe(false);
     expect(scopedProfile.availableRoleOptions).toEqual(['teacher']);
-    expect(scopedProfile.availablePermissions.map((p) => p.key)).toEqual(['students.read', 'teachers.manage']);
+    expect(scopedProfile.availablePermissions.map((p) => p.key)).toEqual([
+      'academics.teacher',
+      'students.read',
+      'teachers.manage',
+    ]);
     expect(scopedProfile.availablePermissions.some((p) => p.key === 'finance.manage' || p.key === 'exams.manage')).toBe(false);
+
+    state.targetMemberships = [{ role: 'teacher', status: 'active' }];
+    await expect(
+      updateStaffRolesAndPermissions({
+        actor: delegatedManager,
+        targetUserId: 'target-user-1',
+        roles: ['teacher'],
+        permissions: ['academics.teacher'],
+        requestId: 'req-scoped-teacher-1',
+      })
+    ).resolves.toMatchObject({ userId: 'target-user-1' });
 
     const ownerProfile = await getUserAccessProfile('school-1', 'target-user-1', makeActor());
     expect(ownerProfile.canAssignAdminRole).toBe(true);
@@ -287,5 +397,125 @@ describe('Client-ready portal authorization & Teacher dashboard aggregation', ()
     expect(summary.sectionAttendanceToday[0].isCompleted).toBe(true);
     expect(summary.sectionAttendanceToday[1].isPending).toBe(true);
     expect(summary.recentNotices).toHaveLength(1);
+  });
+
+  it('prevents active teachers from bypassing school-wide permissions while honoring allocation-scoped tasks', async () => {
+    const teacherActor = makeActor({
+      activeRole: 'teacher',
+      availableRoles: ['teacher'],
+      teacherId: 'teacher-1',
+      permissions: new Set(['academics.teacher', 'students.read', 'exams.manage']),
+    });
+
+    // Under activeRole === 'teacher', school-wide permissions must never succeed
+    expect(hasPermission(teacherActor, 'students.read')).toBe(false);
+    expect(hasPermission(teacherActor, 'exams.manage')).toBe(false);
+    expect(hasPermission(teacherActor, 'academics.manage')).toBe(false);
+    expect(hasTeacherTaskScope(teacherActor, 'attendance')).toBe(true);
+    expect(hasTeacherTaskScope(teacherActor, 'marks')).toBe(true);
+
+    // Unassigned section is denied cleanly with 403
+    state.teacherSectionAllocated = false;
+    await expect(
+      assertTeacherSectionScope(teacherActor, 'sess-2026', 'sec-unassigned', 'attendance')
+    ).rejects.toMatchObject({ httpStatus: 403 });
+
+    // Assigned section passes cleanly
+    state.teacherSectionAllocated = true;
+    await expect(
+      assertTeacherSectionScope(teacherActor, 'sess-2026', 'sec-10a', 'attendance')
+    ).resolves.toBeUndefined();
+
+    // Subject marks entry rejects unassigned sections cleanly with 403
+    state.teacherSubjectAllocations = ['sec-10a'];
+    await expect(
+      assertTeacherSubjectScope(teacherActor, 'es-1', ['sec-unassigned'])
+    ).rejects.toMatchObject({ httpStatus: 403 });
+    await expect(
+      assertTeacherSubjectScope(teacherActor, 'es-1', ['sec-10a'])
+    ).resolves.toMatchObject({ unrestricted: false });
+  });
+
+  it('locks exam marks mutations once reviewed by examination authority (even before publish)', async () => {
+    const teacherActor = makeActor({
+      activeRole: 'teacher',
+      availableRoles: ['teacher'],
+      teacherId: 'teacher-1',
+      permissions: new Set(['academics.teacher']),
+    });
+    state.examSubjectRow.exam_status = 'reviewed';
+    state.examSubjectRow.is_published = false;
+
+    await expect(
+      submitSubjectMarks({
+        actor: teacherActor,
+        examSubjectId: 'es-1',
+        submitForReview: true,
+        entries: [
+          {
+            enrollmentId: 'enr-1',
+            assessmentStatus: 'present',
+            marksObtained: 88,
+          },
+        ],
+        requestId: 'req-lock-reviewed-1',
+      })
+    ).rejects.toMatchObject({ httpStatus: 409 });
+  });
+
+  it('enforces guardian access_scope and teacher document restrictions across permanent student vault & notices', async () => {
+    const feesOnlyGuardian = makeActor({
+      activeRole: 'guardian',
+      availableRoles: ['guardian'],
+      guardianId: 'grd-1',
+      permissions: new Set(['guardian.self']),
+      linkedStudentIds: new Set(['stu-1']),
+      linkedStudentScopes: new Map([['stu-1', 'fees_only']]),
+    });
+
+    const academicsOnlyGuardian = makeActor({
+      activeRole: 'guardian',
+      availableRoles: ['guardian'],
+      guardianId: 'grd-2',
+      permissions: new Set(['guardian.self']),
+      linkedStudentIds: new Set(['stu-1']),
+      linkedStudentScopes: new Map([['stu-1', 'academics_only']]),
+    });
+
+    const teacherActor = makeActor({
+      activeRole: 'teacher',
+      availableRoles: ['teacher'],
+      teacherId: 'teacher-1',
+      permissions: new Set(['academics.teacher']),
+    });
+
+    await expect(assertStudentDocumentAccess(feesOnlyGuardian, 'stu-1', 'report_card')).rejects.toMatchObject({
+      httpStatus: 403,
+    });
+    await expect(
+      assertStudentDocumentAccess(feesOnlyGuardian, 'stu-1', 'student_document', {
+        guardianVisible: true,
+        documentType: 'student_photo',
+      })
+    ).rejects.toMatchObject({ httpStatus: 403 });
+
+    // fees_only guardian receives empty document vault (zero non-financial documents)
+    const feesOnlyDocs = await listStudentDocuments(feesOnlyGuardian, 'stu-1');
+    expect(feesOnlyDocs).toEqual([]);
+
+    // academics_only guardian receives academic docs & photo, never identity certificates like birth_certificate
+    const acadDocs = await listStudentDocuments(academicsOnlyGuardian, 'stu-1');
+    expect(acadDocs.map((d) => d.document_type)).toEqual(['student_photo', 'report_card']);
+
+    // teacher receives only student_photo and report_card for assigned students
+    const teacherDocs = await listStudentDocuments(teacherActor, 'stu-1');
+    expect(teacherDocs.map((d) => d.document_type)).toEqual(['student_photo', 'report_card']);
+
+    // fees_only guardian must not receive academic 'students' or 'class_section' notices
+    state.queries = [];
+    await listScopedNotices(feesOnlyGuardian);
+    const noticeQuery = state.queries.find((q) => q.text.includes('FROM public.notices'));
+    expect(noticeQuery?.params[1]).toEqual(['public', 'all', 'guardians']);
+    expect(noticeQuery?.text).not.toContain("n.target_audience = 'class_section'");
   });
 });

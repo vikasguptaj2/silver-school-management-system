@@ -170,6 +170,7 @@ export default function AdminSettingsPage() {
           setProfileForm((prev) => ({
             ...prev,
             ...s,
+            name: s.name || s.schoolName || prev.name,
             altPhone: s.altPhone || s.alternatePhone || prev.altPhone,
             alternatePhone: s.alternatePhone || s.altPhone || prev.alternatePhone,
           }));
@@ -249,6 +250,7 @@ export default function AdminSettingsPage() {
     try {
       const payload = {
         ...profileForm,
+        schoolName: profileForm.name,
         altPhone: profileForm.alternatePhone || profileForm.altPhone,
         alternatePhone: profileForm.alternatePhone || profileForm.altPhone,
       };

@@ -72,7 +72,14 @@ export function PortalSidebar({ role, onClose }: PortalSidebarProps) {
     if (canAccessNavItem(['academics.manage'])) return '/admin/classes';
     if (canAccessNavItem(['attendance.read', 'attendance.manage'])) return '/admin/attendance';
     if (canAccessNavItem(['exams.manage'])) return '/admin/results';
+    if (canAccessNavItem(['promotions.manage'])) return '/admin/promotions';
     return '/admin/classes';
+  };
+
+  const resolveWebsiteHref = () => {
+    if (canAccessNavItem(['content.manage'])) return '/admin/notices';
+    if (canAccessNavItem(['settings.manage'])) return '/admin/curriculum';
+    return '/admin/notices';
   };
 
   const adminNavItems: {
@@ -108,7 +115,7 @@ export function PortalSidebar({ role, onClose }: PortalSidebarProps) {
       label: 'Academics',
       href: resolveAcademicsHref(),
       icon: BookOpen,
-      requiredAny: ['academics.manage', 'attendance.read', 'attendance.manage', 'exams.manage'],
+      requiredAny: ['academics.manage', 'attendance.read', 'attendance.manage', 'exams.manage', 'promotions.manage'],
       matchPrefixes: [
         '/admin/classes',
         '/admin/attendance',
@@ -126,9 +133,9 @@ export function PortalSidebar({ role, onClose }: PortalSidebarProps) {
     },
     {
       label: 'Website',
-      href: '/admin/notices',
+      href: resolveWebsiteHref(),
       icon: Globe,
-      requiredAny: ['content.manage'],
+      requiredAny: ['content.manage', 'settings.manage'],
       matchPrefixes: ['/admin/notices', '/admin/gallery', '/admin/contact', '/admin/curriculum'],
     },
     {

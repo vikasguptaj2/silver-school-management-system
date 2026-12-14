@@ -431,6 +431,58 @@ export default function AdminFeesPage() {
   }, [selectedSessionId, effectiveMonth]);
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const sp = new URLSearchParams(window.location.search);
+    const paramTab = sp.get('tab');
+    const paramStudentId = sp.get('studentId');
+    const validTabs = new Set(['collect', 'dues', 'tariffs', 'receipts', 'closing', 'reconciliation']);
+    let aborted = false;
+
+    const timer = setTimeout(() => {
+      if (paramStudentId) {
+        setCounterStudentId(paramStudentId);
+        setActiveTab(
+          paramTab && validTabs.has(paramTab)
+            ? (paramTab as 'collect' | 'dues' | 'tariffs' | 'receipts' | 'closing' | 'reconciliation')
+            : 'collect'
+        );
+        api.students
+          .getHistory(paramStudentId)
+          .then((res) => {
+            if (aborted || !res.data?.student) return;
+            const stu = res.data.student as {
+              id: string;
+              admissionNumber?: string;
+              firstName?: string;
+              lastName?: string;
+            };
+            const enr = (res.data.enrollments?.[0] || null) as {
+              className?: string;
+              sectionName?: string;
+            } | null;
+            setCounterStudentInfo({
+              id: stu.id,
+              admissionNumber: stu.admissionNumber || '',
+              firstName: stu.firstName || '',
+              lastName: stu.lastName || '',
+              class: enr?.className
+                ? { name: enr.sectionName ? `${enr.className} - ${enr.sectionName}` : enr.className }
+                : null,
+            });
+          })
+          .catch(() => undefined);
+      } else if (paramTab && validTabs.has(paramTab)) {
+        setActiveTab(paramTab as 'collect' | 'dues' | 'tariffs' | 'receipts' | 'closing' | 'reconciliation');
+      }
+    }, 0);
+
+    return () => {
+      aborted = true;
+      clearTimeout(timer);
+    };
+  }, []);
+
+  useEffect(() => {
     const controller = new AbortController();
     fetch('/api/v1/health', { signal: controller.signal })
       .then((r) => (r.ok ? r.json() : null))

@@ -1,6 +1,6 @@
 import { ERROR_CODES } from '@sdicusasa/shared';
 import { type AuthenticatedActor, adminSetPasswordForUser } from '../../auth/auth.service';
-import { assertStudentProfileAccess, requirePermission } from '../../auth/guards';
+import { assertStudentProfileAccess, hasTeacherTaskScope, requirePermission } from '../../auth/guards';
 import { dbQuery, enqueueOutboxEvent, withRlsTransaction, withTransaction, writeAuditLog } from '../../db/pool';
 import { DomainError } from '../../observability/http';
 import { resolveSessionYearCode } from '../academics/session-year';
@@ -29,6 +29,13 @@ export async function listScopedStudents(
   let idx = 2;
 
   if (actor.activeRole === 'teacher') {
+    if (!hasTeacherTaskScope(actor, 'roster')) {
+      throw new DomainError({
+        code: ERROR_CODES.ACCESS_DENIED,
+        message: 'Teacher classroom capability is required to view student rosters.',
+        httpStatus: 403,
+      });
+    }
     if (!actor.teacherId) return { items: [], meta: { page, limit, total: 0, totalPages: 1 } };
     conditions.push(`EXISTS (
       SELECT 1 FROM public.teacher_allocations ta
@@ -92,11 +99,22 @@ export async function listScopedStudents(
       );
 
       const itemsRes = await client.query(
-        `SELECT s.id, s.admission_number, s.first_name, s.middle_name, s.last_name, s.gender, s.date_of_birth,
-                s.identity_status, s.provisioning_status, s.provisioning_error,
+        `SELECT s.id, s.admission_number, s.first_name, s.middle_name, s.last_name, s.gender,
+                s.date_of_birth::text, s.identity_status, s.provisioning_status, s.provisioning_error,
                 se.id AS enrollment_id, se.academic_session_id, sess.name AS session_name,
                 se.class_offering_id, c.name AS class_name, sec.id AS section_id, sec.name AS section_name,
-                se.roll_number, se.status AS enrollment_status
+                se.roll_number, se.status AS enrollment_status,
+                (
+                  SELECT g.full_name
+                  FROM public.student_guardians sg
+                  JOIN public.guardians g ON g.id = sg.guardian_id
+                  WHERE sg.school_id = s.school_id
+                    AND sg.student_id = s.id
+                    AND sg.verification_status = 'verified'
+                    AND sg.revoked_at IS NULL
+                  ORDER BY sg.is_primary DESC, sg.created_at ASC
+                  LIMIT 1
+                ) AS father_name
          FROM public.students s
          JOIN public.student_enrollments se ON se.student_id = s.id AND se.school_id = s.school_id
          JOIN public.academic_sessions sess ON sess.id = se.academic_session_id
@@ -174,7 +192,7 @@ export async function getStudentWithEnrollmentHistory(actor: AuthenticatedActor,
 
 export async function listGuardiansForAdmin(
   actor: AuthenticatedActor,
-  filters?: { search?: string; status?: string }
+  filters?: { search?: string; status?: string; academicSessionId?: string }
 ) {
   requirePermission(actor, 'students.read');
 
@@ -182,6 +200,20 @@ export async function listGuardiansForAdmin(
   const values: unknown[] = [actor.schoolId];
   let idx = 2;
 
+  if (filters?.academicSessionId) {
+    conditions.push(
+      `EXISTS (
+        SELECT 1 FROM public.student_guardians sg3
+        JOIN public.student_enrollments se3
+          ON se3.school_id = sg3.school_id
+         AND se3.student_id = sg3.student_id
+        WHERE sg3.school_id = g.school_id
+          AND sg3.guardian_id = g.id
+          AND se3.academic_session_id = $${idx++}
+      )`
+    );
+    values.push(filters.academicSessionId);
+  }
   if (filters?.status && filters.status !== 'all') {
     conditions.push(`g.status = $${idx++}`);
     values.push(filters.status);
@@ -247,6 +279,40 @@ export async function listGuardiansForAdmin(
   return res.rows;
 }
 
+async function resolveOrAssignGuardianCode(params: {
+  schoolId: string;
+  loginEmail: string;
+  normalizedPhone: string;
+  profileId?: string | null;
+}): Promise<string> {
+  const existingGuardianCode = await dbQuery<{ identifier_normalized: string }>(
+    `SELECT li.identifier_normalized
+     FROM public.login_identifiers li
+     JOIN public.profiles p ON p.id = li.user_id
+     WHERE li.school_id = $1
+       AND li.identifier_type = 'staff_code'
+       AND li.is_active = true
+       AND (
+         lower(p.email) = $2
+         OR ($4::uuid IS NOT NULL AND li.user_id = $4)
+         OR li.user_id IN (
+           SELECT profile_id FROM public.guardians WHERE school_id = $1 AND phone = $3 AND profile_id IS NOT NULL
+         )
+       )
+     LIMIT 1`,
+    [params.schoolId, params.loginEmail, params.normalizedPhone, params.profileId ?? null]
+  );
+  const existing = existingGuardianCode.rows[0]?.identifier_normalized?.toUpperCase();
+  if (existing) {
+    return existing;
+  }
+  const seqRes = await dbQuery<{ code: string }>(
+    `SELECT public.app_next_sequence_number($1, 'guardian_code', 'GRD-') AS code`,
+    [params.schoolId]
+  );
+  return seqRes.rows[0]!.code;
+}
+
 export async function inviteAndLinkGuardian(params: {
   actor: AuthenticatedActor;
   studentId: string;
@@ -271,27 +337,11 @@ export async function inviteAndLinkGuardian(params: {
 
   const normalizedPhone = params.phone.replace(/\s+/g, '');
   const loginEmail = (params.email || `${normalizedPhone}@guardian.${params.actor.schoolCode.toLowerCase()}.local`).toLowerCase();
-
-  // Reuse existing Guardian ID (staff_code) if this guardian already has a profile, else generate GRD-XXXX
-  const existingGuardianCode = await dbQuery<{ identifier_normalized: string }>(
-    `SELECT li.identifier_normalized
-     FROM public.login_identifiers li
-     JOIN public.profiles p ON p.id = li.user_id
-     WHERE li.school_id = $1 AND li.identifier_type = 'staff_code'
-       AND (lower(p.email) = $2 OR li.user_id IN (
-         SELECT profile_id FROM public.guardians WHERE school_id = $1 AND phone = $3 AND profile_id IS NOT NULL
-       ))
-     LIMIT 1`,
-    [params.actor.schoolId, loginEmail, normalizedPhone]
-  );
-  let guardianCode = existingGuardianCode.rows[0]?.identifier_normalized?.toUpperCase() || '';
-  if (!guardianCode) {
-    const seqRes = await dbQuery<{ code: string }>(
-      `SELECT public.app_next_sequence_number($1, 'guardian_code', 'GRD-') AS code`,
-      [params.actor.schoolId]
-    );
-    guardianCode = seqRes.rows[0]!.code;
-  }
+  const guardianCode = await resolveOrAssignGuardianCode({
+    schoolId: params.actor.schoolId,
+    loginEmail,
+    normalizedPhone,
+  });
 
   const authInfo = await provisionAuthProfileIfNeeded({
     schoolId: params.actor.schoolId,
@@ -389,11 +439,12 @@ export async function provisionAndVerifyGuardianById(params: {
 
   const normalizedPhone = g.phone.replace(/\s+/g, '');
   const loginEmail = (g.email || `${normalizedPhone}@guardian.${params.actor.schoolCode.toLowerCase()}.local`).toLowerCase();
-  const seqRes = await dbQuery<{ code: string }>(
-    `SELECT public.app_next_sequence_number($1, 'guardian_code', 'GRD-') AS code`,
-    [params.actor.schoolId]
-  );
-  const guardianCode = seqRes.rows[0]!.code;
+  const guardianCode = await resolveOrAssignGuardianCode({
+    schoolId: params.actor.schoolId,
+    loginEmail,
+    normalizedPhone,
+    profileId: g.profile_id,
+  });
 
   const authInfo = await provisionAuthProfileIfNeeded({
     schoolId: params.actor.schoolId,
@@ -819,6 +870,7 @@ export async function updateStudentRecord(params: {
   pincode?: string;
   bloodGroup?: string | null;
   identityStatus?: 'active' | 'graduated' | 'transferred' | 'withdrawn' | 'inactive';
+  academicSessionId?: string;
   sectionId?: string;
   rollNumber?: string | null;
   requestId: string;
@@ -871,51 +923,78 @@ export async function updateStudentRecord(params: {
         id: string;
         section_id: string;
         class_offering_id: string;
+        academic_session_id: string;
+        session_status: string;
         status: string;
       }>(
-        `SELECT se.id, se.section_id, se.class_offering_id, se.status
+        `SELECT se.id, se.section_id, se.class_offering_id, se.academic_session_id,
+                sess.status AS session_status, se.status
          FROM public.student_enrollments se
          JOIN public.academic_sessions sess ON sess.id = se.academic_session_id
-         WHERE se.school_id = $1 AND se.student_id = $2 AND sess.is_default = true
+         WHERE se.school_id = $1
+           AND se.student_id = $2
+           AND (
+             ($3::uuid IS NOT NULL AND se.academic_session_id = $3)
+             OR ($3::uuid IS NULL AND sess.is_default = true)
+           )
          FOR UPDATE`,
-        [params.actor.schoolId, params.studentId]
+        [params.actor.schoolId, params.studentId, params.academicSessionId ?? null]
       );
       const enr = enrRes.rows[0];
-      if (enr) {
-        let nextOfferingId = enr.class_offering_id;
-        if (params.sectionId && params.sectionId !== enr.section_id) {
-          const validatedSec = await assertSectionCapacityAvailable(client, {
-            schoolId: params.actor.schoolId,
-            sectionId: params.sectionId,
-            excludeEnrollmentId: enr.id,
-            rollNumber: params.rollNumber ?? null,
-          });
-          nextOfferingId = validatedSec.class_offering_id;
-        } else if (params.rollNumber !== undefined) {
-          await assertSectionCapacityAvailable(client, {
-            schoolId: params.actor.schoolId,
-            sectionId: enr.section_id,
-            excludeEnrollmentId: enr.id,
-            rollNumber: params.rollNumber,
+      if (!enr) {
+        throw new DomainError({
+          code: ERROR_CODES.RESOURCE_NOT_FOUND,
+          message: 'Student enrollment record not found for the specified academic session.',
+          httpStatus: 404,
+        });
+      }
+      if (enr.session_status === 'archived') {
+        throw new DomainError({
+          code: ERROR_CODES.SESSION_LOCKED,
+          message: 'Cannot modify student section or roll number in an archived academic session.',
+          httpStatus: 409,
+        });
+      }
+      let nextOfferingId = enr.class_offering_id;
+      if (params.sectionId && params.sectionId !== enr.section_id) {
+        const validatedSec = await assertSectionCapacityAvailable(client, {
+          schoolId: params.actor.schoolId,
+          sectionId: params.sectionId,
+          excludeEnrollmentId: enr.id,
+          rollNumber: params.rollNumber ?? null,
+        });
+        if (validatedSec.academic_session_id !== enr.academic_session_id) {
+          throw new DomainError({
+            code: ERROR_CODES.VALIDATION_FAILED,
+            message: 'Selected section does not belong to the enrollment academic session.',
+            httpStatus: 400,
           });
         }
+        nextOfferingId = validatedSec.class_offering_id;
+      } else if (params.rollNumber !== undefined) {
+        await assertSectionCapacityAvailable(client, {
+          schoolId: params.actor.schoolId,
+          sectionId: enr.section_id,
+          excludeEnrollmentId: enr.id,
+          rollNumber: params.rollNumber,
+        });
+      }
+      await client.query(
+        `UPDATE public.student_enrollments
+         SET section_id = COALESCE($3, section_id),
+             class_offering_id = $4,
+             roll_number = COALESCE($5, roll_number),
+             version = version + 1,
+             updated_at = now()
+         WHERE id = $1 AND school_id = $2`,
+        [enr.id, params.actor.schoolId, params.sectionId ?? null, nextOfferingId, params.rollNumber ?? null]
+      );
+      if (params.sectionId && params.sectionId !== enr.section_id) {
         await client.query(
-          `UPDATE public.student_enrollments
-           SET section_id = COALESCE($3, section_id),
-               class_offering_id = $4,
-               roll_number = COALESCE($5, roll_number),
-               version = version + 1,
-               updated_at = now()
-           WHERE id = $1 AND school_id = $2`,
-          [enr.id, params.actor.schoolId, params.sectionId ?? null, nextOfferingId, params.rollNumber ?? null]
+          `INSERT INTO public.enrollment_events (school_id, enrollment_id, event_type, from_offering_id, to_offering_id, from_section_id, to_section_id, from_status, to_status, reason, actor_id)
+           VALUES ($1, $2, 'section_transfer', $3, $4, $5, $6, $7, $7, 'Section updated by administrator', $8)`,
+          [params.actor.schoolId, enr.id, enr.class_offering_id, nextOfferingId, enr.section_id, params.sectionId, enr.status, params.actor.userId]
         );
-        if (params.sectionId && params.sectionId !== enr.section_id) {
-          await client.query(
-            `INSERT INTO public.enrollment_events (school_id, enrollment_id, event_type, from_offering_id, to_offering_id, from_section_id, to_section_id, from_status, to_status, reason, actor_id)
-             VALUES ($1, $2, 'section_transfer', $3, $4, $5, $6, $7, $7, 'Section updated by administrator', $8)`,
-            [params.actor.schoolId, enr.id, enr.class_offering_id, nextOfferingId, enr.section_id, params.sectionId, enr.status, params.actor.userId]
-          );
-        }
       }
     }
 
@@ -1074,10 +1153,10 @@ export async function listStudentDocuments(
       if (scope === 'academics_only') {
         return ['report_card', 'certificate', 'student_photo', 'previous_marksheet'].includes(doc.document_type);
       }
-      return ['certificate'].includes(doc.document_type);
+      return false;
     }
     if (actor.activeRole === 'teacher') {
-      return ['student_photo', 'report_card'].includes(doc.document_type);
+      return hasTeacherTaskScope(actor, 'roster') && ['student_photo', 'report_card'].includes(doc.document_type);
     }
     return true;
   });

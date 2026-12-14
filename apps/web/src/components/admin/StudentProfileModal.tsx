@@ -276,7 +276,7 @@ export function StudentProfileModal({
               </div>
               <div className="px-2.5 py-1.5 rounded-lg bg-white/10">
                 <span className="text-slate-300 block">Fee Dues</span>
-                <strong>{feeStatement ? formatCurrency(feeStatement.summary.totalOutstandingPaise) : '--'}</strong>
+                <strong>{feeStatement ? formatCurrency((feeStatement.summary.totalOutstandingPaise || 0) / 100) : '--'}</strong>
               </div>
               <div className="px-2.5 py-1.5 rounded-lg bg-white/10">
                 <span className="text-slate-300 block">Documents</span>
@@ -451,15 +451,15 @@ export function StudentProfileModal({
                     <div className="grid grid-cols-3 gap-3">
                       <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
                         <span className="text-slate-500 block">Total Billed</span>
-                        <strong>{formatCurrency(feeStatement.summary.totalDuePaise)}</strong>
+                        <strong>{formatCurrency((feeStatement.summary.totalDuePaise || 0) / 100)}</strong>
                       </div>
                       <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200">
                         <span className="text-emerald-700 block">Paid</span>
-                        <strong className="text-emerald-900">{formatCurrency(feeStatement.summary.totalPaidPaise)}</strong>
+                        <strong className="text-emerald-900">{formatCurrency((feeStatement.summary.totalPaidPaise || 0) / 100)}</strong>
                       </div>
                       <div className="p-3 rounded-xl bg-rose-50 border border-rose-200">
                         <span className="text-rose-700 block">Outstanding</span>
-                        <strong className="text-rose-900">{formatCurrency(feeStatement.summary.totalOutstandingPaise)}</strong>
+                        <strong className="text-rose-900">{formatCurrency((feeStatement.summary.totalOutstandingPaise || 0) / 100)}</strong>
                       </div>
                     </div>
                     <div className="flex justify-end">

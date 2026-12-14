@@ -30,6 +30,8 @@ export async function GET(req: NextRequest, context: { params: Promise<{ id: str
           'Content-Disposition': `${file.download ? 'attachment' : 'inline'}; filename="${file.fileName}"`,
           'Cache-Control': 'private, no-store, max-age=0',
           'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'SAMEORIGIN',
+          'Content-Security-Policy': "frame-ancestors 'self'",
           'X-Request-Id': requestId,
         },
       });

@@ -1,11 +1,11 @@
 # Hosted Supabase, Integrations & Environment Setup Guide
 
-This guide covers running **SMS 2.0** against a **new, isolated hosted Supabase project** (no local PostgreSQL setup needed on Windows/macOS developer machines), plus **Cloudinary**, **Razorpay Test Mode**, and **initial administrator provisioning**.
+This guide covers running **SMS 2.0** against a **new, isolated hosted Supabase project** (no local PostgreSQL setup needed on Windows/macOS developer machines), plus **Cloudinary Document Management**, **Deferred Razorpay / Active Cash Billing**, and **initial administrator provisioning**.
 
 > **CRITICAL SAFETY RULES**
 > - Never point local dev, testing, or `setup-local-db.mjs` at a pre-existing production database.
 > - **Never** run `supabase/local_postgres_init.sql` against hosted Supabase (Supabase provides `auth.users`, `auth.uid()`, and roles natively).
-> - Never run `supabase/seed.sql` against a live school database (`seed.sql` is strictly for isolated demo/CI verification and creates synthetic test fixtures).
+> - Never run `supabase/seed.sql` or `scripts/seed-client-demo.mjs` against a live school production database (they populate synthetic demonstration/test data).
 
 ---
 
@@ -22,15 +22,22 @@ Create `apps/web/.env.local` (gitignored) from `.env.example`, and configure the
 | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Public | Supabase `anon` / publishable key (`sb_publishable_...`). |
 | `SUPABASE_SECRET_KEY` | **Secret** | Supabase service-role secret key (`sb_secret_...`). Server-only! |
 | `DATABASE_URL` | **Secret** | PostgreSQL URI (Transaction Pooler `:6543` for Vercel serverless or Direct `:5432` for migrations/provisioning). |
+| `DATABASE_SSL_CA` | Server | Path to Supabase Root CA certificate (e.g. `supabase/certs/supabase-ca.crt` downloaded from Supabase Dashboard -> Database -> SSL Configuration). |
+| `DATABASE_SSL_MODE` | Server (`verify-full`) | Enforces full TLS certificate verification against hosted Supabase. |
 | `AUTH_COOKIE_SECRET` | **Secret** | Random secret >= 32 characters (required in `demo`, `staging`, and `production`). |
 | `NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME` | Public | Cloudinary cloud name for client uploads. |
 | `CLOUDINARY_CLOUD_NAME` | Server | Cloudinary cloud name. |
 | `CLOUDINARY_API_KEY` | **Secret** | Cloudinary API key. |
 | `CLOUDINARY_API_SECRET` | **Secret** | Cloudinary API secret for upload signing & authoritative asset verification. |
 | `CLOUDINARY_UPLOAD_FOLDER` | Server | Upload root folder (e.g. `sms-dev` or `sms-prod`). |
-| `NEXT_PUBLIC_RAZORPAY_KEY_ID` | Public | **Must start with `rzp_test_`** outside production (`rzp_live_*` is rejected). |
-| `RAZORPAY_KEY_SECRET` | **Secret** | Razorpay test key secret. |
-| `RAZORPAY_WEBHOOK_SECRET` | **Secret** | Razorpay webhook HMAC secret (`/api/v1/webhooks/razorpay`). |
+| `CLOUDINARY_FOLDER_MODE` | Server (`dynamic` / `fixed`) | Uses `asset_folder` for Cloudinary dynamic-folder environments and `folder` for fixed-folder environments. |
+| `ADMISSION_DRAFT_TTL_DAYS` | Server (default `7`) | Retention lifetime of unsubmitted public admission drafts. |
+| `DOCUMENT_ACCESS_TTL_SECONDS` | Server (default `120`) | Short-lived signed URL lifetime for private document preview/download. |
+| `ORPHAN_ASSET_GRACE_HOURS` | Server (default `24`) | Grace period before unattached draft/orphan assets become eligible for cleanup. |
+| `ENABLE_ONLINE_PAYMENT_ACTIVATION` | Server (`false` when deferred) | Set `false` to keep Razorpay checkout/UI deferred while cash counter collection runs cleanly. |
+| `NEXT_PUBLIC_RAZORPAY_KEY_ID` | Public | Optional when deferred. **Must start with `rzp_test_`** outside production (`rzp_live_*` is rejected). |
+| `RAZORPAY_KEY_SECRET` | **Secret** | Optional when deferred. Razorpay key secret. |
+| `RAZORPAY_WEBHOOK_SECRET` | **Secret** | Optional when deferred. Razorpay webhook HMAC secret (`/api/v1/webhooks/razorpay`). |
 | `CRON_SECRET` | **Secret** | Bearer token protecting `/api/cron/outbox` and `/api/cron/reconcile-payments`. |
 
 ### Isolated Local Auth Fallback (CI / Docker PostgreSQL Only)
@@ -45,17 +52,27 @@ Local PostgreSQL password fallback (`auth.users` + `pgcrypto`) is **disabled by 
 
 ## 2. Apply Canonical Database Migrations to Hosted Supabase
 
-Using Supabase CLI (linked to your **new** project ref):
+Using Supabase CLI with explicit `--db-url` / `--remote` targeting against your isolated project:
 
 ```powershell
-supabase link --project-ref YOUR_NEW_PROJECT_REF
-pnpm db:supabase-push
+pnpm dlx supabase migration list --db-url $dbUrl
+pnpm dlx supabase db push --db-url $dbUrl
 ```
 
-Or run the **three canonical migration files in exact order** in the Supabase SQL Editor (without `local_postgres_init.sql`):
+Apply all **seven canonical migration files in exact order** (never `local_postgres_init.sql`):
 1. `supabase/migrations/202612080001_sms2_core_schema.sql`
 2. `supabase/migrations/202612080002_sms2_finance_media_ops.sql`
 3. `supabase/migrations/202612080003_sms2_rls_and_functions.sql`
+4. `202612090001_sms2_lifecycle_integrity.sql`
+5. `202612090002_sms2_rls_hardening.sql`
+6. `202612090003_sms2_production_hardening.sql`
+7. `202612130001_sms2_document_management.sql`
+
+Verify live connectivity, migration sync, and RLS coverage:
+
+```powershell
+node scripts/verify-live-supabase.mjs
+```
 
 ---
 
@@ -73,16 +90,13 @@ pnpm admin:provision
 Remove-Item Env:ADMIN_PASSWORD
 ```
 
-- Creates the Supabase Auth user cleanly via `auth.admin.createUser`.
-- Creates `schools`, `school_settings`, `profiles` (`must_change_password = true`), `school_memberships` (`owner` with `["*"]`), `login_identifiers`, and default `2026-27` academic session if missing.
-- The administrator is prompted to replace the temporary password before performing portal mutations.
+- Creates or updates the Supabase Auth user cleanly via `auth.admin.createUser` / `updateUserById`.
+- Creates `schools`, `school_settings`, `profiles`, `school_memberships` (`owner` with `["*"]`), `login_identifiers`, and default `2026-27` academic session if missing.
+- Administrators provisioned with a temporary password are prompted to replace it before performing portal mutations (or pass `--activated=true` only after completing onboarding).
 
 ---
 
-## 4. Synthetic Demo Data (Optional Isolated Demo Environments Only)
+## 4. Synthetic Demo Data (Isolated Sales Demos & CI Verification Only)
 
-Only for **non-production demo/CI test databases** containing zero real student/parent records:
-- `supabase/seed.sql` creates School A (`SDICUSASA`) and School B (`VIDYATEST`) isolation fixtures.
-- For isolated local/CI PostgreSQL verification (`docker` / CI Postgres on `127.0.0.1:5432`):
-  - `pnpm db:local-setup`
-  - `pnpm db:local-verify`
+- `node scripts/seed-client-demo.mjs` idempotently provisions isolated demo accounts (`EMP-DEMO-01`, `ADM-DEMO-001`, `ADM-DEMO-002`, and multi-child parent `parent.demo@silverdemo.invalid`) for client walkthroughs and cross-browser E2E testing. Never run against a real school database.
+- `supabase/seed.sql` creates School A (`SDICUSASA`) and School B (`VIDYATEST`) isolation fixtures for isolated local/CI Postgres verification (`pnpm db:local-setup`, `pnpm db:local-verify`).

@@ -8,7 +8,7 @@ import { useAuth } from '../../../hooks/useAuth';
 import { useParentChild } from '../../../contexts/ParentChildContext';
 import { useSiteConfig } from '../../../hooks/useSiteConfig';
 import { api } from '../../../lib/api';
-import { Award, Printer, Users, Layers } from 'lucide-react';
+import { Award, Printer, Users, Layers, AlertCircle } from 'lucide-react';
 
 interface RawReportCardSubject {
   subject?: string;
@@ -29,9 +29,12 @@ interface RawReportCard {
     studentName?: string;
     admissionNumber?: string;
     className?: string;
+    sectionName?: string;
     totalObtained?: number;
     totalMax?: number;
     percentage?: number;
+    overallGrade?: string;
+    resultStatus?: string;
     subjects?: RawReportCardSubject[];
   };
 }
@@ -43,31 +46,42 @@ export default function StudentResultsPage() {
   const parentCtx = useParentChild();
   const [studentSelfId, setStudentSelfId] = useState('');
   const [enrollments, setEnrollments] = useState<{ academic_session_id: string; session_name: string; class_name: string; section_name: string; status: string }[]>([]);
+  const [historyLoadedFor, setHistoryLoadedFor] = useState('');
   const [studentSessionId, setStudentSessionId] = useState('');
   const [rawCards, setRawCards] = useState<RawReportCard[]>([]);
   const [selectedCardId, setSelectedCardId] = useState('');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
   const children = parentCtx.children;
-  const selectedStudentId = isParent ? parentCtx.selectedChildId : studentSelfId;
+  const selectedStudentId = isParent ? parentCtx.selectedChildId : (user?.studentId || studentSelfId);
   const selectedSessionId = isParent ? parentCtx.selectedSessionId : studentSessionId;
   const setSelectedSessionId = isParent ? parentCtx.setSelectedSessionId : setStudentSessionId;
   const canReadAcademics = isParent ? parentCtx.canReadAcademics : true;
 
   useEffect(() => {
     if (!user || isParent) return;
+    const sp = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+    const querySessionId = sp?.get('academicSessionId') || '';
+    if (user.studentId) {
+      const t = setTimeout(() => {
+        if (querySessionId) setStudentSessionId(querySessionId);
+      }, 0);
+      return () => clearTimeout(t);
+    }
     const controller = new AbortController();
     async function resolveTarget() {
       try {
-        const sp = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-        const querySessionId = sp?.get('academicSessionId') || '';
         if (querySessionId) setStudentSessionId(querySessionId);
         const meRes = await api.auth.me(controller.signal);
         const stuId = meRes.data?.profile?.studentId || meRes.data?.user?.studentId || '';
         setStudentSelfId(stuId);
         if (!stuId) setIsLoading(false);
       } catch (err) {
-        if ((err as Error)?.name !== 'AbortError') setIsLoading(false);
+        if ((err as Error)?.name !== 'AbortError') {
+          setErrorMsg(err instanceof Error ? err.message : 'Unable to resolve student profile.');
+          setIsLoading(false);
+        }
       }
     }
     void resolveTarget();
@@ -78,40 +92,73 @@ export default function StudentResultsPage() {
     if (isParent && parentCtx.isLoadingChildren) return;
     if (!selectedStudentId || !canReadAcademics) {
       const t = setTimeout(() => {
+        setEnrollments([]);
+        setHistoryLoadedFor('');
         setRawCards([]);
+        setSelectedCardId('');
+        setErrorMsg(
+          isParent && !canReadAcademics
+            ? 'Report cards are hidden under fees-only guardian access.'
+            : null
+        );
         setIsLoading(false);
       }, 0);
       return () => clearTimeout(t);
     }
     const controller = new AbortController();
-    async function loadCards() {
+    async function loadHistory() {
       setIsLoading(true);
+      setErrorMsg(null);
+      setRawCards([]);
+      setSelectedCardId('');
       try {
         const histRes = await api.students.getHistory(selectedStudentId, controller.signal);
+        if (controller.signal.aborted) return;
         const enrList = ((histRes.data as { enrollments?: { academic_session_id: string; session_name: string; class_name: string; section_name: string; status: string }[] })?.enrollments || []);
         setEnrollments(enrList);
-
-        const activeSession =
-          (selectedSessionId && enrList.some((e) => e.academic_session_id === selectedSessionId)
-            ? selectedSessionId
-            : enrList.find((e) => e.status === 'active')?.academic_session_id ||
-              enrList[0]?.academic_session_id) || '';
-
-        if (!isParent && activeSession !== selectedSessionId) {
-          setStudentSessionId(activeSession);
+        if (!isParent) {
+          const sp = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+          const querySessionId = sp?.get('academicSessionId') || '';
+          const preferred =
+            (querySessionId && enrList.some((e) => e.academic_session_id === querySessionId)
+              ? querySessionId
+              : enrList.find((e) => e.status === 'active')?.academic_session_id ||
+                enrList[0]?.academic_session_id) || '';
+          setStudentSessionId((prev) =>
+            prev && enrList.some((e) => e.academic_session_id === prev) ? prev : preferred
+          );
         }
+        setHistoryLoadedFor(selectedStudentId);
+      } catch (err) {
+        if ((err as Error)?.name !== 'AbortError') {
+          setErrorMsg(err instanceof Error ? err.message : 'Unable to load student enrollments.');
+          setIsLoading(false);
+        }
+      }
+    }
+    void loadHistory();
+    return () => controller.abort();
+  }, [selectedStudentId, isParent, parentCtx.isLoadingChildren, canReadAcademics]);
 
+  useEffect(() => {
+    if (!selectedStudentId || !canReadAcademics || historyLoadedFor !== selectedStudentId) return;
+    const controller = new AbortController();
+    async function loadCards() {
+      setIsLoading(true);
+      setErrorMsg(null);
+      try {
         const res = await api.results.getReportCards(
           selectedStudentId,
-          activeSession || undefined,
+          selectedSessionId || undefined,
           controller.signal
         );
+        if (controller.signal.aborted) return;
         const list = Array.isArray(res.data) ? (res.data as RawReportCard[]) : [];
         setRawCards(list);
         setSelectedCardId(list[0]?.id || '');
       } catch (err) {
         if ((err as Error)?.name !== 'AbortError') {
-          console.error('Failed to load report card', err);
+          setErrorMsg(err instanceof Error ? err.message : 'Unable to load published report cards.');
         }
       } finally {
         if (!controller.signal.aborted) setIsLoading(false);
@@ -119,10 +166,13 @@ export default function StudentResultsPage() {
     }
     void loadCards();
     return () => controller.abort();
-  }, [selectedStudentId, selectedSessionId, isParent, parentCtx.isLoadingChildren, canReadAcademics]);
+  }, [selectedStudentId, selectedSessionId, historyLoadedFor, canReadAcademics]);
 
   const activeRaw = rawCards.find((c) => c.id === selectedCardId) || rawCards[0] || null;
   const snap = activeRaw?.snapshot_json || {};
+  const fallbackPct = snap.percentage ?? 0;
+  const fallbackGrade =
+    fallbackPct >= 90 ? 'A+' : fallbackPct >= 80 ? 'A' : fallbackPct >= 70 ? 'B' : fallbackPct >= 60 ? 'C' : fallbackPct >= 33 ? 'D' : 'F';
   const reportCard = activeRaw
     ? {
         examName: activeRaw.exam_name,
@@ -130,7 +180,11 @@ export default function StudentResultsPage() {
           firstName: snap.studentName || '',
           lastName: '',
           admissionNumber: snap.admissionNumber || '',
-          class: { name: snap.className || '' },
+          class: {
+            name: snap.sectionName && snap.sectionName !== '-'
+              ? `${snap.className || ''} — Sec ${snap.sectionName}`
+              : (snap.className || ''),
+          },
           academicSession: { name: activeRaw.session_name || '' },
         },
         subjects: (snap.subjects || []).map((s: RawReportCardSubject) => ({
@@ -145,8 +199,8 @@ export default function StudentResultsPage() {
           totalObtained: snap.totalObtained ?? 0,
           totalMaxMarks: snap.totalMax ?? 0,
           percentage: snap.percentage ?? 0,
-          result: (snap.percentage ?? 0) >= 33 ? 'PASS' : 'NEEDS IMPROVEMENT',
-          overallGrade: (snap.percentage ?? 0) >= 80 ? 'A' : (snap.percentage ?? 0) >= 60 ? 'B' : 'C',
+          result: snap.resultStatus || (fallbackPct >= 33 ? 'PASS' : 'NEEDS IMPROVEMENT'),
+          overallGrade: snap.overallGrade || fallbackGrade,
         },
       }
     : null;
@@ -157,6 +211,12 @@ export default function StudentResultsPage() {
       title="Academic Report Card"
       subtitle="Term-wise Subject Marks, Grades & Evaluation Summary"
     >
+      {errorMsg && (
+        <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2 no-print print:hidden">
+          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
       {/* Filters & Print Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3 mb-2 no-print print:hidden">
         <div className="flex flex-wrap items-center gap-3">

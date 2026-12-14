@@ -36,7 +36,6 @@ interface EditingExamForm {
   startDate: string;
   endDate: string;
   academicSessionId: string;
-  isPublished: boolean;
 }
 
 export default function AdminResultsPage() {
@@ -53,7 +52,6 @@ export default function AdminResultsPage() {
     examType: 'Mid Term / Half Yearly' as ExamType,
     startDate: `${defaultSessionYear}-09-20`,
     endDate: `${defaultSessionYear}-09-30`,
-    isPublished: true,
   }));
 
   const [editingExam, setEditingExam] = useState<EditingExamForm | null>(null);
@@ -165,7 +163,6 @@ export default function AdminResultsPage() {
       startDate: exam.startDate ? exam.startDate.split('T')[0] : '',
       endDate: exam.endDate ? exam.endDate.split('T')[0] : '',
       academicSessionId: exam.academicSessionId || sessions[0]?.id || '',
-      isPublished: Boolean(exam.isPublished),
     });
     setIsEditModalOpen(true);
   };
@@ -182,7 +179,6 @@ export default function AdminResultsPage() {
         startDate: editingExam.startDate,
         endDate: editingExam.endDate,
         academicSessionId: editingExam.academicSessionId,
-        isPublished: editingExam.isPublished,
       };
 
       await api.results.updateExam(editingExam.id, payload);
@@ -260,7 +256,9 @@ export default function AdminResultsPage() {
                       }
                       className="capitalize"
                     >
-                      {exam.isPublished ? 'Published' : String(exam.status || 'draft').replace('_', ' ')}
+                      {exam.isPublished || exam.status === 'published'
+                        ? 'Published'
+                        : String(exam.status || 'draft').replace('_', ' ')}
                     </Badge>
                     <button
                       type="button"
@@ -293,7 +291,7 @@ export default function AdminResultsPage() {
                   <BookOpen className="w-3.5 h-3.5 text-slate-400" />
                   <strong>Subjects Mapped:</strong> {exam.subjectCount ?? exam.subjects?.length ?? 0}
                 </p>
-                {!exam.isPublished && (
+                {!(exam.isPublished || exam.status === 'published') && (
                   <div className="pt-2 space-y-2">
                     <div className="grid grid-cols-2 gap-2">
                       <Button
@@ -378,17 +376,8 @@ export default function AdminResultsPage() {
             options={sessions.map((s) => ({ label: s.name, value: s.id }))}
           />
 
-          <div className="flex items-center gap-2 pt-2">
-            <input
-              type="checkbox"
-              id="isPublishedNew"
-              checked={newExam.isPublished}
-              onChange={(e) => setNewExam({ ...newExam, isPublished: e.target.checked })}
-              className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500"
-            />
-            <label htmlFor="isPublishedNew" className="text-xs font-bold text-slate-700">
-              Publish Term for Teacher Marks Entry
-            </label>
+          <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-600">
+            New exams open in <strong>Draft</strong> mode so teachers can enter marks. Use <strong>Approve Review</strong> and <strong>Publish Report Cards</strong> when ready.
           </div>
 
           <div className="pt-3 flex justify-end gap-2 border-t border-slate-100">
@@ -442,19 +431,6 @@ export default function AdminResultsPage() {
               onChange={(e) => setEditingExam({ ...editingExam, academicSessionId: e.target.value })}
               options={sessions.map((s) => ({ label: s.name, value: s.id }))}
             />
-
-            <div className="flex items-center gap-2 pt-2">
-              <input
-                type="checkbox"
-                id="isPublishedEdit"
-                checked={editingExam.isPublished}
-                onChange={(e) => setEditingExam({ ...editingExam, isPublished: e.target.checked })}
-                className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500"
-              />
-              <label htmlFor="isPublishedEdit" className="text-xs font-bold text-slate-700">
-                Published & Active for Grading
-              </label>
-            </div>
 
             <div className="pt-3 flex justify-end gap-2 border-t border-slate-100">
               <Button type="button" variant="outline" onClick={() => setIsEditModalOpen(false)}>Cancel</Button>

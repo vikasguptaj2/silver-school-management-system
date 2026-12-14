@@ -10,7 +10,17 @@ export async function getSectionAttendanceRoster(params: {
   sectionId: string;
   date: string;
 }) {
-  await assertTeacherSectionScope(params.actor, params.academicSessionId, params.sectionId);
+  await assertTeacherSectionScope(params.actor, params.academicSessionId, params.sectionId, 'attendance_read');
+
+  const sessRes = await dbQuery<{ status: string }>(
+    `SELECT status FROM public.academic_sessions WHERE id = $1 AND school_id = $2 LIMIT 1`,
+    [params.academicSessionId, params.actor.schoolId]
+  );
+  const sessStatus = sessRes.rows[0]?.status;
+  const cohortStatuses =
+    sessStatus === 'archived' || sessStatus === 'closing'
+      ? ['active', 'completed', 'retained', 'graduated']
+      : ['active', 'prepared'];
 
   const res = await dbQuery(
     `SELECT se.id AS enrollment_id, se.student_id, st.admission_number, st.first_name, st.last_name,
@@ -24,9 +34,9 @@ export async function getSectionAttendanceRoster(params: {
      WHERE se.school_id = $1
        AND se.academic_session_id = $2
        AND se.section_id = $3
-       AND se.status IN ('active', 'prepared')
+       AND se.status = ANY($5::text[])
      ORDER BY se.roll_number ASC NULLS LAST, st.first_name ASC`,
-    [params.actor.schoolId, params.academicSessionId, params.sectionId, params.date]
+    [params.actor.schoolId, params.academicSessionId, params.sectionId, params.date, cohortStatuses]
   );
 
   return res.rows.map((r) => ({
@@ -44,7 +54,7 @@ export async function bulkMarkSectionAttendance(params: {
   correctionReason?: string;
   requestId: string;
 }) {
-  await assertTeacherSectionScope(params.actor, params.academicSessionId, params.sectionId);
+  await assertTeacherSectionScope(params.actor, params.academicSessionId, params.sectionId, 'attendance');
 
   if (params.records.length === 0) {
     throw new DomainError({ code: ERROR_CODES.VALIDATION_FAILED, message: 'Attendance records cannot be empty.', httpStatus: 422 });
@@ -109,7 +119,7 @@ export async function bulkMarkSectionAttendance(params: {
        WHERE school_id = $1
          AND academic_session_id = $2
          AND section_id = $3
-         AND status IN ('active', 'completed', 'retained')
+         AND status IN ('active', 'prepared', 'completed', 'retained')
          AND id = ANY($4::uuid[])`,
       [params.actor.schoolId, params.academicSessionId, params.sectionId, enrollmentIds]
     );

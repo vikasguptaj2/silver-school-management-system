@@ -109,11 +109,22 @@ export function SchoolSetupWizard() {
     dueDate: '2026-04-10',
   });
 
+  const [issuedCredential, setIssuedCredential] = useState<{
+    employeeCode: string;
+    email: string;
+    temporaryPassword?: string | null;
+    activationLink?: string | null;
+    assignmentWarning?: string | null;
+  } | null>(null);
+
+  const firstSessionId = sessions[0]?.id || '';
+  const hasAnySession = sessions.length > 0;
+
   const inspectReadiness = useCallback(async () => {
     setIsLoading(true);
     setErrorMsg(null);
     try {
-      const targetSessionId = selectedSessionId || sessions[0]?.id || undefined;
+      const targetSessionId = selectedSessionId || firstSessionId || undefined;
       const [settingsRes, classesRes, subjectsRes, teachersRes, catRes, structRes] =
         await Promise.allSettled([
           api.schoolSettings.get(),
@@ -173,8 +184,8 @@ export function SchoolSetupWizard() {
       setFeeStructuresCount(structs.length);
 
       const nextStatus = {
-        school: Boolean(sObj.name && sObj.phone && sObj.address),
-        session: sessions.length > 0,
+        school: Boolean((sObj.name || settingsData?.schoolName) && sObj.phone && sObj.address),
+        session: hasAnySession,
         classes: configuredOfferings.length > 0,
         subjects: subList.length > 0,
         teachers: teachList.length > 0,
@@ -201,15 +212,18 @@ export function SchoolSetupWizard() {
     } finally {
       setIsLoading(false);
     }
-  }, [selectedSessionId, sessions]);
+  }, [selectedSessionId, firstSessionId, hasAnySession]);
+
+  useEffect(() => {
+    void refreshSessions();
+  }, [refreshSessions]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      void refreshSessions();
       void inspectReadiness();
     }, 0);
     return () => clearTimeout(timer);
-  }, [refreshSessions, inspectReadiness]);
+  }, [inspectReadiness]);
 
   const handleSaveSchoolInfo = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -218,7 +232,10 @@ export function SchoolSetupWizard() {
     setStatusMsg(null);
     try {
       await api.schoolSettings.update({
-        settings: schoolForm,
+        settings: {
+          ...schoolForm,
+          schoolName: schoolForm.name,
+        },
       });
       setStatusMsg('School profile details saved.');
       await inspectReadiness();
@@ -294,6 +311,7 @@ export function SchoolSetupWizard() {
     setIsSaving(true);
     setErrorMsg(null);
     setStatusMsg(null);
+    setIssuedCredential(null);
     try {
       const createdRes = await api.teachers.create({
         employeeCode: teacherForm.employeeCode.trim().toUpperCase(),
@@ -303,17 +321,42 @@ export function SchoolSetupWizard() {
         phone: teacherForm.phone.trim(),
         qualification: teacherForm.qualification.trim(),
         specialization: teacherForm.specialization.trim(),
-        password: teacherForm.password.trim() || undefined,
+        initialPassword: teacherForm.password.trim() || undefined,
       });
-      const newTeacherId = createdRes.data?.id;
+      const createdData = createdRes.data as {
+        id?: string;
+        employeeCode?: string;
+        email?: string;
+        temporaryPassword?: string | null;
+        activationLink?: string | null;
+      } | null;
+      const newTeacherId = createdData?.id;
+      let assignmentWarning: string | null = null;
       if (newTeacherId && allocForm.classOfferingId && allocForm.sectionId) {
-        await api.classes.assignTeacher({
-          teacherId: newTeacherId,
-          academicSessionId: selectedSessionId || sessions[0]?.id,
-          classOfferingId: allocForm.classOfferingId,
-          sectionId: allocForm.sectionId,
-          subjectId: allocForm.subjectId || null,
-          assignmentType: allocForm.assignmentType,
+        try {
+          await api.classes.assignTeacher({
+            teacherId: newTeacherId,
+            academicSessionId: selectedSessionId || firstSessionId || undefined,
+            classOfferingId: allocForm.classOfferingId,
+            sectionId: allocForm.sectionId,
+            subjectId:
+              allocForm.assignmentType === 'subject_teacher' ? allocForm.subjectId || null : null,
+            assignmentType: allocForm.assignmentType,
+          });
+        } catch (assignErr) {
+          assignmentWarning = formatApiError(
+            assignErr,
+            'Teacher created, but initial class allocation could not be saved.'
+          );
+        }
+      }
+      if (createdData?.temporaryPassword || createdData?.activationLink || assignmentWarning) {
+        setIssuedCredential({
+          employeeCode: createdData?.employeeCode || teacherForm.employeeCode.trim().toUpperCase(),
+          email: createdData?.email || teacherForm.email.trim(),
+          temporaryPassword: createdData?.temporaryPassword ?? null,
+          activationLink: createdData?.activationLink ?? null,
+          assignmentWarning,
         });
       }
       setTeacherForm({
@@ -326,7 +369,11 @@ export function SchoolSetupWizard() {
         specialization: '',
         password: '',
       });
-      setStatusMsg('Teacher account provisioned and assigned cleanly.');
+      setStatusMsg(
+        assignmentWarning
+          ? 'Teacher account provisioned, but initial class assignment requires retry from Teachers.'
+          : 'Teacher account provisioned and assigned cleanly.'
+      );
       await inspectReadiness();
     } catch (err) {
       setErrorMsg(formatApiError(err, 'Unable to register teacher.'));
@@ -546,9 +593,17 @@ export function SchoolSetupWizard() {
                   ))}
                 </div>
               )}
-              <form onSubmit={handleAddSubject} className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+              <form onSubmit={handleAddSubject} className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
                 <Input label="Subject Code" required value={subjectForm.code} onChange={(e) => setSubjectForm({ ...subjectForm, code: e.target.value })} placeholder="e.g. SANS" />
                 <Input label="Subject Name" required value={subjectForm.name} onChange={(e) => setSubjectForm({ ...subjectForm, name: e.target.value })} placeholder="e.g. Sanskrit" />
+                <label className="flex items-center gap-2 px-3 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer h-[42px]">
+                  <input
+                    type="checkbox"
+                    checked={subjectForm.isOptional}
+                    onChange={(e) => setSubjectForm({ ...subjectForm, isOptional: e.target.checked })}
+                  />
+                  <span>Optional Subject</span>
+                </label>
                 <Button type="submit" isLoading={isSaving}>Add Subject</Button>
               </form>
               <div className="flex justify-between pt-2">
@@ -578,24 +633,86 @@ export function SchoolSetupWizard() {
                   <Input label="Subject Specialization" required value={teacherForm.specialization} onChange={(e) => setTeacherForm({ ...teacherForm, specialization: e.target.value })} placeholder="e.g. Mathematics" />
                   <Input label="Initial Password (optional)" type="password" value={teacherForm.password} onChange={(e) => setTeacherForm({ ...teacherForm, password: e.target.value })} placeholder="Auto-generated if blank" />
                   {offerings.length > 0 && (
-                    <Select
-                      label="Initial Class Allocation"
-                      value={allocForm.classOfferingId}
-                      onChange={(e) => {
-                        const off = offerings.find((o) => o.offeringId === e.target.value);
-                        setAllocForm({
-                          ...allocForm,
-                          classOfferingId: e.target.value,
-                          sectionId: off?.sections?.[0]?.id || '',
-                        });
-                      }}
-                      options={offerings.map((o) => ({
-                        value: o.offeringId || '',
-                        label: o.displayName || o.name,
-                      }))}
-                    />
+                    <>
+                      <Select
+                        label="Initial Class Allocation"
+                        value={allocForm.classOfferingId}
+                        onChange={(e) => {
+                          const off = offerings.find((o) => o.offeringId === e.target.value);
+                          setAllocForm({
+                            ...allocForm,
+                            classOfferingId: e.target.value,
+                            sectionId: off?.sections?.[0]?.id || '',
+                          });
+                        }}
+                        options={offerings.map((o) => ({
+                          value: o.offeringId || '',
+                          label: o.displayName || o.name,
+                        }))}
+                      />
+                      <Select
+                        label="Section"
+                        value={allocForm.sectionId}
+                        onChange={(e) => setAllocForm({ ...allocForm, sectionId: e.target.value })}
+                        options={(
+                          offerings.find((o) => o.offeringId === allocForm.classOfferingId)?.sections ||
+                          []
+                        ).map((s) => ({
+                          value: s.id,
+                          label: `Section ${s.name}`,
+                        }))}
+                      />
+                      <Select
+                        label="Role in Section"
+                        value={allocForm.assignmentType}
+                        onChange={(e) =>
+                          setAllocForm({
+                            ...allocForm,
+                            assignmentType: e.target.value as 'class_teacher' | 'subject_teacher',
+                          })
+                        }
+                        options={[
+                          { value: 'class_teacher', label: 'Class Teacher' },
+                          { value: 'subject_teacher', label: 'Subject Teacher' },
+                        ]}
+                      />
+                      {allocForm.assignmentType === 'subject_teacher' && subjects.length > 0 && (
+                        <Select
+                          label="Assigned Subject"
+                          value={allocForm.subjectId}
+                          onChange={(e) => setAllocForm({ ...allocForm, subjectId: e.target.value })}
+                          options={subjects.map((sub) => ({
+                            value: sub.id,
+                            label: `${sub.code}: ${sub.name}`,
+                          }))}
+                        />
+                      )}
+                    </>
                   )}
                 </div>
+                {issuedCredential && (
+                  <div className="p-3.5 rounded-xl bg-indigo-50 border border-indigo-200 text-xs text-indigo-950 space-y-1">
+                    <p className="font-bold">
+                      Issued Teacher Credentials — {issuedCredential.employeeCode} ({issuedCredential.email})
+                    </p>
+                    {issuedCredential.temporaryPassword && (
+                      <p>
+                        Temporary Password:{' '}
+                        <code className="px-1.5 py-0.5 rounded bg-white border border-indigo-200 font-mono font-bold">
+                          {issuedCredential.temporaryPassword}
+                        </code>
+                      </p>
+                    )}
+                    {issuedCredential.activationLink && (
+                      <p className="break-all">
+                        Activation Link: <span className="font-mono">{issuedCredential.activationLink}</span>
+                      </p>
+                    )}
+                    {issuedCredential.assignmentWarning && (
+                      <p className="text-amber-800 font-semibold">{issuedCredential.assignmentWarning}</p>
+                    )}
+                  </div>
+                )}
                 <div className="flex justify-between pt-2">
                   <Button type="button" variant="outline" onClick={() => setStep(4)} className="gap-1"><ArrowLeft className="w-3.5 h-3.5" /> Back</Button>
                   <div className="flex gap-2">
@@ -621,7 +738,7 @@ export function SchoolSetupWizard() {
                   Initialize Classes &amp; Standard Categories in Step 3 first before adding fee structure rules.
                 </p>
               ) : (
-                <form onSubmit={handleCreateFeeRule} className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+                <form onSubmit={handleCreateFeeRule} className="grid grid-cols-1 sm:grid-cols-5 gap-3 items-end">
                   <Select
                     label="Class"
                     value={feeForm.classOfferingId}
@@ -653,7 +770,14 @@ export function SchoolSetupWizard() {
                       { value: 'one_time', label: 'One Time' },
                     ]}
                   />
-                  <div className="sm:col-span-4 flex justify-between pt-2">
+                  <Input
+                    label="Due Date"
+                    type="date"
+                    required
+                    value={feeForm.dueDate}
+                    onChange={(e) => setFeeForm({ ...feeForm, dueDate: e.target.value })}
+                  />
+                  <div className="sm:col-span-5 flex justify-between pt-2">
                     <Button type="button" variant="outline" onClick={() => setStep(5)} className="gap-1"><ArrowLeft className="w-3.5 h-3.5" /> Back</Button>
                     <div className="flex gap-2">
                       <Button type="submit" isLoading={isSaving}>Save Fee Rule</Button>

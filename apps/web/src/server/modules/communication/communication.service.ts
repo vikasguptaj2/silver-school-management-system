@@ -24,7 +24,16 @@ export async function listScopedNotices(actor: AuthenticatedActor, category?: st
   const allowedAudiences = ['public', 'all'];
   if (actor.activeRole === 'teacher') allowedAudiences.push('teachers');
   if (actor.activeRole === 'student') allowedAudiences.push('students');
-  if (actor.activeRole === 'guardian') allowedAudiences.push('guardians', 'students');
+  if (actor.activeRole === 'guardian') {
+    allowedAudiences.push('guardians');
+    const hasAcademicChild = Array.from(actor.linkedStudentIds).some((sid) => {
+      const sc = actor.linkedStudentScopes.get(sid);
+      return sc === 'full' || sc === 'academics_only';
+    });
+    if (hasAcademicChild) {
+      allowedAudiences.push('students');
+    }
+  }
 
   const values: unknown[] = [actor.schoolId];
   let idx = 2;
@@ -48,16 +57,22 @@ export async function listScopedNotices(actor: AuthenticatedActor, category?: st
       );
       values.push(actor.studentId);
     } else if (actor.activeRole === 'guardian' && actor.linkedStudentIds.size > 0) {
-      audienceClauses.push(
-        `(n.target_audience = 'class_section' AND EXISTS (
-          SELECT 1 FROM public.student_enrollments se
-          WHERE se.school_id = n.school_id
-            AND se.student_id = ANY($${idx++}::uuid[])
-            AND se.section_id = n.section_id
-            AND se.status IN ('active', 'prepared')
-        ))`
-      );
-      values.push(Array.from(actor.linkedStudentIds));
+      const academicLinkedIds = Array.from(actor.linkedStudentIds).filter((sid) => {
+        const sc = actor.linkedStudentScopes.get(sid);
+        return sc === 'full' || sc === 'academics_only';
+      });
+      if (academicLinkedIds.length > 0) {
+        audienceClauses.push(
+          `(n.target_audience = 'class_section' AND EXISTS (
+            SELECT 1 FROM public.student_enrollments se
+            WHERE se.school_id = n.school_id
+              AND se.student_id = ANY($${idx++}::uuid[])
+              AND se.section_id = n.section_id
+              AND se.status IN ('active', 'prepared')
+          ))`
+        );
+        values.push(academicLinkedIds);
+      }
     } else if (actor.activeRole === 'teacher') {
       audienceClauses.push(
         `(n.target_audience = 'class_section' AND (
@@ -87,8 +102,12 @@ export async function listScopedNotices(actor: AuthenticatedActor, category?: st
     (client) =>
       client.query(
         `SELECT n.id, n.title, n.content, n.category, n.target_audience, n.is_important,
-                n.publish_date::text, n.expiry_date::text, n.status, n.created_at
+                n.publish_date::text, n.expiry_date::text, n.status, n.academic_session_id, n.section_id,
+                n.attachment_asset_id,
+                COALESCE(ma.secure_url, CASE WHEN n.attachment_asset_id IS NOT NULL THEN '/api/v1/media/' || n.attachment_asset_id::text || '/access' END) AS attachment_url,
+                n.created_at
          FROM public.notices n
+         LEFT JOIN public.media_assets ma ON ma.id = n.attachment_asset_id
          WHERE ${conditions.join(' AND ')}
          ORDER BY n.is_important DESC, n.publish_date DESC, n.created_at DESC
          LIMIT 100`,
@@ -113,9 +132,12 @@ export async function getAuthorizedNoticeById(actor: AuthenticatedActor | null, 
     is_important: boolean;
     publish_date: string;
   }>(
-    `SELECT id, school_id, section_id, author_id, title, content, category, target_audience, status, is_important, publish_date::text
-     FROM public.notices
-     WHERE id = $1
+    `SELECT n.id, n.school_id, n.academic_session_id, n.section_id, n.author_id, n.title, n.content, n.category,
+            n.target_audience, n.status, n.is_important, n.publish_date::text, n.attachment_asset_id,
+            COALESCE(ma.secure_url, CASE WHEN n.attachment_asset_id IS NOT NULL THEN '/api/v1/media/' || n.attachment_asset_id::text || '/access' END) AS attachment_url
+     FROM public.notices n
+     LEFT JOIN public.media_assets ma ON ma.id = n.attachment_asset_id
+     WHERE n.id = $1
      LIMIT 1`,
     [noticeId]
   );
@@ -145,12 +167,19 @@ export async function getAuthorizedNoticeById(actor: AuthenticatedActor | null, 
     throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Notice not found.', httpStatus: 404 });
   }
 
+  const hasAcademicChild =
+    actor.activeRole === 'guardian' &&
+    Array.from(actor.linkedStudentIds).some((sid) => {
+      const sc = actor.linkedStudentScopes.get(sid);
+      return sc === 'full' || sc === 'academics_only';
+    });
+
   const aud = notice.target_audience;
   let permitted =
     aud === 'public' ||
     aud === 'all' ||
     (aud === 'teachers' && actor.activeRole === 'teacher') ||
-    (aud === 'students' && (actor.activeRole === 'student' || actor.activeRole === 'guardian')) ||
+    (aud === 'students' && (actor.activeRole === 'student' || hasAcademicChild)) ||
     (aud === 'guardians' && actor.activeRole === 'guardian');
 
   if (!permitted && aud === 'class_section' && notice.section_id) {
@@ -161,11 +190,17 @@ export async function getAuthorizedNoticeById(actor: AuthenticatedActor | null, 
       );
       permitted = (enr.rowCount ?? 0) > 0;
     } else if (actor.activeRole === 'guardian' && actor.linkedStudentIds.size > 0) {
-      const enr = await dbQuery(
-        `SELECT 1 FROM public.student_enrollments WHERE school_id = $1 AND student_id = ANY($2::uuid[]) AND section_id = $3 AND status IN ('active', 'prepared') LIMIT 1`,
-        [actor.schoolId, Array.from(actor.linkedStudentIds), notice.section_id]
-      );
-      permitted = (enr.rowCount ?? 0) > 0;
+      const academicLinkedIds = Array.from(actor.linkedStudentIds).filter((sid) => {
+        const sc = actor.linkedStudentScopes.get(sid);
+        return sc === 'full' || sc === 'academics_only';
+      });
+      if (academicLinkedIds.length > 0) {
+        const enr = await dbQuery(
+          `SELECT 1 FROM public.student_enrollments WHERE school_id = $1 AND student_id = ANY($2::uuid[]) AND section_id = $3 AND status IN ('active', 'prepared') LIMIT 1`,
+          [actor.schoolId, academicLinkedIds, notice.section_id]
+        );
+        permitted = (enr.rowCount ?? 0) > 0;
+      }
     } else if (actor.activeRole === 'teacher') {
       if (notice.author_id === actor.userId) {
         permitted = true;
@@ -206,7 +241,31 @@ export async function createNotice(params: {
         httpStatus: 403,
       });
     }
-    await assertTeacherSectionScope(params.actor, params.academicSessionId, params.sectionId);
+    const sessCheck = await dbQuery<{ status: string }>(
+      `SELECT sess.status
+       FROM public.academic_sessions sess
+       JOIN public.class_offerings co ON co.academic_session_id = sess.id AND co.school_id = sess.school_id
+       JOIN public.sections sec ON sec.class_offering_id = co.id AND sec.school_id = co.school_id
+       WHERE sess.school_id = $1 AND sess.id = $2 AND sec.id = $3
+       LIMIT 1`,
+      [params.actor.schoolId, params.academicSessionId, params.sectionId]
+    );
+    const sessStatus = sessCheck.rows[0]?.status;
+    if (!sessStatus) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: 'Section does not belong to the chosen academic session.',
+        httpStatus: 400,
+      });
+    }
+    if (sessStatus === 'archived' || sessStatus === 'draft') {
+      throw new DomainError({
+        code: ERROR_CODES.SESSION_LOCKED,
+        message: 'Class-section circulars cannot be created in a draft or archived academic session.',
+        httpStatus: 409,
+      });
+    }
+    await assertTeacherSectionScope(params.actor, params.academicSessionId, params.sectionId, 'notices');
   } else {
     requirePermission(params.actor, 'content.manage');
   }

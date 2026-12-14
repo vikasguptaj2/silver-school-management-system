@@ -122,15 +122,18 @@ export default function AdminClassesPage() {
     setTimeout(() => setToastMessage(null), 4000);
   };
 
-  const loadClasses = useCallback(async () => {
+  const loadClasses = useCallback(async (): Promise<AdminClassItem[] | null> => {
     setIsLoading(true);
     try {
       const res = await api.classes.list(selectedSessionId || undefined);
       if (res.data) {
         setClassesList(res.data);
+        return res.data;
       }
+      return null;
     } catch (err) {
       console.error('Failed to load classes', err);
+      return null;
     } finally {
       setIsLoading(false);
     }
@@ -253,6 +256,7 @@ export default function AdminClassesPage() {
     e.preventDefault();
     if (!selectedClass?.offeringId || !newSectionName.trim()) return;
     try {
+      const sectionNameUpper = newSectionName.trim().toUpperCase();
       await api.classes.createSection({
         classOfferingId: selectedClass.offeringId,
         name: newSectionName.trim(),
@@ -261,7 +265,19 @@ export default function AdminClassesPage() {
       setNewSectionName('');
       setNewSectionRoom('');
       showToast('Section added cleanly!');
-      loadClasses();
+      const freshList = await loadClasses();
+      const matched = freshList?.find((c) =>
+        selectedClass.offeringId ? c.offeringId === selectedClass.offeringId : c.id === selectedClass.id
+      );
+      if (matched) {
+        setSelectedClass((prev) => (prev ? { ...prev, ...matched, subjects: prev.subjects } : matched));
+        const addedSec =
+          matched.sections?.find((s) => s.name.toUpperCase() === sectionNameUpper) ||
+          matched.sections?.[matched.sections.length - 1];
+        if (addedSec) {
+          setAssignSectionId(addedSec.id);
+        }
+      }
     } catch (err: unknown) {
       alert(err instanceof Error ? err.message : 'Failed to add section');
     }

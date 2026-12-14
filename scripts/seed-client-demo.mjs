@@ -510,21 +510,27 @@ async function main() {
 
       await client.query(
         `INSERT INTO public.school_memberships (school_id, user_id, role, status, permissions)
-         VALUES ($1, $2, 'teacher', 'active', '["attendance.read","attendance.manage","exams.manage","students.read"]'::jsonb)
-         ON CONFLICT (school_id, user_id, role) DO UPDATE SET status = 'active', revoked_at = NULL`,
+         VALUES ($1, $2, 'teacher', 'active', '["academics.teacher"]'::jsonb)
+         ON CONFLICT (school_id, user_id, role) DO UPDATE SET
+           status = 'active',
+           permissions = EXCLUDED.permissions,
+           revoked_at = NULL`,
         [school.id, userId]
       );
       if (t.role !== 'teacher') {
         const extraPerms =
           t.role === 'accountant'
-            ? '["finance.read","finance.manage","students.read","reports.export"]'
+            ? '["finance.read","finance.manage","finance.refund","students.read","reports.export"]'
             : t.role === 'admission_officer'
               ? '["admissions.manage","students.read","students.manage"]'
               : '["exams.manage","academics.manage","students.read","reports.export"]';
         await client.query(
           `INSERT INTO public.school_memberships (school_id, user_id, role, status, permissions)
            VALUES ($1, $2, $3, 'active', $4::jsonb)
-           ON CONFLICT (school_id, user_id, role) DO UPDATE SET status = 'active', revoked_at = NULL`,
+           ON CONFLICT (school_id, user_id, role) DO UPDATE SET
+             status = 'active',
+             permissions = EXCLUDED.permissions,
+             revoked_at = NULL`,
           [school.id, userId, t.role, extraPerms]
         );
       }
@@ -822,9 +828,11 @@ async function main() {
            ON CONFLICT (school_id, user_id, role) DO UPDATE SET status = 'active', revoked_at = NULL`,
           [school.id, grdProfileId]
         );
+        const grdCode = `grd-${String(g).padStart(3, '0')}`;
         for (const [ident, idType] of [
           [email, 'email'],
           [grdPhone, 'phone'],
+          [grdCode, 'staff_code'],
         ]) {
           await client.query(
             `INSERT INTO public.login_identifiers (school_id, user_id, identifier_normalized, identifier_type, is_active)
@@ -835,7 +843,7 @@ async function main() {
         }
         credentialsSummary.push({
           portal: isFeatured1 ? 'Parent (Multi-Child Full)' : isFeatured2 ? 'Parent (Academics Only)' : 'Parent (Fees Only)',
-          loginId: `${email} / ${grdPhone}`,
+          loginId: `${grdCode.toUpperCase()} / ${email} / ${grdPhone}`,
           notes: fullName,
         });
       }

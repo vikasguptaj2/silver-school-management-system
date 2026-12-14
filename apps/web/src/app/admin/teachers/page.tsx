@@ -290,23 +290,41 @@ export default function AdminTeachersPage() {
       activationLink?: string | null;
     };
 
-    for (const alloc of input.assignments) {
-      await api.classes.assignTeacher({
-        teacherId: created.id,
-        academicSessionId: alloc.academicSessionId,
-        classOfferingId: alloc.classOfferingId,
-        sectionId: alloc.sectionId,
-        subjectId: alloc.subjectId || null,
-        assignmentType: alloc.assignmentType,
-      });
-    }
+    try {
+      for (const alloc of input.assignments) {
+        await api.classes.assignTeacher({
+          teacherId: created.id,
+          academicSessionId: alloc.academicSessionId,
+          classOfferingId: alloc.classOfferingId,
+          sectionId: alloc.sectionId,
+          subjectId: alloc.subjectId || null,
+          assignmentType: alloc.assignmentType,
+        });
+      }
 
-    if (input.permissions.length > 0) {
-      await api.teachers.updatePermissions(created.id, {
-        roles: ['teacher'],
-        permissions: input.permissions,
-        accountStatus: 'active',
-      });
+      if (input.permissions.length > 0) {
+        await api.teachers.updatePermissions(created.id, {
+          roles: ['teacher'],
+          permissions: input.permissions,
+          accountStatus: 'active',
+        });
+      }
+    } catch (partialErr) {
+      if (created.temporaryPassword || created.activationLink) {
+        setIssuedCredential({
+          title: `Faculty Account Created (Partial Setup) — ${created.firstName || payload.firstName} ${created.lastName || payload.lastName}`,
+          loginId: created.employeeCode || payload.employeeCode || 'Assigned Employee ID',
+          email: created.email || payload.email,
+          temporaryPassword: created.temporaryPassword,
+          activationLink: created.activationLink,
+        });
+      }
+      void loadTeachers();
+      throw new Error(
+        partialErr instanceof Error
+          ? `Teacher account (${created.employeeCode || payload.email}) created, but assignment/permissions failed: ${partialErr.message}`
+          : 'Teacher account created, but assignment or permissions update failed.'
+      );
     }
 
     if (created.temporaryPassword || created.activationLink) {

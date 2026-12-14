@@ -5,12 +5,15 @@ import Link from 'next/link';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card } from '../../../components/ui/Card';
 import { Badge } from '../../../components/ui/Badge';
+import { Button } from '../../../components/ui/Button';
+import { Modal } from '../../../components/ui/Modal';
 import { useAuth } from '../../../hooks/useAuth';
 import { useParentChild } from '../../../contexts/ParentChildContext';
 import { api } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
 import {
   FileText,
+  Eye,
   ExternalLink,
   Download,
   AlertCircle,
@@ -44,15 +47,22 @@ export default function StudentDocumentVaultPage() {
   const [studentSelfId, setStudentSelfId] = useState('');
   const [documents, setDocuments] = useState<StudentVaultItem[]>([]);
   const [selectedSession, setSelectedSession] = useState('all');
+  const [previewDoc, setPreviewDoc] = useState<{
+    title: string;
+    url: string;
+    resourceType?: string;
+    format?: string | null;
+    fileName?: string | null;
+  } | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const children = parentCtx.children;
-  const targetStudentId = isParent ? parentCtx.selectedChildId : studentSelfId;
+  const targetStudentId = isParent ? parentCtx.selectedChildId : (user?.studentId || studentSelfId);
   const canReadAcademics = isParent ? parentCtx.canReadAcademics : true;
 
   useEffect(() => {
-    if (!user || isParent) return;
+    if (!user || isParent || user.studentId) return;
     const controller = new AbortController();
     async function init() {
       setIsLoading(true);
@@ -108,10 +118,21 @@ export default function StudentDocumentVaultPage() {
   }, [targetStudentId, isParent, parentCtx.isLoadingChildren, canReadAcademics]);
 
   const handleOpenDoc = async (doc: StudentVaultItem, download = false) => {
+    setErrorMsg(null);
     try {
       const res = await api.media.getAccessUrl(doc.mediaAssetId, { download });
       if (res.data?.url) {
-        window.open(res.data.url, '_blank', 'noreferrer');
+        if (download) {
+          window.open(res.data.url, '_blank', 'noreferrer');
+        } else {
+          setPreviewDoc({
+            title: doc.title,
+            url: res.data.url,
+            resourceType: doc.resourceType || res.data.resourceType,
+            format: doc.format || res.data.format,
+            fileName: doc.fileName || res.data.fileName,
+          });
+        }
       }
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to generate temporary secure document link.');
@@ -233,7 +254,7 @@ export default function StudentDocumentVaultPage() {
                     onClick={() => void handleOpenDoc(doc, false)}
                     className="px-2.5 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 text-xs font-semibold hover:bg-indigo-100 inline-flex items-center gap-1 cursor-pointer"
                   >
-                    View <ExternalLink className="w-3 h-3" />
+                    <Eye className="w-3 h-3" /> Preview
                   </button>
                   <button
                     type="button"
@@ -249,6 +270,50 @@ export default function StudentDocumentVaultPage() {
           </div>
         )}
       </Card>
+
+      <Modal
+        isOpen={Boolean(previewDoc)}
+        onClose={() => setPreviewDoc(null)}
+        title={previewDoc?.title || 'Document Preview'}
+        maxWidth="2xl"
+      >
+        {previewDoc && (
+          <div className="space-y-4">
+            {previewDoc.resourceType === 'image' && previewDoc.format?.toLowerCase() !== 'pdf' ? (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 flex justify-center">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={previewDoc.url}
+                  alt={previewDoc.title}
+                  className="max-h-[65vh] w-auto object-contain rounded-lg"
+                />
+              </div>
+            ) : (
+              <iframe
+                src={previewDoc.url}
+                title={previewDoc.title}
+                className="w-full h-[65vh] rounded-xl border border-slate-200 bg-white"
+              />
+            )}
+            <div className="flex items-center justify-between gap-3 text-xs">
+              <span className="text-slate-500 truncate">{previewDoc.fileName || previewDoc.title}</span>
+              <div className="flex items-center gap-2">
+                <a
+                  href={previewDoc.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 text-slate-700 font-semibold hover:bg-slate-50"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" /> Open in Tab
+                </a>
+                <Button size="sm" onClick={() => setPreviewDoc(null)}>
+                  Close
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+      </Modal>
     </PortalLayout>
   );
 }

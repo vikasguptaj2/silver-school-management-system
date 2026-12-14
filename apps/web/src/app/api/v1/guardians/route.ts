@@ -14,6 +14,7 @@ export async function GET(req: NextRequest) {
       const rows = await listGuardiansForAdmin(actor, {
         search: sp.get('search') || undefined,
         status: sp.get('status') || undefined,
+        academicSessionId: sp.get('academicSessionId') || undefined,
       });
       return jsonOk(camelizeRows(rows as Record<string, unknown>[]), requestId);
     }

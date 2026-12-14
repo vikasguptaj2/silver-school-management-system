@@ -1,5 +1,8 @@
 export {
   requireActor,
+  isFullAdminActor,
+  requireFullAdmin,
+  hasTeacherTaskScope,
   hasPermission,
   hasAnyPermission,
   requirePermission,
@@ -12,4 +15,5 @@ export {
   assertTeacherSectionScope,
   assertTeacherSubjectScope,
   assertTeacherExamSubjectScope,
+  type TeacherTaskScope,
 } from '../authorization';

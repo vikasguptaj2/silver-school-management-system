@@ -5,7 +5,9 @@ import {
   assertTeacherSectionScope,
   hasAnyPermission,
   hasPermission,
+  hasTeacherTaskScope,
   requireAdminPortal,
+  requireFullAdmin,
   requirePermission,
 } from '../../auth/guards';
 import { dbQuery, withRlsTransaction, withTransaction, writeAuditLog } from '../../db/pool';
@@ -652,6 +654,13 @@ export async function listHomework(params: {
   studentId?: string;
 }) {
   if (params.actor.activeRole === 'teacher') {
+    if (!hasTeacherTaskScope(params.actor, 'homework')) {
+      throw new DomainError({
+        code: ERROR_CODES.ACCESS_DENIED,
+        message: 'Teacher homework capability is required.',
+        httpStatus: 403,
+      });
+    }
     const values: unknown[] = [
       params.actor.schoolId,
       params.actor.teacherId ?? '00000000-0000-0000-0000-000000000000',
@@ -687,7 +696,9 @@ export async function listHomework(params: {
         client.query(
           `SELECT h.id, h.title, h.instructions, h.due_date::text, h.attachment_asset_id, h.created_at,
                   sub.name AS subject_name, (t.first_name || ' ' || t.last_name) AS teacher_name,
-                  hs.status AS submission_status, hs.submission_text, hs.teacher_feedback, hs.submitted_at
+                  hs.status AS submission_status, hs.submission_text,
+                  hs.attachment_asset_id AS submission_attachment_asset_id,
+                  hs.teacher_feedback, hs.submitted_at
            FROM public.student_enrollments se
            JOIN public.academic_sessions sess ON sess.id = se.academic_session_id
            JOIN public.homework h ON h.school_id = se.school_id AND h.academic_session_id = se.academic_session_id AND h.section_id = se.section_id
@@ -734,9 +745,64 @@ export async function createHomework(params: {
   status?: 'draft' | 'published';
   requestId: string;
 }) {
-  await assertTeacherSectionScope(params.actor, params.academicSessionId, params.sectionId);
+  await assertTeacherSectionScope(params.actor, params.academicSessionId, params.sectionId, 'homework');
   if (!params.actor.teacherId && !hasPermission(params.actor, 'academics.manage')) {
     throw new DomainError({ code: ERROR_CODES.ACCESS_DENIED, message: 'Teacher profile required.', httpStatus: 403 });
+  }
+
+  const sessCheck = await dbQuery<{ status: string }>(
+    `SELECT sess.status
+     FROM public.academic_sessions sess
+     JOIN public.class_offerings co ON co.academic_session_id = sess.id AND co.school_id = sess.school_id
+     JOIN public.sections sec ON sec.class_offering_id = co.id AND sec.school_id = co.school_id
+     WHERE sess.school_id = $1 AND sess.id = $2 AND sec.id = $3
+     LIMIT 1`,
+    [params.actor.schoolId, params.academicSessionId, params.sectionId]
+  );
+  const sessStatus = sessCheck.rows[0]?.status;
+  if (!sessStatus) {
+    throw new DomainError({
+      code: ERROR_CODES.VALIDATION_FAILED,
+      message: 'Selected section does not belong to the selected academic session.',
+      httpStatus: 400,
+    });
+  }
+  if (sessStatus === 'archived' || sessStatus === 'draft') {
+    throw new DomainError({
+      code: ERROR_CODES.SESSION_LOCKED,
+      message: 'Homework cannot be created in a draft or archived academic session.',
+      httpStatus: 409,
+    });
+  }
+
+  const subCheck = await dbQuery<{ id: string }>(
+    `SELECT id FROM public.subjects WHERE id = $1 AND school_id = $2 AND status = 'active' LIMIT 1`,
+    [params.subjectId, params.actor.schoolId]
+  );
+  if (subCheck.rowCount === 0) {
+    throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Subject not found.', httpStatus: 404 });
+  }
+
+  if (params.actor.activeRole === 'teacher' && params.actor.teacherId) {
+    const subjectAllocCheck = await dbQuery<{ id: string }>(
+      `SELECT id
+       FROM public.teacher_allocations
+       WHERE school_id = $1
+         AND teacher_id = $2
+         AND academic_session_id = $3
+         AND section_id = $4
+         AND status = 'active'
+         AND (assignment_type = 'class_teacher' OR subject_id = $5)
+       LIMIT 1`,
+      [params.actor.schoolId, params.actor.teacherId, params.academicSessionId, params.sectionId, params.subjectId]
+    );
+    if (subjectAllocCheck.rowCount === 0) {
+      throw new DomainError({
+        code: ERROR_CODES.ACCESS_DENIED,
+        message: 'You are not assigned to teach this subject in the selected class section.',
+        httpStatus: 403,
+      });
+    }
   }
 
   let teacherId = params.actor.teacherId;
@@ -1417,7 +1483,7 @@ export async function processDueOutboxBatch(limit = 25, schoolId?: string) {
 }
 
 export async function getOperationsHealthSummary(actor: AuthenticatedActor) {
-  requireAdminPortal(actor);
+  requireFullAdmin(actor);
 
   const [countsRes, failedOutboxRes, jobsRes, reconRes, provRes] = await Promise.all([
     dbQuery<{ status: string; c: string }>(
@@ -1480,7 +1546,7 @@ export async function requeueOutboxEvents(params: {
   processNow?: boolean;
   requestId: string;
 }) {
-  requireAdminPortal(params.actor);
+  requireFullAdmin(params.actor);
 
   const requeued = await withTransaction(async (client) => {
     const res = await client.query<{ id: string; event_type: string }>(
@@ -1631,7 +1697,7 @@ export async function listHomeworkSubmissionsForTeacher(params: {
       httpStatus: 404,
     });
   }
-  await assertTeacherSectionScope(params.actor, hw.academic_session_id, hw.section_id);
+  await assertTeacherSectionScope(params.actor, hw.academic_session_id, hw.section_id, 'homework');
 
   const res = await dbQuery(
     `SELECT hs.id, hs.homework_id, hs.enrollment_id, hs.submission_text,
@@ -1670,7 +1736,7 @@ export async function reviewHomeworkSubmission(params: {
         httpStatus: 404,
       });
     }
-    await assertTeacherSectionScope(params.actor, hw.academic_session_id, hw.section_id);
+    await assertTeacherSectionScope(params.actor, hw.academic_session_id, hw.section_id, 'homework');
 
     const upd = await client.query(
       `UPDATE public.homework_submissions

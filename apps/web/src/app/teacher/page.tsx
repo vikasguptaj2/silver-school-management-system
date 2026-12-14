@@ -7,7 +7,7 @@ import { StatCard } from '../../components/ui/StatCard';
 import { Card, CardHeader, CardTitle } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
 import { Badge } from '../../components/ui/Badge';
-import { AcademicContextHeader } from '../../components/academic/AcademicContextHeader';
+import { Modal } from '../../components/ui/Modal';
 import { useAuth } from '../../hooks/useAuth';
 import { useAcademicSession } from '../../hooks/useAcademicSession';
 import { useSiteConfig } from '../../hooks/useSiteConfig';
@@ -83,14 +83,17 @@ interface TeacherDashboardData {
     category: string;
     publishDate: string;
     isImportant?: boolean;
+    attachmentAssetId?: string | null;
+    attachmentUrl?: string | null;
   }[];
 }
 
 export default function TeacherDashboardPage() {
   const { user } = useAuth();
   const siteConfig = useSiteConfig();
-  const { selectedSessionId, selectedSession, ensureSessionsLoaded } = useAcademicSession();
+  const { sessions, selectedSessionId, selectedSession, isLoadingSessions, ensureSessionsLoaded } = useAcademicSession();
   const [dashboard, setDashboard] = useState<TeacherDashboardData | null>(null);
+  const [selectedNotice, setSelectedNotice] = useState<TeacherDashboardData['recentNotices'][number] | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -99,6 +102,7 @@ export default function TeacherDashboardPage() {
   }, [ensureSessionsLoaded]);
 
   useEffect(() => {
+    if (isLoadingSessions || (!selectedSessionId && sessions.length > 0)) return;
     const controller = new AbortController();
     const timer = setTimeout(async () => {
       setIsLoading(true);
@@ -120,9 +124,22 @@ export default function TeacherDashboardPage() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [selectedSessionId]);
+  }, [selectedSessionId, isLoadingSessions, sessions.length]);
 
   const greetingName = user?.fullName || user?.email?.split('@')[0] || 'Faculty Member';
+
+  const handleOpenNoticeAttachment = async (notice: NonNullable<typeof selectedNotice>) => {
+    try {
+      if (notice.attachmentAssetId) {
+        const res = await api.media.getAccessUrl(notice.attachmentAssetId, { download: true });
+        if (res.data?.url) window.open(res.data.url, '_blank', 'noreferrer');
+      } else if (notice.attachmentUrl) {
+        window.open(notice.attachmentUrl, '_blank', 'noreferrer');
+      }
+    } catch (err: unknown) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to open notice attachment.');
+    }
+  };
 
   return (
     <PortalLayout
@@ -130,8 +147,6 @@ export default function TeacherDashboardPage() {
       title={`Welcome, ${greetingName}`}
       subtitle={`${siteConfig.shortName || siteConfig.name} — Faculty Daily Workspace (${selectedSession?.name || dashboard?.session?.name || 'Active Session'})`}
     >
-      <AcademicContextHeader />
-
       {loadError && (
         <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
@@ -245,9 +260,11 @@ export default function TeacherDashboardPage() {
                         <CheckCircle2 className="w-3 h-3" /> Completed
                       </Badge>
                     ) : sec.markedTodayCount > 0 ? (
-                      <Badge variant="info">Partial</Badge>
+                      <Link href={`/teacher/attendance?sectionId=${sec.sectionId}`}>
+                        <Badge variant="info" className="cursor-pointer">Partial</Badge>
+                      </Link>
                     ) : (
-                      <Link href="/teacher/attendance">
+                      <Link href={`/teacher/attendance?sectionId=${sec.sectionId}`}>
                         <Badge variant="warning" className="cursor-pointer">Pending</Badge>
                       </Link>
                     )}
@@ -314,7 +331,11 @@ export default function TeacherDashboardPage() {
                 <div className="p-5 text-center text-slate-500">All assigned examination marks are up to date.</div>
               ) : (
                 dashboard.pendingExamSubjects.slice(0, 5).map((item) => (
-                  <div key={item.examSubjectId} className="px-5 py-3 flex items-center justify-between gap-2">
+                  <Link
+                    key={item.examSubjectId}
+                    href={`/teacher/results?examId=${item.examId}&examSubjectId=${item.examSubjectId}`}
+                    className="px-5 py-3 flex items-center justify-between gap-2 hover:bg-slate-50 transition-colors"
+                  >
                     <div>
                       <strong className="text-slate-900 block">
                         {item.examName} — {item.className}
@@ -322,7 +343,7 @@ export default function TeacherDashboardPage() {
                       <span className="text-[11px] text-slate-500">{item.subjectName}</span>
                     </div>
                     <Badge variant="warning">{item.pendingMarksCount} pending</Badge>
-                  </div>
+                  </Link>
                 ))
               )}
             </div>
@@ -373,20 +394,62 @@ export default function TeacherDashboardPage() {
                 <div className="p-5 text-center text-slate-500">No recent circulars posted.</div>
               ) : (
                 dashboard.recentNotices.map((n) => (
-                  <div key={n.id} className="px-5 py-3 space-y-1">
+                  <button
+                    key={n.id}
+                    type="button"
+                    onClick={() => setSelectedNotice(n)}
+                    className="w-full text-left px-5 py-3 space-y-1 hover:bg-slate-50 transition-colors cursor-pointer block"
+                  >
                     <div className="flex items-center justify-between gap-2">
                       <strong className="text-slate-900">{n.title}</strong>
                       <Badge variant={n.isImportant ? 'danger' : 'default'}>{n.category}</Badge>
                     </div>
                     <p className="text-[11px] text-slate-500 line-clamp-2">{n.content}</p>
-                    <span className="text-[10px] text-slate-400 block">{formatDate(n.publishDate)}</span>
-                  </div>
+                    <span className="text-[10px] text-slate-400 block">{formatDate(n.publishDate)} • Click to view</span>
+                  </button>
                 ))
               )}
             </div>
           </Card>
         </div>
       </div>
+
+      <Modal
+        isOpen={Boolean(selectedNotice)}
+        onClose={() => setSelectedNotice(null)}
+        title={selectedNotice?.title || 'Circular Details'}
+        maxWidth="md"
+      >
+        {selectedNotice && (
+          <div className="space-y-4 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Badge variant={selectedNotice.isImportant ? 'danger' : 'info'}>{selectedNotice.category}</Badge>
+                {selectedNotice.isImportant && <Badge variant="warning">Urgent</Badge>}
+              </div>
+              <span className="text-[11px] text-slate-500">{formatDate(selectedNotice.publishDate)}</span>
+            </div>
+            <p className="text-slate-700 leading-relaxed whitespace-pre-line">{selectedNotice.content}</p>
+            {(selectedNotice.attachmentAssetId || selectedNotice.attachmentUrl) && (
+              <div className="pt-2 border-t border-slate-100">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void handleOpenNoticeAttachment(selectedNotice)}
+                  className="text-xs cursor-pointer"
+                >
+                  Open Notice Attachment
+                </Button>
+              </div>
+            )}
+            <div className="flex justify-end pt-2 border-t border-slate-100">
+              <Button variant="outline" onClick={() => setSelectedNotice(null)}>
+                Close
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </PortalLayout>
   );
 }

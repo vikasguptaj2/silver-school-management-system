@@ -903,6 +903,14 @@ export default function AdminGalleryPage() {
             />
           </div>
 
+          <Input
+            label="Cover Image URL (Optional)"
+            type="url"
+            placeholder="https://res.cloudinary.com/... (first uploaded photo used if blank)"
+            value={albumCoverUrl}
+            onChange={(e) => setAlbumCoverUrl(e.target.value)}
+          />
+
           <div className="flex items-center gap-2 pt-1">
             <input
               type="checkbox"

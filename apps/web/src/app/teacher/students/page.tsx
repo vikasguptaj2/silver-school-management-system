@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
@@ -8,7 +8,6 @@ import { Badge } from '../../../components/ui/Badge';
 import { Modal } from '../../../components/ui/Modal';
 import { api } from '../../../lib/api';
 import { useAcademicSession } from '../../../hooks/useAcademicSession';
-import { AcademicContextHeader } from '../../../components/academic/AcademicContextHeader';
 import { formatDate } from '../../../lib/utils';
 import {
   Users,
@@ -16,6 +15,9 @@ import {
   Eye,
   CalendarCheck,
   Award,
+  AlertCircle,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 import Link from 'next/link';
 
@@ -23,6 +25,7 @@ interface TeacherAllocation {
   id: string;
   academicSessionId?: string;
   sectionId?: string;
+  sectionName?: string | null;
   classId: string;
   class?: { id?: string; name?: string; stream?: string } | null;
   subject?: { id?: string; name?: string; code?: string } | null;
@@ -43,12 +46,21 @@ interface TeacherStudentItem {
 }
 
 export default function TeacherStudentsPage() {
-  const { selectedSessionId, selectedSession, ensureSessionsLoaded } = useAcademicSession();
+  const { sessions, selectedSessionId, selectedSession, isLoadingSessions, ensureSessionsLoaded } = useAcademicSession();
   const [allocations, setAllocations] = useState<TeacherAllocation[]>([]);
   const [students, setStudents] = useState<TeacherStudentItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [search, setSearch] = useState('');
-  const [classFilter, setClassFilter] = useState('all');
+  const [sectionFilter, setSectionFilter] = useState(() => {
+    if (typeof window !== 'undefined') {
+      return new URLSearchParams(window.location.search).get('sectionId') || 'all';
+    }
+    return 'all';
+  });
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const [totalStudents, setTotalStudents] = useState(0);
   const [selectedStudent, setSelectedStudent] = useState<TeacherStudentItem | null>(null);
 
   useEffect(() => {
@@ -57,58 +69,83 @@ export default function TeacherStudentsPage() {
 
   // Load teacher profile allocations
   useEffect(() => {
+    const controller = new AbortController();
     async function loadTeacherProfile() {
       try {
-        const meRes = await api.auth.me();
-        if (meRes.data?.profile?.allocations) {
+        const meRes = await api.auth.me(controller.signal);
+        if (!controller.signal.aborted && meRes.data?.profile?.allocations) {
           setAllocations(meRes.data.profile.allocations);
         }
       } catch (err) {
-        console.error('Failed to load teacher profile', err);
+        if ((err as Error)?.name !== 'AbortError') {
+          setErrorMsg(err instanceof Error ? err.message : 'Unable to load teacher profile.');
+        }
       }
     }
-    loadTeacherProfile();
+    void loadTeacherProfile();
+    return () => controller.abort();
   }, []);
 
   const sessionAllocations = selectedSessionId
     ? allocations.filter((a) => a.academicSessionId === selectedSessionId)
     : allocations;
 
-  // Unique assigned classes for filtering within the selected session
-  const uniqueAssignedClasses = Array.from(
+  // Unique assigned sections for filtering within the selected session
+  const uniqueAssignedSections = Array.from(
     new Map(
       sessionAllocations
-        .filter((a): a is TeacherAllocation & { class: NonNullable<TeacherAllocation['class']> } => Boolean(a.class))
-        .map((a) => [a.classId, { id: a.classId, name: `${a.class.name || 'Class'} (${a.class.stream || 'General'})` }])
+        .filter((a): a is TeacherAllocation & { sectionId: string } => Boolean(a.sectionId))
+        .map((a) => [
+          a.sectionId,
+          {
+            id: a.sectionId,
+            name: `${a.class?.name || 'Class'}${a.class?.stream && a.class.stream !== 'General' ? ` (${a.class.stream})` : ''}`,
+          },
+        ])
     ).values()
   );
 
-  const effectiveClassFilter =
-    classFilter === 'all' || uniqueAssignedClasses.some((c) => c.id === classFilter) ? classFilter : 'all';
-
-  const loadStudents = useCallback(async () => {
-    setIsLoading(true);
-    try {
-      const res = await api.students.list({
-        academicSessionId: selectedSessionId || undefined,
-        search: search.trim() || undefined,
-        classId: effectiveClassFilter === 'all' ? undefined : effectiveClassFilter,
-        limit: 100,
-      });
-      if (res.data) setStudents(res.data);
-    } catch (err) {
-      console.error('Failed to load students', err);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [search, effectiveClassFilter, selectedSessionId]);
+  const effectiveSectionFilter =
+    sectionFilter === 'all' || uniqueAssignedSections.some((s) => s.id === sectionFilter)
+      ? sectionFilter
+      : 'all';
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      void loadStudents();
+    if (isLoadingSessions || (!selectedSessionId && sessions.length > 0)) return;
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      setIsLoading(true);
+      setErrorMsg(null);
+      try {
+        const res = await api.students.list(
+          {
+            academicSessionId: selectedSessionId || undefined,
+            search: search.trim() || undefined,
+            sectionId: effectiveSectionFilter === 'all' ? undefined : effectiveSectionFilter,
+            page,
+            limit: 50,
+          },
+          controller.signal
+        );
+        if (controller.signal.aborted) return;
+        const meta = (res as { pagination?: { totalPages?: number; total?: number }; meta?: { totalPages?: number; total?: number } }).pagination ||
+          (res as { meta?: { totalPages?: number; total?: number } }).meta;
+        setStudents(res.data || []);
+        setTotalPages(Math.max(1, Number(meta?.totalPages ?? 1)));
+        setTotalStudents(Number(meta?.total ?? (res.data || []).length));
+      } catch (err) {
+        if ((err as Error)?.name !== 'AbortError') {
+          setErrorMsg(err instanceof Error ? err.message : 'Unable to load assigned students.');
+        }
+      } finally {
+        if (!controller.signal.aborted) setIsLoading(false);
+      }
     }, 200);
-    return () => clearTimeout(timer);
-  }, [loadStudents]);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [search, effectiveSectionFilter, selectedSessionId, page, isLoadingSessions, sessions.length]);
 
   return (
     <PortalLayout
@@ -116,7 +153,13 @@ export default function TeacherStudentsPage() {
       title="My Enrolled Students"
       subtitle={`Enrolled Students in Assigned Classes — ${selectedSession?.name || 'Academic Session'}`}
     >
-      <AcademicContextHeader />
+      {errorMsg && (
+        <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+
       {/* Search & Filters */}
       <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
@@ -127,21 +170,28 @@ export default function TeacherStudentsPage() {
               type="text"
               placeholder="Search student by name, admission no..."
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
               className="w-full pl-9 pr-4 py-2 text-xs border border-slate-200 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600"
             />
           </div>
 
-          {/* Assigned Class Filter */}
+          {/* Assigned Section Filter */}
           <select
-            value={effectiveClassFilter}
-            onChange={(e) => setClassFilter(e.target.value)}
+            value={effectiveSectionFilter}
+            onChange={(e) => {
+              setSectionFilter(e.target.value);
+              setPage(1);
+            }}
+            aria-label="Filter by assigned section"
             className="text-xs border border-slate-200 rounded-xl px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 text-slate-700 font-semibold"
           >
-            <option value="all">All My Assigned Classes ({uniqueAssignedClasses.length})</option>
-            {uniqueAssignedClasses.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
+            <option value="all">All My Assigned Sections ({uniqueAssignedSections.length})</option>
+            {uniqueAssignedSections.map((sec) => (
+              <option key={sec.id} value={sec.id}>
+                {sec.name}
               </option>
             ))}
           </select>
@@ -244,6 +294,33 @@ export default function TeacherStudentsPage() {
             </tbody>
           </table>
         </div>
+        {totalPages > 1 && (
+          <div className="px-4 py-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-600">
+            <span>
+              Page <strong>{page}</strong> of <strong>{totalPages}</strong> ({totalStudents} students)
+            </span>
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="gap-1 text-xs"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" /> Previous
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={page >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                className="gap-1 text-xs"
+              >
+                Next <ChevronRight className="w-3.5 h-3.5" />
+              </Button>
+            </div>
+          </div>
+        )}
       </Card>
 
       {/* View Student Overview Modal */}

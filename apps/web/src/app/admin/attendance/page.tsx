@@ -45,6 +45,7 @@ interface AttendanceCorrectionItem {
 
 interface AttendanceClassOption {
   id: string;
+  offeringId?: string | null;
   name: string;
 }
 
@@ -79,7 +80,15 @@ export default function AdminAttendancePage() {
 
       if (attRes.data) setAttendanceRecords(attRes.data);
       if (corrRes.data) setCorrections(corrRes.data);
-      if (classRes.data) setClasses(classRes.data);
+      if (classRes.data) {
+        const seenIds = new Set<string>();
+        const uniqueClasses = (classRes.data as AttendanceClassOption[]).filter((c) => {
+          if (seenIds.has(c.id)) return false;
+          seenIds.add(c.id);
+          return true;
+        });
+        setClasses(uniqueClasses);
+      }
     } catch (err) {
       console.error('Failed to load attendance', err);
     } finally {
@@ -190,7 +199,7 @@ export default function AdminAttendancePage() {
           >
             <option value="">All Classes</option>
             {classes.map((c) => (
-              <option key={c.id} value={c.id}>
+              <option key={c.offeringId || c.id} value={c.id}>
                 {c.name}
               </option>
             ))}

@@ -70,6 +70,11 @@ export async function getTeacherDashboardSummary(
     };
   }
 
+  const isHistoricalSession = session.status === 'archived' || session.status === 'closing';
+  const cohortStatuses = isHistoricalSession
+    ? ['active', 'completed', 'retained', 'graduated']
+    : ['active', 'prepared'];
+
   const [
     allocRes,
     studentCountRes,
@@ -116,8 +121,8 @@ export async function getTeacherDashboardSummary(
          AND ta.teacher_id = $2
          AND ta.academic_session_id = $3
          AND ta.status = 'active'
-         AND se.status IN ('active', 'prepared')`,
-      [actor.schoolId, actor.teacherId, session.id]
+         AND se.status = ANY($4::text[])`,
+      [actor.schoolId, actor.teacherId, session.id, cohortStatuses]
     ),
     dbQuery<{
       section_id: string;
@@ -152,14 +157,14 @@ export async function getTeacherDashboardSummary(
          ON se.school_id = $1
         AND se.academic_session_id = $3
         AND se.section_id = ds.section_id
-        AND se.status IN ('active', 'prepared')
+        AND se.status = ANY($5::text[])
        LEFT JOIN public.attendance att
          ON att.school_id = se.school_id
         AND att.enrollment_id = se.id
         AND att.attendance_date = $4::date
        GROUP BY ds.section_id, ds.class_offering_id, c.name, c.display_order, st.name, sec.name
        ORDER BY c.display_order ASC, sec.name ASC`,
-      [actor.schoolId, actor.teacherId, session.id, schoolDate]
+      [actor.schoolId, actor.teacherId, session.id, schoolDate, cohortStatuses]
     ),
     dbQuery(
       `SELECT ts.id,
@@ -204,6 +209,10 @@ export async function getTeacherDashboardSummary(
        JOIN public.class_offerings co ON co.id = es.class_offering_id
        JOIN public.classes c ON c.id = co.class_id
        JOIN public.subjects sub ON sub.id = es.subject_id
+       LEFT JOIN public.class_subjects cs
+         ON cs.school_id = es.school_id
+        AND cs.class_offering_id = es.class_offering_id
+        AND cs.subject_id = es.subject_id
        JOIN public.teacher_allocations ta
          ON ta.school_id = e.school_id
         AND ta.teacher_id = $2
@@ -216,7 +225,16 @@ export async function getTeacherDashboardSummary(
         AND se.academic_session_id = e.academic_session_id
         AND se.class_offering_id = es.class_offering_id
         AND se.section_id = ta.section_id
-        AND se.status IN ('active', 'prepared')
+        AND se.status = ANY($4::text[])
+        AND (
+          COALESCE(cs.is_mandatory, NOT sub.is_optional) = true
+          OR EXISTS (
+            SELECT 1 FROM public.student_subjects ss
+            WHERE ss.school_id = se.school_id
+              AND ss.enrollment_id = se.id
+              AND ss.subject_id = es.subject_id
+          )
+        )
        LEFT JOIN public.student_marks sm
          ON sm.school_id = e.school_id
         AND sm.exam_subject_id = es.id
@@ -224,7 +242,7 @@ export async function getTeacherDashboardSummary(
        WHERE e.school_id = $1
          AND e.academic_session_id = $3
          AND e.is_published = false
-         AND e.status <> 'archived'
+         AND e.status NOT IN ('reviewed', 'archived')
        GROUP BY es.id, e.id, e.name, e.status, c.name, c.display_order, sub.name
        HAVING count(DISTINCT se.id) FILTER (
          WHERE sm.id IS NULL
@@ -232,7 +250,7 @@ export async function getTeacherDashboardSummary(
             OR sm.submission_state IN ('draft', 'correction_requested')
        ) > 0
        ORDER BY es.id, c.display_order ASC, sub.name ASC`,
-      [actor.schoolId, actor.teacherId, session.id]
+      [actor.schoolId, actor.teacherId, session.id, cohortStatuses]
     ),
     dbQuery(
       `SELECT h.id,

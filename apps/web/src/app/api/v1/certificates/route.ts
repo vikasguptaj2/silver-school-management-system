@@ -1,9 +1,9 @@
 import { NextRequest } from 'next/server';
-import { certificateRequestSchema } from '@sdicusasa/shared';
+import { certificateRequestSchema, ERROR_CODES } from '@sdicusasa/shared';
 import { requireActor, requirePermission } from '@/server/auth/guards';
 import { camelizeRow, camelizeRows, withRlsTransaction } from '@/server/db/pool';
 import { issueCertificate } from '@/server/modules/operations/ops.service';
-import { getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
+import { DomainError, getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
 
 export async function GET(req: NextRequest) {
   const requestId = getRequestId(req);
@@ -18,9 +18,23 @@ export async function GET(req: NextRequest) {
         if (!actor.linkedStudentIds.has(requestedStudentId)) {
           return jsonOk([], requestId);
         }
+        const scope = actor.linkedStudentScopes.get(requestedStudentId);
+        if (scope !== 'full' && scope !== 'academics_only') {
+          throw new DomainError({
+            code: ERROR_CODES.ACCESS_DENIED,
+            message: 'Academic certificates are restricted under your guardian access scope.',
+            httpStatus: 403,
+          });
+        }
         ids = [requestedStudentId];
       } else {
-        ids = Array.from(actor.linkedStudentIds);
+        ids = Array.from(actor.linkedStudentIds).filter((sid) => {
+          const scope = actor.linkedStudentScopes.get(sid);
+          return scope === 'full' || scope === 'academics_only';
+        });
+        if (ids.length === 0) {
+          return jsonOk([], requestId);
+        }
       }
       const res = await withRlsTransaction({ userId: actor.userId, role: 'authenticated' }, (client) =>
         client.query(

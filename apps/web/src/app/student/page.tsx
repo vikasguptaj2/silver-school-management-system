@@ -41,6 +41,7 @@ export default function StudentDashboardPage() {
   const isParent = user?.role === 'parent' || user?.activeRole === 'guardian';
   const parentCtx = useParentChild();
   const [studentSelfId, setStudentSelfId] = useState<string>('');
+  const [historyLoadedFor, setHistoryLoadedFor] = useState<string>('');
   const [student, setStudent] = useState<StudentProfileSummary | null>(null);
   const [enrollments, setEnrollments] = useState<EnrollmentItem[]>([]);
   const [studentSessionId, setStudentSessionId] = useState<string>('');
@@ -62,7 +63,7 @@ export default function StudentDashboardPage() {
   const [isLoading, setIsLoading] = useState(true);
   const dataGenRef = useRef(0);
 
-  const targetStudentId = isParent ? parentCtx.selectedChildId : studentSelfId;
+  const targetStudentId = isParent ? parentCtx.selectedChildId : (user?.studentId || studentSelfId);
   const selectedSessionId = isParent ? parentCtx.selectedSessionId : studentSessionId;
   const setSelectedSessionId = isParent ? parentCtx.setSelectedSessionId : setStudentSessionId;
   const children = parentCtx.children;
@@ -70,7 +71,7 @@ export default function StudentDashboardPage() {
   const canReadFees = isParent ? parentCtx.canReadFees : true;
 
   useEffect(() => {
-    if (!user || isParent) return;
+    if (!user || isParent || user.studentId) return;
     const controller = new AbortController();
     async function resolveTargetStudent() {
       try {
@@ -96,9 +97,56 @@ export default function StudentDashboardPage() {
   useEffect(() => {
     if (isParent && parentCtx.isLoadingChildren) return;
     if (!targetStudentId) {
-      const t = setTimeout(() => setIsLoading(false), 0);
+      const t = setTimeout(() => {
+        setStudent(null);
+        setEnrollments([]);
+        setHistoryLoadedFor('');
+        setAttendanceSummary(null);
+        setLatestReportCard(null);
+        setFeeSummary(null);
+        setIsLoading(false);
+      }, 0);
       return () => clearTimeout(t);
     }
+
+    const controller = new AbortController();
+    async function loadHistory() {
+      setIsLoading(true);
+      setLoadError(null);
+      setAttendanceSummary(null);
+      setLatestReportCard(null);
+      setFeeSummary(null);
+      try {
+        const histRes = await api.students.getHistory(targetStudentId, controller.signal);
+        if (controller.signal.aborted) return;
+        const histData = histRes.data as { student?: StudentProfileSummary; enrollments?: EnrollmentItem[] };
+        setStudent(histData?.student || null);
+        const enrList = histData?.enrollments || [];
+        setEnrollments(enrList);
+        if (!isParent) {
+          const activeSession =
+            enrList.find((e) => e.status === 'active')?.academic_session_id ||
+            enrList[0]?.academic_session_id ||
+            '';
+          setStudentSessionId((prev) =>
+            prev && enrList.some((e) => e.academic_session_id === prev) ? prev : activeSession
+          );
+        }
+        setHistoryLoadedFor(targetStudentId);
+      } catch (err: unknown) {
+        if ((err as Error)?.name !== 'AbortError') {
+          setLoadError(err instanceof Error ? err.message : 'Unable to load student academic profile.');
+          setIsLoading(false);
+        }
+      }
+    }
+    void loadHistory();
+    return () => controller.abort();
+  }, [targetStudentId, isParent, parentCtx.isLoadingChildren]);
+
+  useEffect(() => {
+    if (isParent && parentCtx.isLoadingChildren) return;
+    if (!targetStudentId || historyLoadedFor !== targetStudentId) return;
     const gen = ++dataGenRef.current;
     const controller = new AbortController();
 
@@ -106,24 +154,7 @@ export default function StudentDashboardPage() {
       setIsLoading(true);
       setLoadError(null);
       try {
-        const histRes = await api.students.getHistory(targetStudentId, controller.signal);
-        if (gen !== dataGenRef.current || controller.signal.aborted) return;
-        const histData = histRes.data as { student?: StudentProfileSummary; enrollments?: EnrollmentItem[] };
-        if (histData?.student) setStudent(histData.student);
-        const enrList = histData?.enrollments || [];
-        setEnrollments(enrList);
-
-        const activeSession =
-          (selectedSessionId && enrList.some((e) => e.academic_session_id === selectedSessionId)
-            ? selectedSessionId
-            : enrList.find((e) => e.status === 'active')?.academic_session_id ||
-              enrList[0]?.academic_session_id) ||
-          '';
-
-        if (!isParent && !selectedSessionId && activeSession) {
-          setStudentSessionId(activeSession);
-        }
-
+        const activeSession = selectedSessionId || enrollments[0]?.academic_session_id || '';
         const [attRes, repRes, feeRes] = await Promise.allSettled([
           canReadAcademics
             ? api.attendance.getSummary(targetStudentId, activeSession || undefined, controller.signal)
@@ -154,13 +185,14 @@ export default function StudentDashboardPage() {
           setFeeSummary(null);
         }
 
+        const expectedCount = (canReadAcademics ? 2 : 0) + (canReadFees ? 1 : 0);
         const unexpectedFailures = [attRes, repRes, feeRes].filter(
           (r): r is PromiseRejectedResult =>
             r.status === 'rejected' &&
             (r.reason as { name?: string })?.name !== 'AbortError' &&
             (r.reason as { status?: number })?.status !== 403
         );
-        if (unexpectedFailures.length === 3) {
+        if (expectedCount > 0 && unexpectedFailures.length === expectedCount) {
           const err = unexpectedFailures[0]?.reason;
           setLoadError(err instanceof Error ? err.message : 'Unable to load student academic records.');
         }
@@ -174,7 +206,7 @@ export default function StudentDashboardPage() {
 
     void loadStudentData();
     return () => controller.abort();
-  }, [targetStudentId, selectedSessionId, isParent, parentCtx.isLoadingChildren, canReadAcademics, canReadFees]);
+  }, [targetStudentId, selectedSessionId, historyLoadedFor, enrollments, isParent, parentCtx.isLoadingChildren, canReadAcademics, canReadFees]);
 
   const currentEnrollment =
     enrollments.find((e) => e.academic_session_id === selectedSessionId) || enrollments[0];
@@ -241,60 +273,74 @@ export default function StudentDashboardPage() {
       )}
 
       {/* Metrics Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">
-        <StatCard
-          title="Attendance Record"
-          value={
-            isLoading
-              ? '...'
-              : loadError
-              ? 'Unavailable'
-              : attendanceSummary?.percentage !== null && attendanceSummary?.percentage !== undefined
-              ? `${attendanceSummary.percentage}%`
-              : 'No Logs'
-          }
-          description={
-            attendanceSummary
-              ? `${attendanceSummary.presentDays} of ${attendanceSummary.totalDays} days attended`
-              : 'Attendance summary'
-          }
-          icon={<CalendarCheck className="w-5 h-5" />}
-          color="emerald"
-        />
-        <StatCard
-          title="Academic Performance"
-          value={
-            isLoading
-              ? '...'
-              : loadError
-              ? 'Unavailable'
-              : latestReportCard?.snapshot_json?.percentage !== undefined
-              ? `${latestReportCard.snapshot_json.percentage}%`
-              : 'Pending'
-          }
-          description={latestReportCard?.exam_name || 'Published exam assessment'}
-          icon={<Award className="w-5 h-5" />}
-          color="indigo"
-        />
-        <StatCard
-          title="Fee Balance"
-          value={
-            isLoading
-              ? '...'
-              : loadError || !feeSummary
-              ? 'Unavailable'
-              : feeSummary.totalOutstandingPaise > 0
-              ? formatCurrency(feeSummary.totalOutstandingPaise / 100)
-              : 'All Paid'
-          }
-          description={
-            feeSummary
-              ? `Paid: ${formatCurrency(feeSummary.totalPaidPaise / 100)}`
-              : 'Fee statement could not load'
-          }
-          icon={<CreditCard className="w-5 h-5" />}
-          color={feeSummary && feeSummary.totalOutstandingPaise > 0 ? 'amber' : 'emerald'}
-        />
+      <div
+        className={`grid grid-cols-1 gap-6 ${
+          canReadAcademics && canReadFees
+            ? 'sm:grid-cols-3'
+            : canReadAcademics
+            ? 'sm:grid-cols-2'
+            : 'sm:grid-cols-1'
+        }`}
+      >
+        {canReadAcademics && (
+          <>
+            <StatCard
+              title="Attendance Record"
+              value={
+                isLoading
+                  ? '...'
+                  : loadError
+                  ? 'Unavailable'
+                  : attendanceSummary?.percentage !== null && attendanceSummary?.percentage !== undefined
+                  ? `${attendanceSummary.percentage}%`
+                  : 'No Logs'
+              }
+              description={
+                attendanceSummary
+                  ? `${attendanceSummary.presentDays} of ${attendanceSummary.totalDays} days attended`
+                  : 'Attendance summary'
+              }
+              icon={<CalendarCheck className="w-5 h-5" />}
+              color="emerald"
+            />
+            <StatCard
+              title="Academic Performance"
+              value={
+                isLoading
+                  ? '...'
+                  : loadError
+                  ? 'Unavailable'
+                  : latestReportCard?.snapshot_json?.percentage !== undefined
+                  ? `${latestReportCard.snapshot_json.percentage}%`
+                  : 'Pending'
+              }
+              description={latestReportCard?.exam_name || 'Published exam assessment'}
+              icon={<Award className="w-5 h-5" />}
+              color="indigo"
+            />
+          </>
+        )}
+        {canReadFees && (
+          <StatCard
+            title="Fee Balance"
+            value={
+              isLoading
+                ? '...'
+                : loadError || !feeSummary
+                ? 'Unavailable'
+                : feeSummary.totalOutstandingPaise > 0
+                ? formatCurrency(feeSummary.totalOutstandingPaise / 100)
+                : 'All Paid'
+            }
+            description={
+              feeSummary
+                ? `Paid: ${formatCurrency(feeSummary.totalPaidPaise / 100)}`
+                : 'Fee statement could not load'
+            }
+            icon={<CreditCard className="w-5 h-5" />}
+            color={feeSummary && feeSummary.totalOutstandingPaise > 0 ? 'amber' : 'emerald'}
+          />
+        )}
       </div>
 
       {/* Profile & Quick Links Card */}

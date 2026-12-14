@@ -324,9 +324,9 @@ export default function AdminCurriculumPage() {
                 <Layers className="w-5 h-5" />
               </div>
               <div>
-                <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
+                <h2 className="text-xl font-bold text-slate-900 tracking-tight">
                   Academic Curriculum Management
-                </h1>
+                </h2>
                 <p className="text-sm text-slate-500 mt-0.5">
                   Update, add, or remove curriculum wings, stages, and subject offerings without altering foundational code.
                 </p>

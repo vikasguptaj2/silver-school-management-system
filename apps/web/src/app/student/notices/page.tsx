@@ -4,9 +4,10 @@ import React, { useEffect, useState } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card } from '../../../components/ui/Card';
 import { Badge } from '../../../components/ui/Badge';
+import { useAuth } from '../../../hooks/useAuth';
 import { api } from '../../../lib/api';
 import { formatDate } from '../../../lib/utils';
-import { Bell, Calendar, Download } from 'lucide-react';
+import { Bell, Calendar, Download, AlertCircle } from 'lucide-react';
 
 interface StudentNoticeItem {
   id: string;
@@ -15,38 +16,70 @@ interface StudentNoticeItem {
   category: string;
   isImportant?: boolean;
   publishDate: string;
+  attachmentAssetId?: string | null;
   attachmentUrl?: string | null;
 }
 
 export default function StudentNoticesPage() {
+  const { user } = useAuth();
+  const isParent = user?.role === 'parent' || user?.activeRole === 'guardian';
   const [notices, setNotices] = useState<StudentNoticeItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
     async function loadNotices() {
+      setIsLoading(true);
+      setErrorMsg(null);
       try {
         const res = await api.notices.list(undefined, controller.signal);
-        if (res.data) setNotices(res.data);
-      } catch (err) {
+        if (controller.signal.aborted) return;
+        if (res.data) setNotices(res.data as StudentNoticeItem[]);
+      } catch (err: unknown) {
         if ((err as Error)?.name !== 'AbortError') {
-          console.error('Failed to load notices', err);
+          setErrorMsg(err instanceof Error ? err.message : 'Unable to load circulars.');
         }
       } finally {
-        setIsLoading(false);
+        if (!controller.signal.aborted) setIsLoading(false);
       }
     }
     void loadNotices();
     return () => controller.abort();
-  }, []);
+  }, [user?.userId, user?.activeRole]);
+
+  const handleOpenAttachment = async (notice: StudentNoticeItem) => {
+    try {
+      if (notice.attachmentAssetId) {
+        const res = await api.media.getAccessUrl(notice.attachmentAssetId, { download: true });
+        if (res.data?.url) {
+          window.open(res.data.url, '_blank', 'noreferrer');
+        }
+      } else if (notice.attachmentUrl) {
+        window.open(notice.attachmentUrl, '_blank', 'noreferrer');
+      }
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to open notice attachment.');
+    }
+  };
 
   return (
-    <PortalLayout role="student" title="Student Circulars & Notices" subtitle="Academic Schedules, Examination Notifications & Activities">
+    <PortalLayout
+      role={isParent ? 'parent' : 'student'}
+      title={isParent ? 'Parent & Family Circulars' : 'Student Circulars & Notices'}
+      subtitle="Academic Schedules, Examination Notifications & Activities"
+    >
       <div className="space-y-4">
+        {errorMsg && (
+          <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
         {isLoading ? (
           <div className="py-16 text-center text-slate-400">
             <div className="w-8 h-8 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>
-            <p className="text-xs font-semibold">Loading student circulars...</p>
+            <p className="text-xs font-semibold">Loading circulars...</p>
           </div>
         ) : notices.length === 0 ? (
           <Card className="p-12 text-center text-slate-500 bg-white">
@@ -68,16 +101,15 @@ export default function StudentNoticesPage() {
               <h4 className="font-bold text-base text-slate-900 leading-snug">{n.title}</h4>
               <p className="text-xs text-slate-600 leading-relaxed whitespace-pre-line">{n.content}</p>
 
-              {n.attachmentUrl && (
+              {(n.attachmentAssetId || n.attachmentUrl) && (
                 <div className="pt-3 border-t border-slate-100 flex justify-end">
-                  <a
-                    href={n.attachmentUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-600 hover:underline"
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenAttachment(n)}
+                    className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-600 hover:underline cursor-pointer"
                   >
-                    <Download className="w-3.5 h-3.5" /> Download Attachment
-                  </a>
+                    <Download className="w-3.5 h-3.5" /> Open Attachment
+                  </button>
                 </div>
               )}
             </Card>

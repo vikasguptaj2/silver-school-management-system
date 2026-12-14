@@ -35,13 +35,13 @@ export function AdminWorkspaceTabs({ group }: { group: 'academics' | 'website' }
       { label: 'Attendance', href: '/admin/attendance', icon: CalendarCheck, requiredAny: ['attendance.read', 'attendance.manage'] },
       { label: 'Timetable & Homework', href: '/admin/academics-ops', icon: Calendar, requiredAny: ['academics.manage'] },
       { label: 'Exams & Results', href: '/admin/results', icon: Award, requiredAny: ['exams.manage'] },
-      { label: 'Annual Promotion', href: '/admin/promotions', icon: GraduationCap, requiredAny: ['academics.manage', 'students.manage'] },
+      { label: 'Annual Promotion', href: '/admin/promotions', icon: GraduationCap, requiredAny: ['promotions.manage'] },
     ],
     website: [
       { label: 'Notices & Circulars', href: '/admin/notices', icon: Bell, requiredAny: ['content.manage'] },
       { label: 'Photo Gallery', href: '/admin/gallery', icon: ImageIcon, requiredAny: ['content.manage'] },
       { label: 'Contact Enquiries', href: '/admin/contact', icon: Mail, requiredAny: ['content.manage'] },
-      { label: 'Public Curriculum', href: '/admin/curriculum', icon: Layers, requiredAny: ['content.manage', 'academics.manage'] },
+      { label: 'Public Curriculum', href: '/admin/curriculum', icon: Layers, requiredAny: ['settings.manage'] },
     ],
   };
 

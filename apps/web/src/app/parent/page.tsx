@@ -151,8 +151,27 @@ export default function ParentPortalPage() {
         </div>
       )}
 
-      {/* Child & Session Selectors */}
-      <Card className="p-4 border-slate-200 flex flex-wrap items-center justify-between gap-4">
+      {!isLoadingChildren && children.length === 0 ? (
+        <Card className="p-10 text-center border-slate-200 space-y-3">
+          <Users className="w-10 h-10 text-slate-300 mx-auto" />
+          <div className="space-y-1 max-w-md mx-auto">
+            <h3 className="text-sm font-bold text-slate-900">No Verified Student Links Yet</h3>
+            <p className="text-xs text-slate-500">
+              No active student profiles are currently linked to this parent account. Please contact the school office to verify your guardian-student link.
+            </p>
+          </div>
+          <div className="pt-1">
+            <Link href="/student/notices">
+              <Button size="sm" variant="outline" className="text-xs">
+                View School Circulars
+              </Button>
+            </Link>
+          </div>
+        </Card>
+      ) : (
+        <>
+          {/* Child & Session Selectors */}
+          <Card className="p-4 border-slate-200 flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-2 text-xs font-bold text-slate-700">
             <Users className="w-4 h-4 text-indigo-600" />
@@ -350,6 +369,8 @@ export default function ParentPortalPage() {
           </div>
         </Card>
       </div>
+        </>
+      )}
     </PortalLayout>
   );
 }

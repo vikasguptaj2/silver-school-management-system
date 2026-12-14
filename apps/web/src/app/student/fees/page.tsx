@@ -73,6 +73,7 @@ export default function StudentFeesPage() {
   const [studentSelfId, setStudentSelfId] = useState<string | null>(null);
   const [enrollments, setEnrollments] = useState<{ academic_session_id: string; session_name: string }[]>([]);
   const [studentSessionId, setStudentSessionId] = useState<string>('');
+  const [showAllSessions, setShowAllSessions] = useState(false);
   const [statement, setStatement] = useState<StatementData | null>(null);
   const [selectedChargeIds, setSelectedChargeIds] = useState<Set<string>>(new Set());
   const [isLoading, setIsLoading] = useState(true);
@@ -86,9 +87,10 @@ export default function StudentFeesPage() {
   const [onlinePaymentEnabled, setOnlinePaymentEnabled] = useState(false);
 
   const children = parentCtx.children;
-  const studentId = isParent ? (parentCtx.selectedChildId || null) : studentSelfId;
+  const studentId = isParent ? (parentCtx.selectedChildId || null) : (user?.studentId || studentSelfId);
   const selectedSessionId = isParent ? parentCtx.selectedSessionId : studentSessionId;
   const setSelectedSessionId = isParent ? parentCtx.setSelectedSessionId : setStudentSessionId;
+  const effectiveFetchSessionId = showAllSessions ? '' : selectedSessionId;
   const canReadFees = isParent ? parentCtx.canReadFees : true;
 
   useEffect(() => {
@@ -120,11 +122,17 @@ export default function StudentFeesPage() {
 
   useEffect(() => {
     if (!user || isParent) return;
+    const sp = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+    const querySessionId = sp?.get('academicSessionId') || '';
+    if (user.studentId) {
+      const t = setTimeout(() => {
+        if (querySessionId) setStudentSessionId(querySessionId);
+      }, 0);
+      return () => clearTimeout(t);
+    }
     const controller = new AbortController();
     async function resolveIdentity() {
       try {
-        const sp = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-        const querySessionId = sp?.get('academicSessionId') || '';
         if (querySessionId) {
           setStudentSessionId(querySessionId);
         }
@@ -165,20 +173,21 @@ export default function StudentFeesPage() {
     setIsLoading(true);
     setLoadError(null);
     try {
-      await fetchFeesForSession(studentId, selectedSessionId, signal);
+      await fetchFeesForSession(studentId, effectiveFetchSessionId, signal);
     } catch (err: unknown) {
       if ((err as Error)?.name === 'AbortError') return;
       setLoadError(err instanceof Error ? err.message : 'Unable to load student fee statement.');
     } finally {
       if (!signal?.aborted) setIsLoading(false);
     }
-  }, [studentId, selectedSessionId, fetchFeesForSession]);
+  }, [studentId, effectiveFetchSessionId, fetchFeesForSession]);
 
   useEffect(() => {
     if (isParent && parentCtx.isLoadingChildren) return;
     if (!studentId || !canReadFees) {
       const t = setTimeout(() => {
         setStatement(null);
+        setEnrollments([]);
         if (isParent && !canReadFees) {
           setLoadError('Fee ledger access is hidden for this child under your academics-only guardian scope.');
         }
@@ -191,7 +200,7 @@ export default function StudentFeesPage() {
       setIsLoading(true);
       setLoadError(null);
       try {
-        await fetchFeesForSession(studentId!, selectedSessionId, controller.signal);
+        await fetchFeesForSession(studentId!, effectiveFetchSessionId, controller.signal);
       } catch (err: unknown) {
         if ((err as Error)?.name === 'AbortError') return;
         setLoadError(err instanceof Error ? err.message : 'Unable to load student fee statement.');
@@ -201,7 +210,7 @@ export default function StudentFeesPage() {
     }
     void runLoad();
     return () => controller.abort();
-  }, [studentId, selectedSessionId, fetchFeesForSession, isParent, parentCtx.isLoadingChildren, canReadFees]);
+  }, [studentId, effectiveFetchSessionId, fetchFeesForSession, isParent, parentCtx.isLoadingChildren, canReadFees]);
 
   const toggleCharge = (id: string) => {
     setSelectedChargeIds((prev) => {
@@ -333,6 +342,7 @@ export default function StudentFeesPage() {
               <select
                 value={studentId || ''}
                 onChange={(e) => {
+                  setShowAllSessions(false);
                   setSelectedChargeIds(new Set());
                   parentCtx.setSelectedChildId(e.target.value);
                 }}
@@ -352,11 +362,19 @@ export default function StudentFeesPage() {
               <Layers className="w-4 h-4 text-indigo-600" />
               <span className="font-bold text-slate-700">Session:</span>
               <select
-                value={selectedSessionId}
-                onChange={(e) => setSelectedSessionId(e.target.value)}
+                value={showAllSessions ? '__ALL__' : selectedSessionId}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === '__ALL__') {
+                    setShowAllSessions(true);
+                  } else {
+                    setShowAllSessions(false);
+                    setSelectedSessionId(val);
+                  }
+                }}
                 className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-slate-50 text-slate-900"
               >
-                <option value="">All Academic Sessions</option>
+                <option value="__ALL__">All Academic Sessions</option>
                 {enrollments.map((enr) => (
                   <option key={enr.academic_session_id} value={enr.academic_session_id}>
                     {enr.session_name}
