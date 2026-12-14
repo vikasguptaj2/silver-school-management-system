@@ -3,6 +3,10 @@ import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import {
+  evaluateDemoSeedSafety,
+  isSyntheticDemoEmail,
+} from './lib/demo-seed-guard.mjs';
 
 const require = createRequire(new URL('../apps/web/package.json', import.meta.url));
 const { Pool } = require('pg');
@@ -143,13 +147,18 @@ async function ensureAuthUser({
   resetPassword,
 }) {
   const normalized = email.trim().toLowerCase();
+  if (!isSyntheticDemoEmail(normalized)) {
+    throw new Error(
+      `SAFETY BLOCK: Refusing to provision or alter non-demo user '${normalized}'. Only @silverdemo.invalid users may be touched.`
+    );
+  }
   const profRes = await client.query(
     `SELECT id FROM public.profiles WHERE lower(email) = $1 LIMIT 1`,
     [normalized]
   );
   if (profRes.rowCount > 0) {
     const existingId = profRes.rows[0].id;
-    if (resetPassword) {
+    if (resetPassword && isSyntheticDemoEmail(normalized)) {
       const { error: updErr } = await supabaseAdmin.auth.admin.updateUserById(existingId, {
         password,
         email_confirm: true,
@@ -200,26 +209,266 @@ async function ensureAuthUser({
   return { userId: authUserId, created };
 }
 
+async function runBoundedDemoCleanup({ client, school, supabaseAdmin, dryRun }) {
+  const stuRes = await client.query(
+    `SELECT id, profile_id FROM public.students WHERE school_id = $1 AND admission_number LIKE 'ADM-DEMO-%'`,
+    [school.id]
+  );
+  const admRes = await client.query(
+    `SELECT id FROM public.admissions WHERE school_id = $1 AND application_number LIKE 'APP-DEMO-%'`,
+    [school.id]
+  );
+  const teachRes = await client.query(
+    `SELECT id, profile_id FROM public.teachers WHERE school_id = $1 AND employee_code LIKE 'EMP-DEMO-%'`,
+    [school.id]
+  );
+  const grdRes = await client.query(
+    `SELECT id, profile_id FROM public.guardians WHERE school_id = $1 AND lower(email) LIKE '%@silverdemo.invalid'`,
+    [school.id]
+  );
+  const profRes = await client.query(
+    `SELECT DISTINCT p.id, lower(p.email) AS email
+     FROM public.profiles p
+     JOIN public.school_memberships sm ON sm.user_id = p.id AND sm.school_id = $1
+     WHERE lower(p.email) LIKE '%@silverdemo.invalid'`,
+    [school.id]
+  );
+
+  const demoStudentIds = stuRes.rows.map((r) => r.id);
+  const demoAdmIds = admRes.rows.map((r) => r.id);
+  const demoTeacherIds = teachRes.rows.map((r) => r.id);
+  const demoGuardianIds = grdRes.rows.map((r) => r.id);
+  const demoProfiles = profRes.rows.filter((r) => isSyntheticDemoEmail(r.email));
+  const demoUserIds = demoProfiles.map((r) => r.id);
+
+  if (dryRun) {
+    console.log('\n[DRY RUN] Bounded Demo Cleanup Preview:');
+    console.log(`  School Code         : ${school.code}`);
+    console.log(`  Demo Teachers Found : ${demoTeacherIds.length}`);
+    console.log(`  Demo Students Found : ${demoStudentIds.length}`);
+    console.log(`  Demo Admissions Found: ${demoAdmIds.length}`);
+    console.log(`  Demo Guardians Found: ${demoGuardianIds.length}`);
+    console.log(`  Demo Auth Profiles  : ${demoUserIds.length}`);
+    console.log('  Writes Performed    : 0 (dry-run)\n');
+    return;
+  }
+
+  await client.query('BEGIN');
+  if (demoAdmIds.length > 0) {
+    await client.query(
+      `DELETE FROM public.admission_document_versions
+       WHERE school_id = $1
+         AND admission_document_id IN (
+           SELECT id FROM public.admission_documents WHERE school_id = $1 AND admission_id = ANY($2::uuid[])
+         )`,
+      [school.id, demoAdmIds]
+    );
+    await client.query(
+      `DELETE FROM public.admission_documents WHERE school_id = $1 AND admission_id = ANY($2::uuid[])`,
+      [school.id, demoAdmIds]
+    );
+    await client.query(
+      `DELETE FROM public.admission_status_history WHERE school_id = $1 AND admission_id = ANY($2::uuid[])`,
+      [school.id, demoAdmIds]
+    );
+    await client.query(
+      `DELETE FROM public.admissions WHERE school_id = $1 AND id = ANY($2::uuid[])`,
+      [school.id, demoAdmIds]
+    );
+  }
+
+  if (demoStudentIds.length > 0) {
+    await client.query(
+      `DELETE FROM public.student_documents WHERE school_id = $1 AND student_id = ANY($2::uuid[])`,
+      [school.id, demoStudentIds]
+    );
+    await client.query(
+      `DELETE FROM public.receipts
+       WHERE school_id = $1
+         AND payment_id IN (SELECT id FROM public.fee_payments WHERE school_id = $1 AND student_id = ANY($2::uuid[]))`,
+      [school.id, demoStudentIds]
+    );
+    await client.query(
+      `DELETE FROM public.payment_allocations
+       WHERE school_id = $1
+         AND (
+           payment_id IN (SELECT id FROM public.fee_payments WHERE school_id = $1 AND student_id = ANY($2::uuid[]))
+           OR student_fee_id IN (SELECT id FROM public.student_fees WHERE school_id = $1 AND student_id = ANY($2::uuid[]))
+         )`,
+      [school.id, demoStudentIds]
+    );
+    await client.query(
+      `DELETE FROM public.refunds
+       WHERE school_id = $1
+         AND payment_id IN (SELECT id FROM public.fee_payments WHERE school_id = $1 AND student_id = ANY($2::uuid[]))`,
+      [school.id, demoStudentIds]
+    );
+    await client.query(
+      `DELETE FROM public.fee_payments WHERE school_id = $1 AND student_id = ANY($2::uuid[])`,
+      [school.id, demoStudentIds]
+    );
+    await client.query(
+      `DELETE FROM public.payment_attempts
+       WHERE school_id = $1
+         AND intent_id IN (SELECT id FROM public.payment_intents WHERE school_id = $1 AND student_id = ANY($2::uuid[]))`,
+      [school.id, demoStudentIds]
+    );
+    await client.query(
+      `DELETE FROM public.payment_intents WHERE school_id = $1 AND student_id = ANY($2::uuid[])`,
+      [school.id, demoStudentIds]
+    );
+    await client.query(
+      `DELETE FROM public.fee_adjustments
+       WHERE school_id = $1
+         AND student_fee_id IN (SELECT id FROM public.student_fees WHERE school_id = $1 AND student_id = ANY($2::uuid[]))`,
+      [school.id, demoStudentIds]
+    );
+    await client.query(
+      `DELETE FROM public.student_fees WHERE school_id = $1 AND student_id = ANY($2::uuid[])`,
+      [school.id, demoStudentIds]
+    );
+    await client.query(
+      `DELETE FROM public.student_marks
+       WHERE school_id = $1
+         AND enrollment_id IN (SELECT id FROM public.student_enrollments WHERE school_id = $1 AND student_id = ANY($2::uuid[]))`,
+      [school.id, demoStudentIds]
+    );
+    await client.query(
+      `DELETE FROM public.attendance
+       WHERE school_id = $1
+         AND enrollment_id IN (SELECT id FROM public.student_enrollments WHERE school_id = $1 AND student_id = ANY($2::uuid[]))`,
+      [school.id, demoStudentIds]
+    );
+    await client.query(
+      `DELETE FROM public.homework_submissions
+       WHERE school_id = $1
+         AND enrollment_id IN (SELECT id FROM public.student_enrollments WHERE school_id = $1 AND student_id = ANY($2::uuid[]))`,
+      [school.id, demoStudentIds]
+    );
+    await client.query(
+      `DELETE FROM public.certificates WHERE school_id = $1 AND student_id = ANY($2::uuid[])`,
+      [school.id, demoStudentIds]
+    );
+    await client.query(
+      `DELETE FROM public.report_cards WHERE school_id = $1 AND student_id = ANY($2::uuid[])`,
+      [school.id, demoStudentIds]
+    );
+    await client.query(
+      `DELETE FROM public.student_subjects
+       WHERE school_id = $1
+         AND enrollment_id IN (SELECT id FROM public.student_enrollments WHERE school_id = $1 AND student_id = ANY($2::uuid[]))`,
+      [school.id, demoStudentIds]
+    );
+    await client.query(
+      `DELETE FROM public.student_guardians WHERE school_id = $1 AND student_id = ANY($2::uuid[])`,
+      [school.id, demoStudentIds]
+    );
+    await client.query(
+      `UPDATE public.student_enrollments SET previous_enrollment_id = NULL WHERE school_id = $1 AND student_id = ANY($2::uuid[])`,
+      [school.id, demoStudentIds]
+    );
+    await client.query(
+      `DELETE FROM public.student_enrollments WHERE school_id = $1 AND student_id = ANY($2::uuid[])`,
+      [school.id, demoStudentIds]
+    );
+    await client.query(
+      `DELETE FROM public.students WHERE school_id = $1 AND id = ANY($2::uuid[])`,
+      [school.id, demoStudentIds]
+    );
+  }
+
+  if (demoGuardianIds.length > 0) {
+    await client.query(
+      `DELETE FROM public.student_guardians WHERE school_id = $1 AND guardian_id = ANY($2::uuid[])`,
+      [school.id, demoGuardianIds]
+    );
+    await client.query(
+      `DELETE FROM public.guardians WHERE school_id = $1 AND id = ANY($2::uuid[])`,
+      [school.id, demoGuardianIds]
+    );
+  }
+
+  if (demoTeacherIds.length > 0) {
+    await client.query(
+      `DELETE FROM public.homework WHERE school_id = $1 AND teacher_id = ANY($2::uuid[])`,
+      [school.id, demoTeacherIds]
+    );
+    await client.query(
+      `DELETE FROM public.timetable_slots WHERE school_id = $1 AND teacher_id = ANY($2::uuid[])`,
+      [school.id, demoTeacherIds]
+    );
+    await client.query(
+      `DELETE FROM public.teacher_allocations WHERE school_id = $1 AND teacher_id = ANY($2::uuid[])`,
+      [school.id, demoTeacherIds]
+    );
+    await client.query(
+      `DELETE FROM public.teachers WHERE school_id = $1 AND id = ANY($2::uuid[])`,
+      [school.id, demoTeacherIds]
+    );
+  }
+
+  if (demoUserIds.length > 0) {
+    await client.query(
+      `DELETE FROM public.login_identifiers WHERE school_id = $1 AND user_id = ANY($2::uuid[])`,
+      [school.id, demoUserIds]
+    );
+    await client.query(
+      `DELETE FROM public.user_sessions WHERE school_id = $1 AND user_id = ANY($2::uuid[])`,
+      [school.id, demoUserIds]
+    );
+    await client.query(
+      `DELETE FROM public.notifications WHERE school_id = $1 AND user_id = ANY($2::uuid[])`,
+      [school.id, demoUserIds]
+    );
+    await client.query(
+      `DELETE FROM public.school_memberships WHERE school_id = $1 AND user_id = ANY($2::uuid[])`,
+      [school.id, demoUserIds]
+    );
+    // Remove profiles only if not belonging to any other school
+    await client.query(
+      `DELETE FROM public.profiles p
+       WHERE p.id = ANY($1::uuid[])
+         AND lower(p.email) LIKE '%@silverdemo.invalid'
+         AND NOT EXISTS (SELECT 1 FROM public.school_memberships sm WHERE sm.user_id = p.id)`,
+      [demoUserIds]
+    );
+  }
+
+  await client.query('COMMIT');
+
+  let authDeletedCount = 0;
+  for (const prof of demoProfiles) {
+    const checkStillActive = await client.query(
+      `SELECT 1 FROM public.profiles WHERE id = $1 LIMIT 1`,
+      [prof.id]
+    );
+    if (checkStillActive.rowCount === 0) {
+      const { error } = await supabaseAdmin.auth.admin.deleteUser(prof.id);
+      if (!error) authDeletedCount++;
+    }
+  }
+
+  console.log('\n====================================================================');
+  console.log(`Bounded demo cleanup completed cleanly for school '${school.code}'`);
+  console.log(`  Removed Demo Students  : ${demoStudentIds.length}`);
+  console.log(`  Removed Demo Teachers  : ${demoTeacherIds.length}`);
+  console.log(`  Removed Demo Admissions: ${demoAdmIds.length}`);
+  console.log(`  Removed Demo Guardians : ${demoGuardianIds.length}`);
+  console.log(`  Removed Auth Accounts  : ${authDeletedCount} (@silverdemo.invalid only)`);
+  console.log('====================================================================\n');
+}
+
 async function main() {
   await loadLocalEnvIfUnset();
   const cli = parseCliArgs();
 
+  const safety = evaluateDemoSeedSafety({ cli, env: process.env });
+  const resetDemoPasswords = safety.resetDemoPasswords;
+  const demoPassword = safety.suppliedPassword;
+
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const supabaseSecretKey = process.env.SUPABASE_SECRET_KEY;
   const databaseUrl = process.env.DATABASE_URL;
-  if (!supabaseUrl || !supabaseSecretKey || !databaseUrl) {
-    throw new Error('Missing NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SECRET_KEY, or DATABASE_URL in environment.');
-  }
-
-  const resetDemoPasswords = cli['reset-demo-passwords'] === 'true';
-  const demoPassword = (
-    cli.password ||
-    process.env.DEMO_USER_PASSWORD ||
-    `Demo#${crypto.randomBytes(6).toString('hex')}9`
-  ).trim();
-  if (demoPassword.length < 8) {
-    throw new Error('Demo password must be at least 8 characters.');
-  }
 
   const pool = new Pool({
     connectionString: databaseUrl,
@@ -229,33 +478,53 @@ async function main() {
     auth: { autoRefreshToken: false, persistSession: false },
   });
 
-  const existingAuthByEmail = new Map();
-  let page = 1;
-  while (true) {
-    const { data, error } = await supabaseAdmin.auth.admin.listUsers({ page, perPage: 500 });
-    if (error) throw new Error(`Unable to list Supabase Auth users: ${error.message}`);
-    const batch = data?.users || [];
-    for (const u of batch) {
-      if (u.email) existingAuthByEmail.set(u.email.toLowerCase(), u);
-    }
-    if (batch.length < 500) break;
-    page += 1;
-  }
-
   const client = await pool.connect();
   const credentialsSummary = [];
 
   try {
-    const requestedCode = (cli['school-code'] || process.env.SCHOOL_CODE || '').trim().toUpperCase();
     const schoolRes = await client.query(
-      requestedCode
-        ? `SELECT id, code, name FROM public.schools WHERE upper(code) = $1 LIMIT 1`
-        : `SELECT id, code, name FROM public.schools WHERE status = 'active' ORDER BY created_at ASC LIMIT 1`,
-      requestedCode ? [requestedCode] : []
+      `SELECT id, code, name FROM public.schools WHERE upper(code) = $1 LIMIT 1`,
+      [safety.schoolCode]
     );
     const school = schoolRes.rows[0];
     if (!school) {
-      throw new Error('No active school found. Run canonical migrations and scripts/provision-admin.mjs first.');
+      throw new Error(
+        `Target school '${safety.schoolCode}' was not found. Provision the target school explicitly before seeding.`
+      );
+    }
+
+    if (safety.cleanupDemo) {
+      await runBoundedDemoCleanup({
+        client,
+        school,
+        supabaseAdmin,
+        dryRun: safety.dryRun,
+      });
+      return;
+    }
+
+    if (safety.dryRun) {
+      const counts = await client.query(
+        `SELECT
+           (SELECT count(*)::int FROM public.academic_sessions WHERE school_id = $1) AS sessions_count,
+           (SELECT count(*)::int FROM public.teachers WHERE school_id = $1 AND employee_code LIKE 'EMP-DEMO-%') AS demo_teachers,
+           (SELECT count(*)::int FROM public.students WHERE school_id = $1 AND admission_number LIKE 'ADM-DEMO-%') AS demo_students,
+           (SELECT count(*)::int FROM public.admissions WHERE school_id = $1 AND application_number LIKE 'APP-DEMO-%') AS demo_admissions,
+           (SELECT count(*)::int FROM public.guardians WHERE school_id = $1 AND lower(email) LIKE '%@silverdemo.invalid') AS demo_guardians`,
+        [school.id]
+      );
+      const c = counts.rows[0] || {};
+      console.log('\n====================================================================');
+      console.log(`[DRY RUN] Target verified cleanly — NO database or Auth writes performed`);
+      console.log(`  Project Target       : ${safety.projectRef}`);
+      console.log(`  School               : ${school.code} (${school.name})`);
+      console.log(`  Existing Sessions    : ${c.sessions_count ?? 0}`);
+      console.log(`  Existing Demo Teachers: ${c.demo_teachers ?? 0} (target: 12 EMP-DEMO-01..12)`);
+      console.log(`  Existing Demo Students: ${c.demo_students ?? 0} (target: 120 ADM-DEMO-001..120)`);
+      console.log(`  Existing Demo Admissions: ${c.demo_admissions ?? 0} (target: 8 APP-DEMO-2026-001..008)`);
+      console.log(`  Existing Demo Guardians: ${c.demo_guardians ?? 0} (target: 100 @silverdemo.invalid)`);
+      console.log('====================================================================\n');
+      return;
     }
 
     const adminMem = await client.query(
@@ -269,7 +538,20 @@ async function main() {
     );
     const adminUserId = adminMem.rows[0]?.user_id;
     if (!adminUserId) {
-      throw new Error('No school owner/admin membership found. Run scripts/provision-admin.mjs first.');
+      throw new Error(`No school owner/admin membership found for '${school.code}'. Run scripts/provision-admin.mjs first.`);
+    }
+
+    const existingAuthByEmail = new Map();
+    let page = 1;
+    while (true) {
+      const { data, error } = await supabaseAdmin.auth.admin.listUsers({ page, perPage: 500 });
+      if (error) throw new Error(`Unable to list Supabase Auth users: ${error.message}`);
+      const batch = data?.users || [];
+      for (const u of batch) {
+        if (u.email) existingAuthByEmail.set(u.email.toLowerCase(), u);
+      }
+      if (batch.length < 500) break;
+      page += 1;
     }
 
     await client.query('BEGIN');
@@ -1577,8 +1859,8 @@ async function main() {
     console.log('  • Exams & Reports   : 2025-26 Annual (published), 2026-27 Half-Yearly (published), Unit Test 2 (draft)');
     console.log('  • Finance           : Class 1-12 fee structures, paid cash receipts & pending dues');
     console.log('  • Website           : 5 circulars & 3 campus gallery albums');
-    console.log('\nIsolated Demo Credentials (shared temporary demo password printed once):');
-    console.log(`  Temporary Demo Password: ${demoPassword}`);
+    console.log('\nIsolated Demo Credentials (secret omitted — uses caller-supplied DEMO_USER_PASSWORD / --password):');
+    console.log('  Temporary Demo Password : [REDACTED FROM LOGS]');
     for (const row of credentialsSummary) {
       console.log(`  - ${row.portal.padEnd(28)} : ${row.loginId}  (${row.notes})`);
     }

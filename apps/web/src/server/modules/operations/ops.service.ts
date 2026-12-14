@@ -12,15 +12,18 @@ import {
 } from '../../auth/guards';
 import { dbQuery, withRlsTransaction, withTransaction, writeAuditLog } from '../../db/pool';
 import { DomainError } from '../../observability/http';
+import { getSchoolLocalDateIso } from '../../utils/school-date';
 import { extractSessionStartYear, resolveSessionYearCode } from '../academics/session-year';
 import {
   provisionAuthProfileIfNeeded,
   provisionEnrolledStudentAccount,
 } from '../admissions/admissions.service';
-import { cleanupExpiredDraftsAndOrphanMedia } from '../media/media.service';
+import { assertAttachableMediaAsset, cleanupExpiredDraftsAndOrphanMedia } from '../media/media.service';
 
 class PermanentOutboxError extends Error { }
 type TxClient = Parameters<Parameters<typeof withTransaction>[0]>[0];
+
+export { getSchoolLocalDateIso };
 
 // -----------------------------------------------------------------------------
 // CSV Formula-Injection Protection (SEC-12)
@@ -616,6 +619,107 @@ export async function createTimetableSlot(params: {
   requirePermission(params.actor, 'academics.manage');
 
   return withTransaction(async (client) => {
+    const secRes = await client.query<{
+      session_status: string;
+      school_id: string;
+    }>(
+      `SELECT sess.status AS session_status, sec.school_id
+       FROM public.sections sec
+       JOIN public.class_offerings co ON co.id = sec.class_offering_id AND co.school_id = sec.school_id
+       JOIN public.academic_sessions sess ON sess.id = co.academic_session_id AND sess.school_id = co.school_id
+       WHERE sec.id = $1 AND co.academic_session_id = $2 AND sec.school_id = $3
+       LIMIT 1`,
+      [params.sectionId, params.academicSessionId, params.actor.schoolId]
+    );
+    const secRow = secRes.rows[0];
+    if (!secRow) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: 'Section does not belong to the selected academic session.',
+        httpStatus: 400,
+      });
+    }
+    if (secRow.session_status === 'archived') {
+      throw new DomainError({
+        code: ERROR_CODES.SESSION_LOCKED,
+        message: 'Timetable cannot be modified in an archived academic session.',
+        httpStatus: 409,
+      });
+    }
+
+    const periodCheck = await client.query<{ id: string }>(
+      `SELECT id FROM public.school_periods WHERE id = $1 AND school_id = $2 LIMIT 1`,
+      [params.periodId, params.actor.schoolId]
+    );
+    if ((periodCheck.rowCount ?? 0) === 0) {
+      throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'School period not found.', httpStatus: 404 });
+    }
+
+    if (params.subjectId) {
+      const subCheck = await client.query<{ id: string }>(
+        `SELECT id FROM public.subjects WHERE id = $1 AND school_id = $2 AND status = 'active' LIMIT 1`,
+        [params.subjectId, params.actor.schoolId]
+      );
+      if ((subCheck.rowCount ?? 0) === 0) {
+        throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Subject not found.', httpStatus: 404 });
+      }
+    }
+
+    if (params.teacherId) {
+      const tCheck = await client.query<{ id: string }>(
+        `SELECT id FROM public.teachers WHERE id = $1 AND school_id = $2 AND status = 'active' LIMIT 1`,
+        [params.teacherId, params.actor.schoolId]
+      );
+      if ((tCheck.rowCount ?? 0) === 0) {
+        throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Teacher not found or inactive.', httpStatus: 404 });
+      }
+    }
+
+    const secConflict = await client.query<{ id: string }>(
+      `SELECT id FROM public.timetable_slots
+       WHERE school_id = $1
+         AND academic_session_id = $2
+         AND section_id = $3
+         AND day_of_week = $4
+         AND period_id = $5
+         AND status = 'active'
+       LIMIT 1`,
+      [params.actor.schoolId, params.academicSessionId, params.sectionId, params.dayOfWeek, params.periodId]
+    );
+    if ((secConflict.rowCount ?? 0) > 0) {
+      throw new DomainError({
+        code: ERROR_CODES.VERSION_CONFLICT,
+        message: 'Section already has a class scheduled for this day and period.',
+        httpStatus: 409,
+      });
+    }
+
+    if (params.teacherId) {
+      const teachConflict = await client.query<{ class_name: string; section_name: string }>(
+        `SELECT c.name AS class_name, sec.name AS section_name
+         FROM public.timetable_slots ts
+         JOIN public.sections sec ON sec.id = ts.section_id
+         JOIN public.class_offerings co ON co.id = sec.class_offering_id
+         JOIN public.classes c ON c.id = co.class_id
+         WHERE ts.school_id = $1
+           AND ts.academic_session_id = $2
+           AND ts.teacher_id = $3
+           AND ts.day_of_week = $4
+           AND ts.period_id = $5
+           AND ts.status = 'active'
+         LIMIT 1`,
+        [params.actor.schoolId, params.academicSessionId, params.teacherId, params.dayOfWeek, params.periodId]
+      );
+      if ((teachConflict.rowCount ?? 0) > 0) {
+        const cRow = teachConflict.rows[0]!;
+        throw new DomainError({
+          code: ERROR_CODES.VERSION_CONFLICT,
+          message: `Teacher is already scheduled in ${cRow.class_name} (${cRow.section_name}) during this period.`,
+          httpStatus: 409,
+        });
+      }
+    }
+
     const res = await client.query(
       `INSERT INTO public.timetable_slots (
          school_id, academic_session_id, section_id, period_id, day_of_week, subject_id, teacher_id, room_label
@@ -819,24 +923,34 @@ export async function createHomework(params: {
     throw new DomainError({ code: ERROR_CODES.VALIDATION_FAILED, message: 'No assigned teacher found for this section.', httpStatus: 400 });
   }
 
-  const res = await dbQuery(
-    `INSERT INTO public.homework (
-       school_id, academic_session_id, section_id, subject_id, teacher_id, title, instructions, due_date, attachment_asset_id, status
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::date, $9, $10)
-     RETURNING *`,
-    [
-      params.actor.schoolId,
-      params.academicSessionId,
-      params.sectionId,
-      params.subjectId,
-      teacherId,
-      params.title,
-      params.instructions,
-      params.dueDate,
-      params.attachmentAssetId ?? null,
-      params.status ?? 'published',
-    ]
-  );
+  const res = await withTransaction(async (client) => {
+    if (params.attachmentAssetId) {
+      await assertAttachableMediaAsset(client, {
+        schoolId: params.actor.schoolId,
+        assetId: params.attachmentAssetId,
+        allowedPurposes: ['homework_attachment'],
+      });
+    }
+
+    return client.query(
+      `INSERT INTO public.homework (
+         school_id, academic_session_id, section_id, subject_id, teacher_id, title, instructions, due_date, attachment_asset_id, status
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::date, $9, $10)
+       RETURNING *`,
+      [
+        params.actor.schoolId,
+        params.academicSessionId,
+        params.sectionId,
+        params.subjectId,
+        teacherId,
+        params.title,
+        params.instructions,
+        params.dueDate,
+        params.attachmentAssetId ?? null,
+        params.status ?? 'published',
+      ]
+    );
+  });
   return res.rows[0];
 }
 
@@ -1120,20 +1234,46 @@ export async function getAdminDashboardMetrics(actor: AuthenticatedActor, academ
   }
 
   if (canReadFinance) {
-    const payActs = await dbQuery<{ id: string; receipt_number: string; amount_paise: string; method: string; created_at: Date }>(
-      `SELECT id, receipt_number, amount_paise::text, method, created_at
-       FROM public.fee_payments
-       WHERE school_id = $1 AND status = 'posted'
-       ORDER BY created_at DESC LIMIT 3`,
-      [actor.schoolId]
+    const payActs = await dbQuery<{
+      id: string;
+      receipt_number: string | null;
+      allocated_paise: string;
+      method: string;
+      posted_at: Date;
+    }>(
+      `SELECT fp.id,
+              MAX(r.receipt_number) AS receipt_number,
+              COALESCE(SUM(pa.amount_paise), 0)::text AS allocated_paise,
+              fp.method,
+              fp.posted_at
+       FROM public.fee_payments fp
+       JOIN public.payment_allocations pa
+         ON pa.payment_id = fp.id
+        AND pa.school_id = fp.school_id
+       JOIN public.student_fees sf
+         ON sf.id = pa.student_fee_id
+        AND sf.school_id = pa.school_id
+       LEFT JOIN public.receipts r
+         ON r.payment_id = fp.id
+        AND r.school_id = fp.school_id
+       WHERE fp.school_id = $1
+         AND fp.status = 'posted'
+         AND sf.academic_session_id = $2
+       GROUP BY fp.id, fp.method, fp.posted_at
+       ORDER BY fp.posted_at DESC, fp.id DESC
+       LIMIT 3`,
+      [actor.schoolId, sess.id]
     );
     for (const row of payActs.rows) {
+      const receiptTitle = row.receipt_number
+        ? `Receipt ${row.receipt_number}`
+        : `Payment ${row.id.slice(0, 8)}`;
       recentActivities.push({
         id: `pay-${row.id}`,
         category: 'Fees',
-        title: `Receipt ${row.receipt_number}`,
-        detail: `₹${(Number(row.amount_paise) / 100).toLocaleString('en-IN')} (${row.method.toUpperCase()})`,
-        timestamp: row.created_at,
+        title: receiptTitle,
+        detail: `₹${(Number(row.allocated_paise) / 100).toLocaleString('en-IN')} (${row.method.toUpperCase()} · ${sess.name})`,
+        timestamp: row.posted_at,
         href: '/admin/fees',
       });
     }
@@ -1606,10 +1746,12 @@ export async function submitStudentHomework(params: {
       academic_session_id: string;
       section_id: string;
       status: string;
+      session_status: string;
     }>(
-      `SELECT id, academic_session_id, section_id, status
-       FROM public.homework
-       WHERE id = $1 AND school_id = $2
+      `SELECT hw.id, hw.academic_session_id, hw.section_id, hw.status, sess.status AS session_status
+       FROM public.homework hw
+       JOIN public.academic_sessions sess ON sess.id = hw.academic_session_id
+       WHERE hw.id = $1 AND hw.school_id = $2
        LIMIT 1`,
       [params.homeworkId, params.actor.schoolId]
     );
@@ -1619,6 +1761,21 @@ export async function submitStudentHomework(params: {
         code: ERROR_CODES.RESOURCE_NOT_FOUND,
         message: 'Published homework assignment not found.',
         httpStatus: 404,
+      });
+    }
+    if (hw.session_status === 'archived' || hw.session_status === 'draft') {
+      throw new DomainError({
+        code: ERROR_CODES.SESSION_LOCKED,
+        message: 'Homework submissions are closed for draft or archived academic sessions.',
+        httpStatus: 409,
+      });
+    }
+
+    if (params.attachmentAssetId) {
+      await assertAttachableMediaAsset(client, {
+        schoolId: params.actor.schoolId,
+        assetId: params.attachmentAssetId,
+        allowedPurposes: ['homework_submission'],
       });
     }
 

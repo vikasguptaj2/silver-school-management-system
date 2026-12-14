@@ -515,11 +515,27 @@ export async function destroyCloudinaryAsset(
   publicId: string,
   resourceType: 'image' | 'raw' | 'video',
   deliveryMode: 'public' | 'authenticated'
-): Promise<void> {
+): Promise<{ outcome: 'deleted' | 'not_found'; rawResult: string }> {
   ensureConfigured();
-  await cloudinary.uploader.destroy(publicId, {
+  const response = (await cloudinary.uploader.destroy(publicId, {
     resource_type: resourceType,
     type: deliveryMode === 'authenticated' ? 'authenticated' : 'upload',
     invalidate: true,
+  })) as { result?: string; error?: { message?: string } } | undefined;
+
+  const rawResult = String(response?.result ?? '').trim().toLowerCase();
+  if (rawResult === 'ok') {
+    return { outcome: 'deleted', rawResult };
+  }
+  if (rawResult === 'not found' || rawResult === 'not_found') {
+    return { outcome: 'not_found', rawResult };
+  }
+
+  const detail = response?.error?.message || response?.result || 'Unexpected Cloudinary delete response';
+  throw new DomainError({
+    code: ERROR_CODES.PROVIDER_UNAVAILABLE,
+    message: `Cloudinary asset deletion failed: ${detail}`,
+    httpStatus: 502,
+    retryable: true,
   });
 }

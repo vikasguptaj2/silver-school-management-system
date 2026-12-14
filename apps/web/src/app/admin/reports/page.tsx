@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState, useCallback, useMemo } from 'react';
+import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { PortalLayout } from '../../../components/layouts/PortalLayout';
 import { Card, CardHeader, CardTitle } from '../../../components/ui/Card';
 import { Button } from '../../../components/ui/Button';
@@ -8,7 +8,7 @@ import { Badge } from '../../../components/ui/Badge';
 import { useAuth } from '../../../hooks/useAuth';
 import { useAcademicSession } from '../../../hooks/useAcademicSession';
 import { api } from '../../../lib/api';
-import { FileSpreadsheet, Download, Layers, AlertCircle } from 'lucide-react';
+import { FileSpreadsheet, Download, Layers, AlertCircle, Printer, ChevronLeft, ChevronRight } from 'lucide-react';
 
 interface ReportCatalogItem {
   key: string;
@@ -61,6 +61,18 @@ const REPORT_CATALOG: ReportCatalogItem[] = [
     permission: 'finance.read',
   },
   {
+    key: 'admissions',
+    label: 'Admissions & Conversions',
+    description: 'Application intake, review status & enrolled admission numbers',
+    permission: 'admissions.manage',
+  },
+  {
+    key: 'promotions',
+    label: 'Promotion & Lifecycle Decisions',
+    description: 'Annual cohort promotions, retentions, graduations & transfers',
+    permission: 'promotions.manage',
+  },
+  {
     key: 'reconciliation',
     label: 'UPI Reconciliation Exceptions',
     description: 'Gateway mismatch / pending payment exception queue',
@@ -96,14 +108,27 @@ export default function AdminReportsPage() {
   });
   const [selectedSessionOverride, setSelectedSessionOverride] = useState<string | null>(null);
   const selectedSessionId = selectedSessionOverride === null ? headerSessionId : selectedSessionOverride;
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(100);
   const [reportData, setReportData] = useState<{
     title: string;
+    generatedAt?: string;
     schoolDate: string;
     columns: { key: string; label: string }[];
     rows: Record<string, unknown>[];
+    pagination?: {
+      page: number;
+      pageSize: number;
+      totalCount: number;
+      totalPages: number;
+      returnedCount: number;
+      truncated: boolean;
+      exportCap?: number;
+    };
   } | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const requestGenRef = useRef(0);
 
   const activeReport = useMemo(() => {
     if (selectedReport && allowedReports.some((r) => r.key === selectedReport)) {
@@ -125,26 +150,39 @@ export default function AdminReportsPage() {
     return () => controller.abort();
   }, []);
 
-  const loadPreview = useCallback(async () => {
+  const loadPreview = useCallback(async (signal?: AbortSignal) => {
     if (!activeReport) return;
+    const reqGen = ++requestGenRef.current;
     setIsLoading(true);
     setErrorMsg(null);
     try {
-      const res = await api.reports.fetch(activeReport, selectedSessionId || undefined);
+      const res = await api.reports.fetch(
+        activeReport,
+        { academicSessionId: selectedSessionId || undefined, page, pageSize },
+        signal
+      );
+      if (signal?.aborted || reqGen !== requestGenRef.current) return;
       setReportData(res.data || null);
     } catch (err: unknown) {
+      if (signal?.aborted || reqGen !== requestGenRef.current) return;
       setReportData(null);
       setErrorMsg(err instanceof Error ? err.message : 'Unable to generate report.');
     } finally {
-      setIsLoading(false);
+      if (!signal?.aborted && reqGen === requestGenRef.current) {
+        setIsLoading(false);
+      }
     }
-  }, [activeReport, selectedSessionId]);
+  }, [activeReport, selectedSessionId, page, pageSize]);
 
   useEffect(() => {
+    const controller = new AbortController();
     const timer = setTimeout(() => {
-      void loadPreview();
+      void loadPreview(controller.signal);
     }, 0);
-    return () => clearTimeout(timer);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
   }, [loadPreview]);
 
   return (
@@ -155,7 +193,7 @@ export default function AdminReportsPage() {
     >
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
         {/* Report Selector Sidebar */}
-        <Card className="p-4 border-slate-200 space-y-2 lg:col-span-1 h-fit">
+        <Card className="p-4 border-slate-200 space-y-2 lg:col-span-1 h-fit print:hidden">
           <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 px-1">
             Available Reports
           </h3>
@@ -169,7 +207,10 @@ export default function AdminReportsPage() {
                   <button
                     key={item.key}
                     type="button"
-                    onClick={() => setSelectedReport(item.key)}
+                    onClick={() => {
+                      setSelectedReport(item.key);
+                      setPage(1);
+                    }}
                     className={`w-full text-left p-3 rounded-xl border text-xs transition-all cursor-pointer ${
                       active
                         ? 'bg-indigo-50 border-indigo-300 text-indigo-900'
@@ -187,34 +228,66 @@ export default function AdminReportsPage() {
 
         {/* Report Data Preview & Export */}
         <div className="lg:col-span-3 space-y-4">
-          <Card className="p-4 border-slate-200 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2 text-xs">
-              <Layers className="w-4 h-4 text-indigo-600" />
-              <span className="font-bold text-slate-700">Academic Session:</span>
+          <Card className="p-4 border-slate-200 flex flex-wrap items-center justify-between gap-3 print:hidden">
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <div className="flex items-center gap-2">
+                <Layers className="w-4 h-4 text-indigo-600" />
+                <span className="font-bold text-slate-700">Academic Session:</span>
+                <select
+                  aria-label="Academic Session Filter"
+                  value={selectedSessionId}
+                  onChange={(e) => {
+                    setSelectedSessionOverride(e.target.value);
+                    setPage(1);
+                  }}
+                  className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-slate-50 text-slate-900"
+                >
+                  <option value="">All Academic Sessions</option>
+                  {sessions.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
               <select
-                value={selectedSessionId}
-                onChange={(e) => setSelectedSessionOverride(e.target.value)}
-                className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-slate-50 text-slate-900"
+                aria-label="Rows Per Page"
+                value={pageSize}
+                onChange={(e) => {
+                  setPageSize(Number(e.target.value));
+                  setPage(1);
+                }}
+                className="text-xs font-bold border border-slate-200 rounded-xl px-2.5 py-1.5 bg-slate-50 text-slate-900"
               >
-                <option value="">All Academic Sessions</option>
-                {sessions.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
+                <option value={50}>50 / page</option>
+                <option value={100}>100 / page</option>
+                <option value={250}>250 / page</option>
               </select>
             </div>
 
-            {activeReport && (
-              <a
-                href={api.reports.getCsvUrl(activeReport, selectedSessionId || undefined)}
-                download
-              >
-                <Button size="sm" className="gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer">
-                  <Download className="w-3.5 h-3.5" /> Export Formula-Safe CSV
+            <div className="flex items-center gap-2">
+              {reportData && reportData.rows.length > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => window.print()}
+                  className="gap-1.5 text-xs font-bold cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" /> Print View
                 </Button>
-              </a>
-            )}
+              )}
+              {activeReport && (
+                <a
+                  href={api.reports.getCsvUrl(activeReport, selectedSessionId || undefined)}
+                  download
+                >
+                  <Button size="sm" className="gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer">
+                    <Download className="w-3.5 h-3.5" /> Export Complete CSV
+                  </Button>
+                </a>
+              )}
+            </div>
           </Card>
 
           {errorMsg && (
@@ -224,14 +297,33 @@ export default function AdminReportsPage() {
             </div>
           )}
 
+          {reportData?.pagination && reportData.pagination.totalCount > (reportData.pagination.exportCap ?? 50000) && (
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-center gap-2 print:hidden">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>
+                Dataset has {reportData.pagination.totalCount} total records; CSV export includes up to{' '}
+                {reportData.pagination.exportCap ?? 50000} rows. Filter by Academic Session for smaller exports.
+              </span>
+            </div>
+          )}
+
           <Card className="p-0 overflow-hidden border-slate-200">
             <CardHeader className="px-6 py-4 border-b border-slate-100 flex flex-row items-center justify-between">
-              <CardTitle className="text-sm font-bold text-slate-800 flex items-center gap-2">
-                <FileSpreadsheet className="w-4 h-4 text-indigo-600" />
-                {reportData?.title || 'Report Preview'}
-              </CardTitle>
+              <div>
+                <CardTitle className="text-sm font-bold text-slate-800 flex items-center gap-2">
+                  <FileSpreadsheet className="w-4 h-4 text-indigo-600" />
+                  {reportData?.title || 'Report Preview'}
+                </CardTitle>
+                {reportData?.schoolDate && (
+                  <p className="text-[11px] text-slate-400 mt-0.5">School Date: {reportData.schoolDate}</p>
+                )}
+              </div>
               <Badge variant="info">
-                {reportData ? `${reportData.rows.length} rows` : '0 rows'}
+                {reportData?.pagination
+                  ? `Showing ${reportData.rows.length} of ${reportData.pagination.totalCount} total`
+                  : reportData
+                    ? `${reportData.rows.length} rows`
+                    : '0 rows'}
               </Badge>
             </CardHeader>
 
@@ -254,7 +346,7 @@ export default function AdminReportsPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {reportData.rows.slice(0, 200).map((row, idx) => (
+                    {reportData.rows.map((row, idx) => (
                       <tr key={idx} className="hover:bg-slate-50/70">
                         {reportData.columns.map((col) => (
                           <td key={col.key} className="px-4 py-2.5 text-slate-700 whitespace-nowrap">
@@ -265,9 +357,33 @@ export default function AdminReportsPage() {
                     ))}
                   </tbody>
                 </table>
-                {reportData.rows.length > 200 && (
-                  <div className="px-4 py-3 bg-slate-50 border-t border-slate-200 text-[11px] text-slate-500">
-                    Showing first 200 rows in browser preview. Export CSV above to download all {reportData.rows.length} records.
+                {reportData.pagination && reportData.pagination.totalPages > 1 && (
+                  <div className="px-4 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600 print:hidden">
+                    <span>
+                      Page {reportData.pagination.page} of {reportData.pagination.totalPages} ({reportData.pagination.totalCount} total records)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={reportData.pagination.page <= 1}
+                        onClick={() => setPage((p) => Math.max(1, p - 1))}
+                        className="gap-1 text-xs cursor-pointer"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" /> Prev
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={reportData.pagination.page >= reportData.pagination.totalPages}
+                        onClick={() => setPage((p) => p + 1)}
+                        className="gap-1 text-xs cursor-pointer"
+                      >
+                        Next <ChevronRight className="w-3.5 h-3.5" />
+                      </Button>
+                    </div>
                   </div>
                 )}
               </div>

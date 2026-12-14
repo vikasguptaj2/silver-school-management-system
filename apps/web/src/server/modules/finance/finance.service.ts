@@ -31,6 +31,7 @@ import {
   verifyRazorpayWebhookSignature,
 } from '../../integrations/razorpay';
 import { DomainError } from '../../observability/http';
+import { getSchoolLocalDateIso } from '../../utils/school-date';
 import { resolveSessionYearCode } from '../academics/session-year';
 
 export interface AllocationInput {
@@ -238,12 +239,13 @@ async function lockAndPostAllocationsTx(
   const paymentStatus = conflictDetected ? 'suspense_review' : 'posted';
   const unallocatedPaise = conflictDetected ? params.totalPaymentPaise : 0;
 
+  const effectiveCollectionDate = params.collectionDate || getSchoolLocalDateIso();
   const payRes = await client.query<{ id: string; posted_at: Date }>(
     `INSERT INTO public.fee_payments (
        school_id, student_id, payer_profile_id, intent_id, method, environment,
        amount_paise, unallocated_paise, status, provider_payment_id, provider_order_id,
        collected_by, collection_date, idempotency_key, remarks
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, COALESCE($13::date, CURRENT_DATE), $14, $15)
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::date, $14, $15)
      RETURNING id, posted_at`,
     [
       params.schoolId,
@@ -258,7 +260,7 @@ async function lockAndPostAllocationsTx(
       params.providerPaymentId ?? null,
       params.providerOrderId ?? null,
       params.collectedBy,
-      params.collectionDate ?? null,
+      effectiveCollectionDate,
       params.idempotencyKey,
       params.remarks ?? null,
     ]
@@ -375,13 +377,15 @@ export async function collectCashPayment(params: {
   requirePermission(params.actor, 'finance.manage');
   const totalPaise = params.allocations.reduce((sum, a) => sum + a.amountPaise, 0);
 
+  const effectiveCollectionDate = params.collectionDate || getSchoolLocalDateIso();
+
   return withTransaction(
     async (client) => {
       const closedCheck = await client.query<{ id: string }>(
         `SELECT id FROM public.cash_closings
-         WHERE school_id = $1 AND closing_date = COALESCE($2::date, CURRENT_DATE)
+         WHERE school_id = $1 AND closing_date = $2::date
          LIMIT 1`,
-        [params.actor.schoolId, params.collectionDate ?? null]
+        [params.actor.schoolId, effectiveCollectionDate]
       );
       if ((closedCheck.rowCount ?? 0) > 0) {
         throw new DomainError({
@@ -396,7 +400,7 @@ export async function collectCashPayment(params: {
         actorId: params.actor.userId,
         scope: 'payment.cash',
         key: params.idempotencyKey,
-        payload: { studentId: params.studentId, allocations: params.allocations, collectionDate: params.collectionDate },
+        payload: { studentId: params.studentId, allocations: params.allocations, collectionDate: effectiveCollectionDate },
       });
       if (!claim.claimed && claim.replayResponse) {
         return claim.replayResponse.body;
@@ -411,7 +415,7 @@ export async function collectCashPayment(params: {
         environment: 'test',
         totalPaymentPaise: totalPaise,
         allocations: params.allocations,
-        collectionDate: params.collectionDate,
+        collectionDate: effectiveCollectionDate,
         idempotencyKey: `cash:${params.idempotencyKey}`,
         remarks: params.remarks,
         requestId: params.requestId,
@@ -859,8 +863,20 @@ export async function refundOrReversePayment(params: {
     if (!payment || payment.status === 'refunded' || payment.status === 'reversed') {
       throw new DomainError({ code: ERROR_CODES.VERSION_CONFLICT, message: 'Payment cannot be refunded/reversed again.', httpStatus: 409 });
     }
-    if (params.amountPaise > Number(payment.amount_paise)) {
-      throw new DomainError({ code: ERROR_CODES.VALIDATION_FAILED, message: 'Refund exceeds payment amount.', httpStatus: 422 });
+    const priorRefRes = await client.query<{ refunded_paise: string }>(
+      `SELECT COALESCE(SUM(amount_paise), 0)::text AS refunded_paise
+       FROM public.refunds
+       WHERE school_id = $1 AND payment_id = $2 AND status IN ('pending', 'confirmed')`,
+      [params.actor.schoolId, payment.id]
+    );
+    const alreadyRefundedPaise = Number(priorRefRes.rows[0]?.refunded_paise ?? 0);
+    const remainingRefundablePaise = Number(payment.amount_paise) - alreadyRefundedPaise;
+    if (params.amountPaise > remainingRefundablePaise) {
+      throw new DomainError({
+        code: ERROR_CODES.VALIDATION_FAILED,
+        message: 'Refund exceeds remaining refundable balance on this payment.',
+        httpStatus: 422,
+      });
     }
 
     const refRes = await client.query<{ id: string }>(
@@ -875,6 +891,7 @@ export async function refundOrReversePayment(params: {
       method: payment.method,
       providerPaymentId: payment.provider_payment_id,
       fullPaymentPaise: Number(payment.amount_paise),
+      alreadyRefundedPaise,
     };
   });
 
@@ -891,8 +908,9 @@ export async function refundOrReversePayment(params: {
   }
 
   return withTransaction(async (client) => {
+    const totalRefundedAfter = (prep.alreadyRefundedPaise ?? 0) + params.amountPaise;
     const newPayStatus =
-      params.amountPaise >= prep.fullPaymentPaise
+      totalRefundedAfter >= prep.fullPaymentPaise
         ? prep.method === 'cash'
           ? 'reversed'
           : 'refunded'
@@ -926,7 +944,11 @@ export async function refundOrReversePayment(params: {
       await client.query(
         `UPDATE public.student_fees
          SET paid_paise = GREATEST(0, paid_paise - $2),
-             status = CASE WHEN GREATEST(0, paid_paise - $2) = 0 THEN 'due' ELSE 'partial' END,
+             status = CASE
+               WHEN GREATEST(0, paid_paise - $2) >= GREATEST(0, amount_paise - discount_paise) THEN 'paid'
+               WHEN GREATEST(0, paid_paise - $2) = 0 THEN 'due'
+               ELSE 'partial'
+             END,
              version = version + 1,
              updated_at = now()
          WHERE id = $1`,
@@ -1685,7 +1707,7 @@ export async function applyStudentFeeAdjustment(params: {
 // -----------------------------------------------------------------------------
 export async function listCashClosings(actor: AuthenticatedActor, closingDate?: string) {
   requirePermission(actor, 'finance.read');
-  const targetDate = closingDate || new Date().toISOString().slice(0, 10);
+  const targetDate = closingDate || getSchoolLocalDateIso();
 
   const [closingsRes, liveRes] = await Promise.all([
     dbQuery(
@@ -1699,8 +1721,8 @@ export async function listCashClosings(actor: AuthenticatedActor, closingDate?: 
     ),
     dbQuery<{ cash_collected_paise: string; cash_refunded_paise: string }>(
       `SELECT
-         COALESCE((SELECT SUM(amount_paise) FROM public.fee_payments WHERE school_id = $1 AND method = 'cash' AND status IN ('posted', 'partially_refunded', 'refunded') AND collection_date = $2::date), 0)::text AS cash_collected_paise,
-         COALESCE((SELECT SUM(amount_paise) FROM public.refunds WHERE school_id = $1 AND method = 'cash' AND status = 'confirmed' AND confirmed_at::date = $2::date), 0)::text AS cash_refunded_paise`,
+         COALESCE((SELECT SUM(amount_paise) FROM public.fee_payments WHERE school_id = $1 AND method = 'cash' AND status IN ('posted', 'partially_refunded', 'refunded', 'reversed') AND collection_date = $2::date), 0)::text AS cash_collected_paise,
+         COALESCE((SELECT SUM(amount_paise) FROM public.refunds WHERE school_id = $1 AND method = 'cash' AND status = 'confirmed' AND (confirmed_at AT TIME ZONE 'Asia/Kolkata')::date = $2::date), 0)::text AS cash_refunded_paise`,
       [actor.schoolId, targetDate]
     ),
   ]);
@@ -1741,8 +1763,8 @@ export async function recordCashClosing(params: {
 
     const agg = await client.query<{ cash_collected_paise: string; cash_refunded_paise: string }>(
       `SELECT
-         COALESCE((SELECT SUM(amount_paise) FROM public.fee_payments WHERE school_id = $1 AND method = 'cash' AND status IN ('posted', 'partially_refunded', 'refunded') AND collection_date = $2::date), 0)::text AS cash_collected_paise,
-         COALESCE((SELECT SUM(amount_paise) FROM public.refunds WHERE school_id = $1 AND method = 'cash' AND status = 'confirmed' AND confirmed_at::date = $2::date), 0)::text AS cash_refunded_paise`,
+         COALESCE((SELECT SUM(amount_paise) FROM public.fee_payments WHERE school_id = $1 AND method = 'cash' AND status IN ('posted', 'partially_refunded', 'refunded', 'reversed') AND collection_date = $2::date), 0)::text AS cash_collected_paise,
+         COALESCE((SELECT SUM(amount_paise) FROM public.refunds WHERE school_id = $1 AND method = 'cash' AND status = 'confirmed' AND (confirmed_at AT TIME ZONE 'Asia/Kolkata')::date = $2::date), 0)::text AS cash_refunded_paise`,
       [params.actor.schoolId, params.closingDate]
     );
 

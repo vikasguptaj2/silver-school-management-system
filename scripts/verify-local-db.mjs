@@ -293,6 +293,239 @@ async function main() {
     });
     console.log('  PASS: Document management RLS & draft/vault anon isolation verified');
 
+    // 14. Database-backed ERP-001 regression (multi-allocation sum, missing receipt, session & school isolation)
+    await client.query('BEGIN');
+    try {
+      const sessDefault = await client.query(
+        `SELECT id, name FROM public.academic_sessions WHERE school_id = $1 AND is_default = true LIMIT 1`,
+        [SCHOOL_A]
+      );
+      const enrRes = await client.query(
+        `SELECT se.id, se.student_id, se.academic_session_id, se.class_offering_id, se.section_id,
+                co.class_id, co.stream_id
+         FROM public.student_enrollments se
+         JOIN public.class_offerings co ON co.id = se.class_offering_id
+         WHERE se.school_id = $1 AND se.status = 'active'
+         LIMIT 1`,
+        [SCHOOL_A]
+      );
+      if (sessDefault.rows[0] && enrRes.rows[0]) {
+        const activeSess = sessDefault.rows[0];
+        const enr = enrRes.rows[0];
+
+        const pastSessRes = await client.query(
+          `INSERT INTO public.academic_sessions (school_id, name, start_date, end_date, status, is_default)
+           VALUES ($1, '2018-19', '2018-04-01', '2019-03-31', 'archived', false)
+           RETURNING id`,
+          [SCHOOL_A]
+        );
+        const pastSessId = pastSessRes.rows[0].id;
+        const pastOffRes = await client.query(
+          `INSERT INTO public.class_offerings (school_id, academic_session_id, class_id, stream_id, status)
+           VALUES ($1, $2, $3, $4, 'active')
+           RETURNING id`,
+          [SCHOOL_A, pastSessId, enr.class_id, enr.stream_id]
+        );
+        const pastSecRes = await client.query(
+          `INSERT INTO public.sections (school_id, class_offering_id, name, capacity, status)
+           VALUES ($1, $2, 'A', 40, 'active')
+           RETURNING id`,
+          [SCHOOL_A, pastOffRes.rows[0].id]
+        );
+        const pastEnrRes = await client.query(
+          `INSERT INTO public.student_enrollments (
+             school_id, student_id, academic_session_id, class_offering_id, section_id, status, entry_type
+           ) VALUES ($1, $2, $3, $4, $5, 'completed', 'new_admission')
+           RETURNING id`,
+          [SCHOOL_A, enr.student_id, pastSessId, pastOffRes.rows[0].id, pastSecRes.rows[0].id]
+        );
+        const pastEnrId = pastEnrRes.rows[0].id;
+
+        const catRes = await client.query(
+          `INSERT INTO public.fee_categories (school_id, code, name, is_active)
+           VALUES ($1, 'ERP001TEST', 'ERP001 Regression Category', true)
+           ON CONFLICT (school_id, code) DO UPDATE SET name = EXCLUDED.name
+           RETURNING id`,
+          [SCHOOL_A]
+        );
+        const feeCatId = catRes.rows[0].id;
+
+        const sf1 = await client.query(
+          `INSERT INTO public.student_fees (
+             school_id, student_id, enrollment_id, academic_session_id, fee_category_id,
+             period_key, month_label, description_snapshot, amount_paise, paid_paise, due_date, status
+           ) VALUES ($1, $2, $3, $4, $5, '2099-04', 'April', 'Test Charge A', 50000, 50000, '2099-04-10'::date, 'paid')
+           RETURNING id`,
+          [SCHOOL_A, enr.student_id, enr.id, activeSess.id, feeCatId]
+        );
+        const sf2 = await client.query(
+          `INSERT INTO public.student_fees (
+             school_id, student_id, enrollment_id, academic_session_id, fee_category_id,
+             period_key, month_label, description_snapshot, amount_paise, paid_paise, due_date, status
+           ) VALUES ($1, $2, $3, $4, $5, '2099-05', 'May', 'Test Charge B', 25000, 25000, '2099-05-10'::date, 'paid')
+           RETURNING id`,
+          [SCHOOL_A, enr.student_id, enr.id, activeSess.id, feeCatId]
+        );
+        const sfMissingRcpt = await client.query(
+          `INSERT INTO public.student_fees (
+             school_id, student_id, enrollment_id, academic_session_id, fee_category_id,
+             period_key, month_label, description_snapshot, amount_paise, paid_paise, due_date, status
+           ) VALUES ($1, $2, $3, $4, $5, '2099-06', 'June', 'Test Charge C', 10000, 10000, '2099-06-10'::date, 'paid')
+           RETURNING id`,
+          [SCHOOL_A, enr.student_id, enr.id, activeSess.id, feeCatId]
+        );
+        const sfPast = await client.query(
+          `INSERT INTO public.student_fees (
+             school_id, student_id, enrollment_id, academic_session_id, fee_category_id,
+             period_key, month_label, description_snapshot, amount_paise, paid_paise, due_date, status
+           ) VALUES ($1, $2, $3, $4, $5, '2018-04', 'April', 'Past Session Charge', 40000, 40000, '2018-04-10'::date, 'paid')
+           RETURNING id`,
+          [SCHOOL_A, enr.student_id, pastEnrId, pastSessId, feeCatId]
+        );
+
+        const p1 = await client.query(
+          `INSERT INTO public.fee_payments (
+             school_id, student_id, method, environment, amount_paise, status, collection_date, posted_at, idempotency_key
+           ) VALUES ($1, $2, 'cash', 'test', 75000, 'posted', CURRENT_DATE, now() + interval '10 minutes', 'erp001-p1')
+           RETURNING id`,
+          [SCHOOL_A, enr.student_id]
+        );
+        const p2NoRcpt = await client.query(
+          `INSERT INTO public.fee_payments (
+             school_id, student_id, method, environment, amount_paise, status, collection_date, posted_at, idempotency_key
+           ) VALUES ($1, $2, 'upi', 'test', 10000, 'posted', CURRENT_DATE, now() + interval '9 minutes', 'erp001-p2')
+           RETURNING id`,
+          [SCHOOL_A, enr.student_id]
+        );
+        const pPast = await client.query(
+          `INSERT INTO public.fee_payments (
+             school_id, student_id, method, environment, amount_paise, status, collection_date, posted_at, idempotency_key
+           ) VALUES ($1, $2, 'cash', 'test', 40000, 'posted', CURRENT_DATE, now() + interval '11 minutes', 'erp001-past')
+           RETURNING id`,
+          [SCHOOL_A, enr.student_id]
+        );
+
+        // Two allocations under single payment p1 -> must sum cleanly into ONE row!
+        await client.query(
+          `INSERT INTO public.payment_allocations (school_id, payment_id, student_fee_id, amount_paise)
+           VALUES ($1, $2, $3, 50000), ($1, $2, $4, 25000)`,
+          [SCHOOL_A, p1.rows[0].id, sf1.rows[0].id, sf2.rows[0].id]
+        );
+        await client.query(
+          `INSERT INTO public.payment_allocations (school_id, payment_id, student_fee_id, amount_paise)
+           VALUES ($1, $2, $3, 10000), ($1, $4, $5, 40000)`,
+          [SCHOOL_A, p2NoRcpt.rows[0].id, sfMissingRcpt.rows[0].id, pPast.rows[0].id, sfPast.rows[0].id]
+        );
+        await client.query(
+          `INSERT INTO public.receipts (school_id, payment_id, receipt_number, snapshot_json)
+           VALUES ($1, $2, 'RCP-ERP001-REG', '{}'::jsonb)`,
+          [SCHOOL_A, p1.rows[0].id]
+        );
+
+        const dashPayQuery = `
+          SELECT fp.id,
+                 MAX(r.receipt_number) AS receipt_number,
+                 COALESCE(SUM(pa.amount_paise), 0)::text AS allocated_paise,
+                 fp.method,
+                 fp.posted_at
+          FROM public.fee_payments fp
+          JOIN public.payment_allocations pa
+            ON pa.payment_id = fp.id
+           AND pa.school_id = fp.school_id
+          JOIN public.student_fees sf
+            ON sf.id = pa.student_fee_id
+           AND sf.school_id = pa.school_id
+          LEFT JOIN public.receipts r
+            ON r.payment_id = fp.id
+           AND r.school_id = fp.school_id
+          WHERE fp.school_id = $1
+            AND fp.status = 'posted'
+            AND sf.academic_session_id = $2
+          GROUP BY fp.id, fp.method, fp.posted_at
+          ORDER BY fp.posted_at DESC, fp.id DESC
+          LIMIT 3`;
+
+        const resCurr = await client.query(dashPayQuery, [SCHOOL_A, activeSess.id]);
+        const rowP1 = resCurr.rows.find((r) => r.id === p1.rows[0].id);
+        const rowP2 = resCurr.rows.find((r) => r.id === p2NoRcpt.rows[0].id);
+        const rowPast = resCurr.rows.find((r) => r.id === pPast.rows[0].id);
+
+        assert(Boolean(rowP1) && rowP1.allocated_paise === '75000' && rowP1.receipt_number === 'RCP-ERP001-REG',
+          `Multi-allocation dashboard row mismatch: ${JSON.stringify(rowP1)}`);
+        assert(Boolean(rowP2) && rowP2.receipt_number === null && rowP2.allocated_paise === '10000',
+          `Missing-receipt dashboard row mismatch: ${JSON.stringify(rowP2)}`);
+        assert(!rowPast, 'Past-session payment leaked into active-session dashboard activity');
+
+        // Past-session query must isolate pPast cleanly & other school must see nothing
+        const resPast = await client.query(dashPayQuery, [SCHOOL_A, pastSessId]);
+        assert(resPast.rows.length === 1 && resPast.rows[0].id === pPast.rows[0].id, 'Historical session payment missing');
+        const resSchoolB = await client.query(dashPayQuery, ['22222222-2222-2222-2222-222222222222', activeSess.id]);
+        assert(!resSchoolB.rows.some((r) => r.id === p1.rows[0].id), 'Cross-school leak in dashboard SQL');
+      }
+
+      // 15. Database-backed ERP-002 regression (referenced media protected & deletion claim isolation)
+      const orphanRes = await client.query(
+        `INSERT INTO public.media_assets (
+           school_id, purpose, delivery_mode, public_id, resource_type, format, bytes, status, created_at
+         ) VALUES
+           ($1, 'homework_attachment', 'authenticated', 'test/erp002-orphan', 'raw', 'pdf', 1024, 'pending', now() - interval '72 hours'),
+           ($1, 'notice_attachment', 'public', 'test/erp002-noticed', 'image', 'png', 1024, 'verified', now() - interval '72 hours'),
+           ($1, 'homework_attachment', 'authenticated', 'test/erp002-claimed', 'raw', 'pdf', 1024, 'quarantined', now() - interval '72 hours')
+         RETURNING id, public_id`,
+        [SCHOOL_A]
+      );
+      const idOrphan = orphanRes.rows.find((r) => r.public_id === 'test/erp002-orphan').id;
+      const idNoticed = orphanRes.rows.find((r) => r.public_id === 'test/erp002-noticed').id;
+      const idClaimed = orphanRes.rows.find((r) => r.public_id === 'test/erp002-claimed').id;
+
+      await client.query(
+        `UPDATE public.media_assets
+         SET metadata = jsonb_build_object('deletionClaim', jsonb_build_object('status', 'claimed', 'claimedAt', now()::text))
+         WHERE id = $1`,
+        [idClaimed]
+      );
+      await client.query(
+        `INSERT INTO public.notices (
+           school_id, title, content, category, target_audience, status, attachment_asset_id
+         ) VALUES ($1, 'ERP002 Ref Notice', 'Protected asset test', 'General', 'public', 'published', $2)`,
+        [SCHOOL_A, idNoticed]
+      );
+
+      const candRes = await client.query(
+        `SELECT ma.id
+         FROM public.media_assets ma
+         WHERE ma.school_id = $1
+           AND ma.id = ANY($2::uuid[])
+           AND (
+             (ma.status IN ('pending', 'verified') AND ma.created_at < now() - interval '24 hours')
+             OR (
+               ma.status = 'quarantined'
+               AND (
+                 NOT (ma.metadata ? 'deletionClaim')
+                 OR (ma.metadata->'deletionClaim'->>'status' = 'failed_retryable')
+                 OR (
+                   NULLIF(ma.metadata->'deletionClaim'->>'claimedAt', '') IS NOT NULL
+                   AND (ma.metadata->'deletionClaim'->>'claimedAt')::timestamptz < now() - interval '15 minutes'
+                 )
+               )
+             )
+           )
+           AND NOT EXISTS (SELECT 1 FROM public.notices n WHERE n.attachment_asset_id = ma.id)
+         FOR UPDATE OF ma SKIP LOCKED`,
+        [SCHOOL_A, [idOrphan, idNoticed, idClaimed]]
+      );
+      const eligibleIds = candRes.rows.map((r) => r.id);
+      assert(eligibleIds.includes(idOrphan), 'Expired unreferenced orphan was not matched');
+      assert(!eligibleIds.includes(idNoticed), 'Actively referenced notice asset was matched as orphan');
+      assert(!eligibleIds.includes(idClaimed), 'Actively claimed asset was double-claimed');
+
+      await client.query('ROLLBACK');
+      console.log('  PASS: DB-backed ERP-001 dashboard & ERP-002 media orphan protection verified');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    }
+
     console.log('\nAll PostgreSQL SMS 2.0 security & integrity checks passed!');
   } finally {
     client.release();

@@ -18,7 +18,11 @@ export async function POST(req: NextRequest) {
       });
     }
     const result = await processDueOutboxBatch(25);
-    const mediaCleanup = await cleanupExpiredDraftsAndOrphanMedia({ dryRun: false, batchLimit: 50 });
+    const liveMediaCleanup = process.env.ENABLE_MEDIA_ORPHAN_CLEANUP === 'true';
+    const mediaCleanup = await cleanupExpiredDraftsAndOrphanMedia({
+      dryRun: !liveMediaCleanup,
+      batchLimit: 50,
+    });
     return jsonOk({ ...result, mediaCleanup }, requestId);
   } catch (err) {
     return toErrorResponse(err, requestId, { operation: 'cron.outbox' });

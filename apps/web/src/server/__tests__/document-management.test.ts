@@ -113,7 +113,7 @@ vi.mock('../db/pool', async (importOriginal) => {
     if (text.includes('FROM public.class_offerings co')) {
       return { rows: [{ id: 'off-1', class_order: 1 }], rowCount: 1 };
     }
-    if (text.includes('FROM public.admission_drafts d')) {
+    if (!text.includes('FROM public.media_assets') && text.includes('FROM public.admission_drafts d')) {
       return {
         rows: [
           {
@@ -143,6 +143,18 @@ vi.mock('../db/pool', async (importOriginal) => {
             expires_at: mockState.draftExpiresAt,
           },
         ],
+        rowCount: 1,
+      };
+    }
+    if (text.includes('pg_try_advisory_xact_lock')) {
+      return { rows: [{ acquired: true }], rowCount: 1 };
+    }
+    if (text.includes('INSERT INTO public.job_runs')) {
+      return { rows: [{ id: 'job-run-1' }], rowCount: 1 };
+    }
+    if (text.includes('FROM public.media_assets target')) {
+      return {
+        rows: [{ id: String(params[0] || ''), is_unreferenced: true }],
         rowCount: 1,
       };
     }
@@ -253,7 +265,11 @@ vi.mock('../db/pool', async (importOriginal) => {
     if (text.includes('FROM public.admission_documents') && text.includes('FOR UPDATE')) {
       return { rows: mockState.admissionDocsForApproval, rowCount: mockState.admissionDocsForApproval.length };
     }
-    if (text.includes('FROM public.admission_drafts') && text.includes('status = \'active\'')) {
+    if (
+      !text.includes('FROM public.media_assets') &&
+      text.includes('FROM public.admission_drafts') &&
+      text.includes("status = 'active'")
+    ) {
       return { rows: [{ count: '2' }], rowCount: 1 };
     }
     return { rows: [], rowCount: 0 };

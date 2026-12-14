@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type { PoolClient } from 'pg';
 import { ERROR_CODES } from '@sdicusasa/shared';
 import { type AuthenticatedActor, hashToken } from '../../auth/auth.service';
 import {
@@ -1355,41 +1356,88 @@ export async function migrateAssetDynamicFolder(params: {
   return result;
 }
 
+const ORPHAN_ACTIVE_REFERENCES_SQL = (alias: string) => `
+  NOT EXISTS (SELECT 1 FROM public.admission_documents ad WHERE ad.media_asset_id = ${alias}.id)
+  AND NOT EXISTS (SELECT 1 FROM public.admission_document_versions adv WHERE adv.media_asset_id = ${alias}.id)
+  AND NOT EXISTS (SELECT 1 FROM public.student_documents sd WHERE sd.media_asset_id = ${alias}.id)
+  AND NOT EXISTS (SELECT 1 FROM public.students st WHERE st.profile_photo_asset_id = ${alias}.id)
+  AND NOT EXISTS (SELECT 1 FROM public.teachers t WHERE t.profile_photo_asset_id = ${alias}.id)
+  AND NOT EXISTS (SELECT 1 FROM public.homework hw WHERE hw.attachment_asset_id = ${alias}.id)
+  AND NOT EXISTS (SELECT 1 FROM public.homework_submissions hs WHERE hs.attachment_asset_id = ${alias}.id)
+  AND NOT EXISTS (SELECT 1 FROM public.gallery_albums ga WHERE ga.cover_image_asset_id = ${alias}.id)
+  AND NOT EXISTS (SELECT 1 FROM public.gallery_images gi WHERE gi.media_asset_id = ${alias}.id)
+  AND NOT EXISTS (SELECT 1 FROM public.notices n WHERE n.attachment_asset_id = ${alias}.id)
+  AND NOT EXISTS (SELECT 1 FROM public.events ev WHERE ev.image_asset_id = ${alias}.id)
+  AND NOT EXISTS (SELECT 1 FROM public.certificates cert WHERE cert.pdf_asset_id = ${alias}.id)
+  AND NOT EXISTS (SELECT 1 FROM public.report_cards rc WHERE rc.pdf_asset_id = ${alias}.id)
+  AND NOT EXISTS (
+    SELECT 1 FROM public.admission_drafts dr
+    WHERE dr.id = ${alias}.application_draft_id
+      AND dr.status = 'active'
+      AND dr.expires_at > now()
+  )
+  AND ${alias}.owner_type IS DISTINCT FROM 'admission'
+`;
+
+export async function assertAttachableMediaAsset(
+  client: PoolClient,
+  params: {
+    schoolId: string;
+    assetId: string;
+    allowedPurposes?: readonly MediaPurpose[];
+  }
+) {
+  const res = await client.query<{
+    id: string;
+    school_id: string;
+    purpose: MediaPurpose;
+    status: string;
+  }>(
+    `SELECT id, school_id, purpose, status
+     FROM public.media_assets
+     WHERE id = $1 AND school_id = $2
+     FOR UPDATE`,
+    [params.assetId, params.schoolId]
+  );
+  const asset = res.rows[0];
+  if (!asset) {
+    throw new DomainError({
+      code: ERROR_CODES.RESOURCE_NOT_FOUND,
+      message: 'Referenced media asset was not found.',
+      httpStatus: 404,
+    });
+  }
+  if (asset.status !== 'verified') {
+    throw new DomainError({
+      code: ERROR_CODES.VERSION_CONFLICT,
+      message: `Media asset has status '${asset.status}' and cannot be attached.`,
+      httpStatus: 409,
+    });
+  }
+  if (params.allowedPurposes && !params.allowedPurposes.includes(asset.purpose)) {
+    throw new DomainError({
+      code: ERROR_CODES.VALIDATION_FAILED,
+      message: 'Media asset purpose does not match this target record.',
+      httpStatus: 400,
+    });
+  }
+  return asset;
+}
+
 export async function cleanupExpiredDraftsAndOrphanMedia(options?: {
   schoolId?: string;
   dryRun?: boolean;
   graceHours?: number;
   batchLimit?: number;
 }) {
-  const dryRun = options?.dryRun ?? false;
+  const dryRun = options?.dryRun ?? true;
   const graceHours = options?.graceHours ?? getServerEnv().ORPHAN_ASSET_GRACE_HOURS;
   const batchLimit = Math.min(200, Math.max(1, options?.batchLimit ?? 50));
+  const schoolIdParam = options?.schoolId ?? null;
+  const refSqlMa = ORPHAN_ACTIVE_REFERENCES_SQL('ma');
+  const refSqlTarget = ORPHAN_ACTIVE_REFERENCES_SQL('target');
 
-  let expiredDraftsCount = 0;
-  if (dryRun) {
-    const expPreview = await dbQuery<{ count: string }>(
-      `SELECT count(*)::text AS count
-       FROM public.admission_drafts
-       WHERE status = 'active'
-         AND expires_at < now()
-         AND ($1::uuid IS NULL OR school_id = $1)`,
-      [options?.schoolId ?? null]
-    );
-    expiredDraftsCount = Number(expPreview.rows[0]?.count ?? 0);
-  } else {
-    const expUpd = await dbQuery<{ id: string }>(
-      `UPDATE public.admission_drafts
-       SET status = 'expired', updated_at = now()
-       WHERE status = 'active'
-         AND expires_at < now()
-         AND ($1::uuid IS NULL OR school_id = $1)
-       RETURNING id`,
-      [options?.schoolId ?? null]
-    );
-    expiredDraftsCount = expUpd.rowCount ?? 0;
-  }
-
-  const candidateRes = await dbQuery<{
+  type CandidateAsset = {
     id: string;
     school_id: string;
     public_id: string;
@@ -1397,83 +1445,307 @@ export async function cleanupExpiredDraftsAndOrphanMedia(options?: {
     delivery_mode: 'public' | 'authenticated';
     purpose: string;
     status: string;
-  }>(
-    `SELECT ma.id, ma.school_id, ma.public_id, ma.resource_type, ma.delivery_mode, ma.purpose, ma.status
-     FROM public.media_assets ma
-     WHERE ma.status IN ('pending', 'verified', 'quarantined')
-       AND ma.created_at < now() - ($1 || ' hours')::interval
-       AND ($2::uuid IS NULL OR ma.school_id = $2)
-       AND NOT EXISTS (SELECT 1 FROM public.admission_documents ad WHERE ad.media_asset_id = ma.id)
-       AND NOT EXISTS (SELECT 1 FROM public.admission_document_versions adv WHERE adv.media_asset_id = ma.id)
-       AND NOT EXISTS (SELECT 1 FROM public.student_documents sd WHERE sd.media_asset_id = ma.id)
-       AND NOT EXISTS (SELECT 1 FROM public.students st WHERE st.profile_photo_asset_id = ma.id)
-       AND NOT EXISTS (SELECT 1 FROM public.teachers t WHERE t.profile_photo_asset_id = ma.id)
-       AND NOT EXISTS (SELECT 1 FROM public.homework hw WHERE hw.attachment_asset_id = ma.id)
-       AND NOT EXISTS (SELECT 1 FROM public.homework_submissions hs WHERE hs.attachment_asset_id = ma.id)
-       AND NOT EXISTS (SELECT 1 FROM public.gallery_albums ga WHERE ga.cover_image_asset_id = ma.id)
-       AND NOT EXISTS (SELECT 1 FROM public.gallery_images gi WHERE gi.media_asset_id = ma.id)
-       AND NOT EXISTS (SELECT 1 FROM public.notices n WHERE n.attachment_asset_id = ma.id)
-       AND NOT EXISTS (SELECT 1 FROM public.events ev WHERE ev.image_asset_id = ma.id)
-       AND NOT EXISTS (SELECT 1 FROM public.certificates cert WHERE cert.pdf_asset_id = ma.id)
-       AND NOT EXISTS (SELECT 1 FROM public.report_cards rc WHERE rc.pdf_asset_id = ma.id)
-       AND NOT EXISTS (
-         SELECT 1 FROM public.admission_drafts dr
-         WHERE dr.id = ma.application_draft_id
-           AND dr.status = 'active'
-           AND dr.expires_at > now()
-       )
-       AND ma.owner_type IS DISTINCT FROM 'admission'
-     ORDER BY ma.created_at ASC
-     LIMIT $3`,
-    [String(graceHours), options?.schoolId ?? null, batchLimit]
-  );
+    previous_status?: string;
+  };
 
-  const candidates = candidateRes.rows;
-  let cleanedCount = 0;
-  let failedCount = 0;
+  if (dryRun) {
+    const expPreview = await dbQuery<{ count: string }>(
+      `SELECT count(*)::text AS count
+       FROM public.admission_drafts
+       WHERE status = 'active'
+         AND expires_at < now()
+         AND ($1::uuid IS NULL OR school_id = $1)`,
+      [schoolIdParam]
+    );
+    const expiredDraftsCount = Number(expPreview.rows[0]?.count ?? 0);
 
-  if (!dryRun) {
-    for (const candidate of candidates) {
-      try {
-        await destroyCloudinaryAsset(
-          candidate.public_id,
-          candidate.resource_type,
-          candidate.delivery_mode
-        ).catch(() => undefined);
-        await dbQuery(
-          `UPDATE public.media_assets SET status = 'deleted', updated_at = now() WHERE id = $1`,
-          [candidate.id]
-        );
-        cleanedCount++;
-      } catch {
-        failedCount++;
-      }
+    const candidateRes = await dbQuery<CandidateAsset>(
+      `SELECT ma.id, ma.school_id, ma.public_id, ma.resource_type, ma.delivery_mode, ma.purpose, ma.status
+       FROM public.media_assets ma
+       WHERE ($2::uuid IS NULL OR ma.school_id = $2)
+         AND (
+           (ma.status IN ('pending', 'verified') AND ma.created_at < now() - ($1 || ' hours')::interval)
+           OR (
+             ma.status = 'quarantined'
+             AND (
+               (NOT (ma.metadata ? 'deletionClaim') AND ma.created_at < now() - ($1 || ' hours')::interval)
+               OR (ma.metadata->'deletionClaim'->>'status' = 'failed_retryable')
+               OR (
+                 NULLIF(ma.metadata->'deletionClaim'->>'claimedAt', '') IS NOT NULL
+                 AND (ma.metadata->'deletionClaim'->>'claimedAt')::timestamptz < now() - interval '15 minutes'
+               )
+             )
+           )
+         )
+         AND ${refSqlMa}
+       ORDER BY ma.created_at ASC
+       LIMIT $3`,
+      [String(graceHours), schoolIdParam, batchLimit]
+    );
+
+    return {
+      dryRun: true,
+      graceHours,
+      expiredDrafts: expiredDraftsCount,
+      orphanAssets: candidateRes.rows.length,
+      cleanedAssets: 0,
+      expiredDraftsMarked: expiredDraftsCount,
+      orphanCandidatesFound: candidateRes.rows.length,
+      cleanedCount: 0,
+      failedCount: 0,
+      reconciledNotFoundCount: 0,
+      skippedDueToLock: false,
+      candidateIds: candidateRes.rows.map((c) => c.id),
+    };
+  }
+
+  // TX1: Acquire overlap lock, expire stale leases/drafts, create running job_run, and atomically claim candidates
+  const claimPhase = await withTransaction(async (client) => {
+    const lockRes = await client.query<{ acquired: boolean }>(
+      `SELECT pg_try_advisory_xact_lock(hashtext('media.orphan_cleanup')) AS acquired`
+    );
+    if (!lockRes.rows[0]?.acquired) {
+      return { skippedDueToLock: true as const, expiredDraftsCount: 0, jobRunId: null, candidates: [] as CandidateAsset[] };
     }
 
+    await client.query(
+      `UPDATE public.job_runs
+       SET status = 'failed',
+           finished_at = now(),
+           details_json = COALESCE(details_json, '{}'::jsonb) || jsonb_build_object('error', 'Stale lease expired after 15m')
+       WHERE job_name = 'media.orphan_cleanup'
+         AND status = 'running'
+         AND started_at < now() - interval '15 minutes'`
+    );
+
+    const activeRun = await client.query<{ id: string }>(
+      `SELECT id FROM public.job_runs
+       WHERE job_name = 'media.orphan_cleanup' AND status = 'running'
+       LIMIT 1`
+    );
+    if ((activeRun.rowCount ?? 0) > 0) {
+      return { skippedDueToLock: true as const, expiredDraftsCount: 0, jobRunId: null, candidates: [] as CandidateAsset[] };
+    }
+
+    const expUpd = await client.query<{ id: string }>(
+      `UPDATE public.admission_drafts
+       SET status = 'expired', updated_at = now()
+       WHERE status = 'active'
+         AND expires_at < now()
+         AND ($1::uuid IS NULL OR school_id = $1)
+       RETURNING id`,
+      [schoolIdParam]
+    );
+    const expiredDraftsCount = expUpd.rowCount ?? 0;
+
+    const jobRunRes = await client.query<{ id: string }>(
+      `INSERT INTO public.job_runs (job_name, status, details_json)
+       VALUES ('media.orphan_cleanup', 'running', $1::jsonb)
+       RETURNING id`,
+      [JSON.stringify({ schoolId: schoolIdParam, graceHours, batchLimit })]
+    );
+    const jobRunId = jobRunRes.rows[0]?.id ?? null;
+
+    const candidateRes = await client.query<CandidateAsset>(
+      `SELECT ma.id, ma.school_id, ma.public_id, ma.resource_type, ma.delivery_mode, ma.purpose, ma.status
+       FROM public.media_assets ma
+       WHERE ($2::uuid IS NULL OR ma.school_id = $2)
+         AND (
+           (ma.status IN ('pending', 'verified') AND ma.created_at < now() - ($1 || ' hours')::interval)
+           OR (
+             ma.status = 'quarantined'
+             AND (
+               (NOT (ma.metadata ? 'deletionClaim') AND ma.created_at < now() - ($1 || ' hours')::interval)
+               OR (ma.metadata->'deletionClaim'->>'status' = 'failed_retryable')
+               OR (
+                 NULLIF(ma.metadata->'deletionClaim'->>'claimedAt', '') IS NOT NULL
+                 AND (ma.metadata->'deletionClaim'->>'claimedAt')::timestamptz < now() - interval '15 minutes'
+               )
+             )
+           )
+         )
+         AND ${refSqlMa}
+       ORDER BY ma.created_at ASC
+       LIMIT $3
+       FOR UPDATE OF ma SKIP LOCKED`,
+      [String(graceHours), schoolIdParam, batchLimit]
+    );
+
+    const candidates = candidateRes.rows;
+    if (candidates.length > 0) {
+      await client.query(
+        `UPDATE public.media_assets
+         SET status = 'quarantined',
+             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+               'deletionClaim', jsonb_build_object(
+                 'jobRunId', COALESCE($2::text, 'unknown'),
+                 'claimedAt', now()::text,
+                 'status', 'claimed',
+                 'previousStatus', COALESCE(metadata->'deletionClaim'->>'previousStatus', status),
+                 'attempts', COALESCE((metadata->'deletionClaim'->>'attempts')::int, 0) + 1
+               )
+             ),
+             updated_at = now()
+         WHERE id = ANY($1::uuid[])`,
+        [candidates.map((c) => c.id), jobRunId]
+      );
+    }
+
+    return {
+      skippedDueToLock: false as const,
+      expiredDraftsCount,
+      jobRunId,
+      candidates,
+    };
+  });
+
+  if (claimPhase.skippedDueToLock) {
+    return {
+      dryRun: false,
+      graceHours,
+      expiredDrafts: 0,
+      orphanAssets: 0,
+      cleanedAssets: 0,
+      expiredDraftsMarked: 0,
+      orphanCandidatesFound: 0,
+      cleanedCount: 0,
+      failedCount: 0,
+      reconciledNotFoundCount: 0,
+      skippedDueToLock: true,
+      candidateIds: [] as string[],
+    };
+  }
+
+  let cleanedCount = 0;
+  let failedCount = 0;
+  let reconciledNotFoundCount = 0;
+
+  for (const candidate of claimPhase.candidates) {
+    try {
+      // Defensive re-verify orphan condition right before provider call
+      const stillOrphan = await dbQuery<{ id: string; is_unreferenced: boolean }>(
+        `SELECT target.id, (${refSqlTarget}) AS is_unreferenced
+         FROM public.media_assets target
+         WHERE target.id = $1
+           AND target.status = 'quarantined'
+         LIMIT 1`,
+        [candidate.id]
+      );
+      const checkRow = stillOrphan.rows[0];
+      if (!checkRow || !checkRow.is_unreferenced) {
+        if (checkRow && !checkRow.is_unreferenced) {
+          await dbQuery(
+            `UPDATE public.media_assets
+             SET status = COALESCE(NULLIF(metadata->'deletionClaim'->>'previousStatus', ''), 'verified'),
+                 metadata = COALESCE(metadata, '{}'::jsonb) - 'deletionClaim',
+                 updated_at = now()
+             WHERE id = $1 AND status = 'quarantined'`,
+            [candidate.id]
+          );
+        }
+        continue;
+      }
+
+      const destroyRes = await destroyCloudinaryAsset(
+        candidate.public_id,
+        candidate.resource_type,
+        candidate.delivery_mode
+      );
+
+      await withTransaction(async (client) => {
+        const finalCheck = await client.query<{ id: string; is_unreferenced: boolean }>(
+          `SELECT target.id, (${refSqlTarget}) AS is_unreferenced
+           FROM public.media_assets target
+           WHERE target.id = $1
+           FOR UPDATE OF target`,
+          [candidate.id]
+        );
+        const lockedRow = finalCheck.rows[0];
+        if (!lockedRow || !lockedRow.is_unreferenced) {
+          throw new DomainError({
+            code: ERROR_CODES.VERSION_CONFLICT,
+            message: 'Asset acquired an active reference before final deletion commit.',
+            httpStatus: 409,
+          });
+        }
+        await client.query(
+          `UPDATE public.media_assets
+           SET status = 'deleted',
+               metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+                 'deletedAt', now()::text,
+                 'destroyOutcome', $2::text
+               ) - 'deletionClaim',
+               updated_at = now()
+           WHERE id = $1`,
+          [candidate.id, destroyRes.outcome]
+        );
+      });
+
+      cleanedCount++;
+      if (destroyRes.outcome === 'not_found') {
+        reconciledNotFoundCount++;
+      }
+    } catch (err) {
+      failedCount++;
+      const rawMsg = err instanceof Error ? err.message : 'Cloudinary delete failed';
+      const safeError = rawMsg.slice(0, 240);
+      await dbQuery(
+        `UPDATE public.media_assets
+         SET status = 'quarantined',
+             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+               'deletionClaim',
+               COALESCE(metadata->'deletionClaim', '{}'::jsonb) || jsonb_build_object(
+                 'status', 'failed_retryable',
+                 'failedAt', now()::text,
+                 'lastError', $2::text
+               )
+             ),
+             updated_at = now()
+         WHERE id = $1`,
+        [candidate.id, safeError]
+      ).catch(() => undefined);
+    }
+  }
+
+  const finalJobStatus =
+    failedCount > 0 && cleanedCount === 0 ? 'failed' : failedCount > 0 ? 'partial' : 'succeeded';
+  const detailsPayload = JSON.stringify({
+    expiredDraftsMarked: claimPhase.expiredDraftsCount,
+    candidateCount: claimPhase.candidates.length,
+    cleanedCount,
+    failedCount,
+    reconciledNotFoundCount,
+    graceHours,
+  });
+
+  if (claimPhase.jobRunId) {
+    await dbQuery(
+      `UPDATE public.job_runs
+       SET status = $2, details_json = $3::jsonb, finished_at = now()
+       WHERE id = $1`,
+      [claimPhase.jobRunId, finalJobStatus, detailsPayload]
+    ).catch(() => undefined);
+  } else {
     await dbQuery(
       `INSERT INTO public.job_runs (job_name, status, details_json, finished_at)
        VALUES ('media.orphan_cleanup', $1, $2::jsonb, now())`,
-      [
-        failedCount > 0 && cleanedCount === 0 ? 'failed' : failedCount > 0 ? 'partial' : 'succeeded',
-        JSON.stringify({
-          expiredDraftsMarked: expiredDraftsCount,
-          candidateCount: candidates.length,
-          cleanedCount,
-          failedCount,
-          graceHours,
-        }),
-      ]
+      [finalJobStatus, detailsPayload]
     ).catch(() => undefined);
   }
 
   return {
-    dryRun,
+    dryRun: false,
     graceHours,
-    expiredDraftsMarked: expiredDraftsCount,
-    orphanCandidatesFound: candidates.length,
+    expiredDrafts: claimPhase.expiredDraftsCount,
+    orphanAssets: claimPhase.candidates.length,
+    cleanedAssets: cleanedCount,
+    expiredDraftsMarked: claimPhase.expiredDraftsCount,
+    orphanCandidatesFound: claimPhase.candidates.length,
     cleanedCount,
     failedCount,
-    candidateIds: candidates.map((c) => c.id),
+    reconciledNotFoundCount,
+    skippedDueToLock: false,
+    candidateIds: claimPhase.candidates.map((c) => c.id),
   };
 }
 
@@ -1482,71 +1754,122 @@ export async function deleteMediaAsset(params: {
   assetId: string;
   requestId: string;
 }) {
-  const res = await dbQuery<{
-    id: string;
-    purpose: MediaPurpose;
-    public_id: string;
-    resource_type: 'image' | 'raw' | 'video';
-    delivery_mode: 'public' | 'authenticated';
-    status: string;
-  }>(
-    `SELECT id, purpose, public_id, resource_type, delivery_mode, status
-     FROM public.media_assets
-     WHERE id = $1 AND school_id = $2 AND status <> 'deleted'
-     LIMIT 1`,
-    [params.assetId, params.actor.schoolId]
-  );
+  const refSqlTarget = ORPHAN_ACTIVE_REFERENCES_SQL('target');
 
-  const asset = res.rows[0];
-  if (!asset) {
-    throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Media asset not found.', httpStatus: 404 });
-  }
+  const claimedAsset = await withTransaction(async (client) => {
+    const res = await client.query<{
+      id: string;
+      purpose: MediaPurpose;
+      public_id: string;
+      resource_type: 'image' | 'raw' | 'video';
+      delivery_mode: 'public' | 'authenticated';
+      status: string;
+    }>(
+      `SELECT id, purpose, public_id, resource_type, delivery_mode, status
+       FROM public.media_assets
+       WHERE id = $1 AND school_id = $2 AND status <> 'deleted'
+       FOR UPDATE`,
+      [params.assetId, params.actor.schoolId]
+    );
 
-  if (asset.purpose === 'teacher_photo') {
-    requireAnyPermission(params.actor, ['teachers.manage', 'content.manage']);
-  } else if (asset.purpose === 'student_photo' || asset.purpose === 'student_document') {
-    requireAnyPermission(params.actor, ['students.manage', 'content.manage']);
-  } else if (asset.purpose === 'admission_document') {
-    requireAnyPermission(params.actor, ['admissions.manage', 'content.manage']);
-  } else if (asset.purpose === 'report_card') {
-    requireAnyPermission(params.actor, ['exams.manage', 'content.manage']);
-  } else {
-    requirePermission(params.actor, 'content.manage');
-  }
+    const asset = res.rows[0];
+    if (!asset) {
+      throw new DomainError({ code: ERROR_CODES.RESOURCE_NOT_FOUND, message: 'Media asset not found.', httpStatus: 404 });
+    }
 
-  // Prevent deletion of assets actively bound in student permanent vault or admission document version history
-  const refCheck = await dbQuery<{ count: string }>(
-    `SELECT (
-       (SELECT count(*) FROM public.admission_documents WHERE media_asset_id = $1) +
-       (SELECT count(*) FROM public.admission_document_versions WHERE media_asset_id = $1) +
-       (SELECT count(*) FROM public.student_documents WHERE media_asset_id = $1 AND status = 'active')
-     )::text AS count`,
-    [asset.id]
-  );
-  if (Number(refCheck.rows[0]?.count ?? 0) > 0) {
-    throw new DomainError({
-      code: ERROR_CODES.VERSION_CONFLICT,
-      message: 'Cannot delete a verified document referenced by an admission application, version history, or student vault.',
-      httpStatus: 409,
-    });
-  }
+    if (asset.purpose === 'teacher_photo') {
+      requireAnyPermission(params.actor, ['teachers.manage', 'content.manage']);
+    } else if (asset.purpose === 'student_photo' || asset.purpose === 'student_document') {
+      requireAnyPermission(params.actor, ['students.manage', 'content.manage']);
+    } else if (asset.purpose === 'admission_document') {
+      requireAnyPermission(params.actor, ['admissions.manage', 'content.manage']);
+    } else if (asset.purpose === 'report_card') {
+      requireAnyPermission(params.actor, ['exams.manage', 'content.manage']);
+    } else {
+      requirePermission(params.actor, 'content.manage');
+    }
 
-  if (asset.status === 'verified') {
-    await destroyCloudinaryAsset(asset.public_id, asset.resource_type, asset.delivery_mode);
+    const refCheck = await client.query<{ id: string }>(
+      `SELECT target.id
+       FROM public.media_assets target
+       WHERE target.id = $1 AND ${refSqlTarget}
+       LIMIT 1`,
+      [asset.id]
+    );
+    if ((refCheck.rowCount ?? 0) === 0) {
+      throw new DomainError({
+        code: ERROR_CODES.VERSION_CONFLICT,
+        message: 'Cannot delete a verified media asset that is actively referenced by school records.',
+        httpStatus: 409,
+      });
+    }
+
+    await client.query(
+      `UPDATE public.media_assets
+       SET status = 'quarantined',
+           metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+             'deletionClaim', jsonb_build_object(
+               'jobRunId', 'manual',
+               'claimedAt', now()::text,
+               'status', 'claimed',
+               'previousStatus', COALESCE(metadata->'deletionClaim'->>'previousStatus', status),
+               'attempts', COALESCE((metadata->'deletionClaim'->>'attempts')::int, 0) + 1
+             )
+           ),
+           updated_at = now()
+       WHERE id = $1`,
+      [asset.id]
+    );
+
+    return asset;
+  });
+
+  if (claimedAsset.status === 'verified' || claimedAsset.status === 'quarantined') {
+    try {
+      await destroyCloudinaryAsset(
+        claimedAsset.public_id,
+        claimedAsset.resource_type,
+        claimedAsset.delivery_mode
+      );
+    } catch (err) {
+      const safeError = (err instanceof Error ? err.message : 'Cloudinary delete failed').slice(0, 240);
+      await dbQuery(
+        `UPDATE public.media_assets
+         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+               'deletionClaim',
+               COALESCE(metadata->'deletionClaim', '{}'::jsonb) || jsonb_build_object(
+                 'status', 'failed_retryable',
+                 'failedAt', now()::text,
+                 'lastError', $2::text
+               )
+             ),
+             updated_at = now()
+         WHERE id = $1`,
+        [claimedAsset.id, safeError]
+      ).catch(() => undefined);
+      throw err;
+    }
   }
 
   await withTransaction(async (client) => {
-    await client.query(`UPDATE public.media_assets SET status = 'deleted', updated_at = now() WHERE id = $1`, [asset.id]);
+    await client.query(
+      `UPDATE public.media_assets
+       SET status = 'deleted',
+           metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('deletedAt', now()::text) - 'deletionClaim',
+           updated_at = now()
+       WHERE id = $1`,
+      [claimedAsset.id]
+    );
     await writeAuditLog(client, {
       schoolId: params.actor.schoolId,
       actorId: params.actor.userId,
       actorRole: params.actor.activeRole,
       operation: 'media.delete',
       resourceType: 'media_asset',
-      resourceId: asset.id,
+      resourceId: claimedAsset.id,
       requestId: params.requestId,
     });
   });
 
-  return { deleted: true, id: asset.id };
+  return { deleted: true, id: claimedAsset.id };
 }

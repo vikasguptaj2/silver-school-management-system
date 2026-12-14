@@ -1,41 +1,96 @@
-# SMS 2.0 — Production Deployment & Hardening Guide
+# SILVER School ERP (SMS 2.0) — Production Deployment & Hardening Guide
 
 ---
 
-## 1. Pre-Deployment Security & Environment Verification
+## 1. Runtime & Package Baseline
 
-1. Ensure every production secret is set strictly in platform secrets (Vercel Environment Variables or VPS root-only `.env`) — never commit `.env*` files.
-2. Confirm non-negotiable runtime guardrails verified by `apps/web/src/server/config/env.ts`:
-   - `APP_ENV=production`
-   - `DEMO_MODE=false` (`NEXT_PUBLIC_DEMO_MODE=false`)
-   - `AUTH_COOKIE_SECRET` >= 32 random cryptographic characters
-   - `CRON_SECRET` >= 32 random cryptographic characters
-   - `NEXT_PUBLIC_RAZORPAY_KEY_ID` uses `rzp_live_*` only after webhook verification & test cutover sign-off
-3. Confirm database migrations `supabase/migrations/202612080001_sms2_core_schema.sql`, `202612080002_sms2_finance_media_ops.sql`, and `202612080003_sms2_rls_and_functions.sql` have executed cleanly on the target production Supabase PostgreSQL instance (`supabase db push`).
-4. Do **NOT** execute `supabase/seed.sql` against any live production database (`seed.sql` contains synthetic test fixtures only).
+- **Node.js:** Pin `22.x` LTS consistently across local Windows/macOS development, GitHub Actions CI, and production hosting.
+- **Package Manager:** `pnpm@11.x` (`packageManager: "pnpm@11.24.0"`).
+- **Primary Deployment Target:** Vercel (`apps/web`, with `output: 'standalone'` supported). No mandatory Docker for hosted Supabase development or Vercel deployment.
+- **Optional Self-Hosting Target:** Standalone Next.js + Nginx (`deploy/nginx/README.md` — optional alternative, not required for Vercel).
 
 ---
 
-## 2. Primary Hosting: Vercel
+## 2. Pre-Deployment Security & Environment Verification
 
-1. Connect the repository root in Vercel with Root Directory set to `apps/web` (or configure monorepo build command `pnpm --filter @sdicusasa/shared build && pnpm --filter web build`).
-2. `apps/web/vercel.json` configures Vercel Cron triggers for:
+1. Store every production secret strictly in platform secret management (Vercel Environment Variables or root-only `.env` on self-hosted servers) — never commit `.env*` files.
+2. Confirm non-negotiable runtime guardrails enforced by `apps/web/src/server/config/env.ts`:
+   - `APP_ENV=production` (or `demo` / `staging` for non-production isolated targets)
+   - `DEMO_MODE=false` (`SECURITY VIOLATION` if `DEMO_MODE=true` when `APP_ENV=production`)
+   - `ALLOW_LOCAL_PG_AUTH_FALLBACK=false`
+   - `AUTH_COOKIE_SECRET` >= 32 cryptographic characters (minimum 32-byte entropy)
+   - `CRON_SECRET` >= 32 cryptographic characters
+   - `NEXT_PUBLIC_APP_URL` set to the exact HTTPS school origin (`https://<your-school-domain>`)
+3. Database TLS & Pooling (`DATABASE_URL`, `DATABASE_SSL_CA`, `DATABASE_SSL_MODE`):
+   - Set `DATABASE_SSL_MODE=verify-full` for hosted Supabase.
+   - Supply Supabase Root CA (`prod-ca-2021.crt`) via `DATABASE_SSL_CA=supabase/certs/supabase-ca.crt` (or PEM content in production env secrets).
+   - Use Supabase Transaction Pooler (`:6543`) for Next.js runtime/serverless connections (`DATABASE_POOL_MAX` sized appropriately) and Direct PostgreSQL (`:5432`) for migrations.
+4. Cloudinary Document Storage:
+   - Set `CLOUDINARY_CLOUD_NAME`, `NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`.
+   - Set `CLOUDINARY_UPLOAD_FOLDER` (e.g., `sms-prod/<school-code>` or `sms-dev`) and `CLOUDINARY_FOLDER_MODE=dynamic` (or `fixed` matching your Cloudinary Product Environment setting).
+   - Set `ADMISSION_DRAFT_TTL_DAYS=7`, `DOCUMENT_ACCESS_TTL_SECONDS=120`, `ORPHAN_ASSET_GRACE_HOURS=24`.
+   - Keep `ENABLE_MEDIA_ORPHAN_CLEANUP=false` until orphan dry-runs have been verified in your isolated staging/demo environment; set `true` only once ready for scheduled cleanup.
+5. Financial Mode (Cash-First V1.0 / V1.1 vs Deferred V1.2 Razorpay UPI):
+   - Keep `ENABLE_ONLINE_PAYMENT_ACTIVATION=false` (and `NEXT_PUBLIC_ENABLE_ONLINE_PAYMENT_ACTIVATION=false` if referenced) for **V1.0 Demo** and **V1.1 Commercial Cash Release**. Counter cash billing, allocations, official receipts, cash closings, and audited reversals run without Razorpay keys.
+   - When activating **V1.2 Razorpay UPI** after merchant sign-off: set `NEXT_PUBLIC_RAZORPAY_KEY_ID` (`rzp_live_*` strictly for production; non-production rejects `rzp_live_*`), `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, and configure Razorpay Webhook URL to **`https://<your-school-domain>/api/webhooks/razorpay`** subscribing to `payment.captured`, `payment.failed`, and `refund.processed`.
+
+---
+
+## 3. Canonical Database Migrations (All 7 Ordered Files)
+
+Apply all **seven canonical migration files** in order on your isolated target Supabase project (never run `supabase/local_postgres_init.sql` or `supabase/seed.sql` against hosted/production Supabase):
+
+1. `supabase/migrations/202612080001_sms2_core_schema.sql`
+2. `supabase/migrations/202612080002_sms2_finance_media_ops.sql`
+3. `supabase/migrations/202612080003_sms2_rls_and_functions.sql`
+4. `supabase/migrations/202612090001_sms2_lifecycle_integrity.sql`
+5. `supabase/migrations/202612090002_sms2_rls_hardening.sql`
+6. `supabase/migrations/202612090003_sms2_production_hardening.sql`
+7. `supabase/migrations/202612130001_sms2_document_management.sql`
+
+Remote Supabase CLI push example (Windows PowerShell 5.1; supports `--remote` when PAT is set or `--db-url $dbUrl` direct connection):
+
+```powershell
+$dbUrl = ((Get-Content apps\web\.env.local | Where-Object { $_ -match '^DATABASE_URL=' } | Select-Object -First 1) -replace '^DATABASE_URL=', '').Trim().Trim('"').Trim("'")
+pnpm dlx supabase migration list --db-url $dbUrl
+pnpm dlx supabase db push --db-url $dbUrl --dry-run
+pnpm dlx supabase db push --db-url $dbUrl
+Remove-Variable dbUrl -ErrorAction SilentlyContinue
+node scripts/verify-live-supabase.mjs
+```
+
+---
+
+## 4. Initial School Bootstrap & Recovery Rules
+
+1. Provision the first school owner administrator (interactive masked prompt; never embed credentials in scripts):
+   ```powershell
+   pnpm admin:provision --school-code=YOURSCHOOL --school-name="Your School Name" --email=principal@yourschool.org
+   ```
+2. Complete school setup (`SchoolSetupWizard`), verify `GET /api/v1/health` returns `200 OK` with `databaseTls.verified: true` and `onlinePaymentActivated: false`.
+3. **Never** run `scripts/seed-client-demo.mjs` against a real school database (`DEMO_MODE=true`, explicit `--school-code`, and matching `--project-ref` are mandatory and rejected whenever `APP_ENV=production` or `NODE_ENV=production`).
+
+---
+
+## 5. Primary Hosting: Vercel (`apps/web/vercel.json`)
+
+1. Connect the repository with build command `pnpm --filter @sdicusasa/shared build; pnpm --filter web build` (or Root Directory `apps/web`).
+2. Verify Vercel Cron schedules in `apps/web/vercel.json` match your hosting plan quota:
    - `/api/cron/outbox` (`0 * * * *`)
-   - `/api/cron/reconcile-payments` (`30 2 * * *`)
-3. Set `CRON_SECRET` in Vercel Environment Variables so scheduled Vercel invocations authenticate securely (`Authorization: Bearer <CRON_SECRET>`).
-4. Configure Razorpay Dashboard Webhook URL to `https://<your-school-domain>/api/webhooks/razorpay` subscribing to `payment.captured`, `payment.failed`, and `refund.processed`.
+   - `/api/cron/reconcile-payments` (`30 2 * * *` — safely no-ops UPI checks when `ENABLE_ONLINE_PAYMENT_ACTIVATION=false`)
+3. Set `CRON_SECRET` in Vercel Environment Variables (`Authorization: Bearer <CRON_SECRET>`).
 
 ---
 
-## 3. Optional Self-Hosting: Next.js Standalone + Nginx
+## 6. Optional Self-Hosting: Next.js Standalone + Nginx
 
-When self-hosting on a dedicated Linux server instead of Vercel:
+When self-hosting on Linux instead of Vercel:
 
-1. Build the standalone application bundle:
+1. Build and verify:
    ```bash
    pnpm install --frozen-lockfile
    pnpm verify:release
    ```
-2. Follow [deploy/nginx/README.md](../../deploy/nginx/README.md) and install [deploy/nginx/school-management.conf.example](../../deploy/nginx/school-management.conf.example) pointing to `127.0.0.1:3000`.
+2. Follow [deploy/nginx/README.md](../../deploy/nginx/README.md) and install [deploy/nginx/school-management.conf.example](../../deploy/nginx/school-management.conf.example) proxying HTTPS `:443` to `127.0.0.1:3000`.
 3. Configure system cron to call `POST /api/cron/outbox` and `POST /api/cron/reconcile-payments` with `Authorization: Bearer $CRON_SECRET`.
-4. Verify `/api/v1/health` returns `200 OK` with database connectivity and all required integrations enabled.
+4. Verify `/api/v1/health` returns HTTP `200` and backup restoration has been rehearsed against an isolated recovery database prior to go-live.

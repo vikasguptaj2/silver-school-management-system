@@ -393,17 +393,35 @@ export default function AdminSettingsPage() {
       const res = await api.admin.runOpsAction({ action });
       const data = res.data as {
         batchResult?: { processed?: number; retried?: number } | null;
-        mediaCleanupResult?: { scannedDrafts?: number; expiredDrafts?: number; orphanAssets?: number; cleanedAssets?: number };
+        mediaCleanupResult?: {
+          scannedDrafts?: number;
+          expiredDrafts?: number;
+          expiredDraftsMarked?: number;
+          orphanAssets?: number;
+          orphanCandidatesFound?: number;
+          cleanedAssets?: number;
+          cleanedCount?: number;
+          failedCount?: number;
+          skippedDueToLock?: boolean;
+        };
         opsHealth?: typeof opsHealth;
       };
       if (data?.opsHealth) setOpsHealth(data.opsHealth);
       if (data?.mediaCleanupResult) {
         const m = data.mediaCleanupResult;
-        setOpsMsg(
-          action === 'cleanup_media_dry_run'
-            ? `Orphan check: ${m.expiredDrafts ?? 0} expired drafts, ${m.orphanAssets ?? 0} orphan assets identified.`
-            : `Cleanup complete: ${m.cleanedAssets ?? m.orphanAssets ?? 0} expired/orphan assets purged.`
-        );
+        const expired = m.expiredDrafts ?? m.expiredDraftsMarked ?? 0;
+        const orphans = m.orphanAssets ?? m.orphanCandidatesFound ?? 0;
+        const cleaned = m.cleanedAssets ?? m.cleanedCount ?? 0;
+        const failed = m.failedCount ?? 0;
+        if (m.skippedDueToLock) {
+          setOpsMsg('Media cleanup skipped because another cleanup batch is currently running.');
+        } else if (action === 'cleanup_media_dry_run') {
+          setOpsMsg(`Orphan check: ${expired} expired drafts, ${orphans} orphan assets identified.`);
+        } else if (failed > 0) {
+          setOpsMsg(`Cleanup partial: ${cleaned} purged, ${failed} failed and remain quarantined for retry.`);
+        } else {
+          setOpsMsg(`Cleanup complete: ${cleaned} of ${orphans} orphan assets purged.`);
+        }
       } else if (data?.batchResult) {
         setOpsMsg(
           `Outbox processed: ${data.batchResult.processed ?? 0} succeeded, ${data.batchResult.retried ?? 0} retried.`

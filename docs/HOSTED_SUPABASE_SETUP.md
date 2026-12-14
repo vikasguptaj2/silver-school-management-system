@@ -37,7 +37,7 @@ Create `apps/web/.env.local` (gitignored) from `.env.example`, and configure the
 | `ENABLE_ONLINE_PAYMENT_ACTIVATION` | Server (`false` when deferred) | Set `false` to keep Razorpay checkout/UI deferred while cash counter collection runs cleanly. |
 | `NEXT_PUBLIC_RAZORPAY_KEY_ID` | Public | Optional when deferred. **Must start with `rzp_test_`** outside production (`rzp_live_*` is rejected). |
 | `RAZORPAY_KEY_SECRET` | **Secret** | Optional when deferred. Razorpay key secret. |
-| `RAZORPAY_WEBHOOK_SECRET` | **Secret** | Optional when deferred. Razorpay webhook HMAC secret (`/api/v1/webhooks/razorpay`). |
+| `RAZORPAY_WEBHOOK_SECRET` | **Secret** | Optional when deferred. Razorpay webhook HMAC secret (`/api/webhooks/razorpay`). |
 | `CRON_SECRET` | **Secret** | Bearer token protecting `/api/cron/outbox` and `/api/cron/reconcile-payments`. |
 
 ### Isolated Local Auth Fallback (CI / Docker PostgreSQL Only)
@@ -98,5 +98,5 @@ Remove-Item Env:ADMIN_PASSWORD
 
 ## 4. Synthetic Demo Data (Isolated Sales Demos & CI Verification Only)
 
-- `node scripts/seed-client-demo.mjs` idempotently provisions isolated demo accounts (`EMP-DEMO-01`, `ADM-DEMO-001`, `ADM-DEMO-002`, and multi-child parent `parent.demo@silverdemo.invalid`) for client walkthroughs and cross-browser E2E testing. Never run against a real school database.
+- `scripts/seed-client-demo.mjs` idempotently provisions isolated demo accounts (`EMP-DEMO-01`, `ADM-DEMO-001`, `ADM-DEMO-002`, and multi-child parent `parent.demo@silverdemo.invalid`) only when `DEMO_MODE=true`, `--school-code`, matching `--project-ref` (for remote targets), and caller-supplied `DEMO_USER_PASSWORD` are set. Supports `--dry-run` and bounded `--cleanup-demo --confirm-cleanup=true`. Never run against a real school database.
 - `supabase/seed.sql` creates School A (`SDICUSASA`) and School B (`VIDYATEST`) isolation fixtures for isolated local/CI Postgres verification (`pnpm db:local-setup`, `pnpm db:local-verify`).

@@ -1331,10 +1331,22 @@ class ApiClient {
   };
 
   reports = {
-    fetch: (reportType: string, academicSessionId?: string, signal?: AbortSignal) => {
+    fetch: (
+      reportType: string,
+      academicSessionIdOrOpts?:
+        | string
+        | { academicSessionId?: string; page?: number; pageSize?: number },
+      signal?: AbortSignal
+    ) => {
+      const opts =
+        typeof academicSessionIdOrOpts === 'string'
+          ? { academicSessionId: academicSessionIdOrOpts }
+          : academicSessionIdOrOpts || {};
       const qs = new URLSearchParams();
       qs.set('format', 'json');
-      if (academicSessionId) qs.set('academicSessionId', academicSessionId);
+      if (opts.academicSessionId) qs.set('academicSessionId', opts.academicSessionId);
+      if (opts.page) qs.set('page', String(opts.page));
+      if (opts.pageSize) qs.set('pageSize', String(opts.pageSize));
       return this.request<ApiResponse<any>>(
         `/reports/${encodeURIComponent(reportType)}?${qs.toString()}`,
         { signal }
