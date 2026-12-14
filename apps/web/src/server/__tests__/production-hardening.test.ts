@@ -752,4 +752,20 @@ describe('Vercel Deployment & Bounded Cron Reliability', () => {
     expect(JSON.stringify(body)).not.toContain('secret_pw');
     expect(JSON.stringify(body)).not.toContain('postgresql://');
   });
+
+  it('keeps pnpm-workspace allowBuilds strictly boolean and disables Next standalone output when VERCEL=1', () => {
+    const repoRootDir = fs.existsSync(path.join(process.cwd(), 'pnpm-workspace.yaml'))
+      ? process.cwd()
+      : path.resolve(process.cwd(), '..', '..');
+    const workspaceYaml = fs.readFileSync(path.join(repoRootDir, 'pnpm-workspace.yaml'), 'utf8');
+    expect(workspaceYaml).not.toContain('set this to true or false');
+    expect(workspaceYaml).toMatch(/^\s*esbuild:\s*(true|false)/m);
+
+    const nextConfigText = fs.readFileSync(
+      path.join(repoRootDir, 'apps', 'web', 'next.config.ts'),
+      'utf8'
+    );
+    expect(nextConfigText).toContain("process.env.VERCEL !== '1'");
+    expect(nextConfigText).toContain('outputFileTracingRoot');
+  });
 });

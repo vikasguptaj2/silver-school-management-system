@@ -1,12 +1,22 @@
 import type { NextConfig } from 'next';
-import path from 'path';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const cwd = process.cwd();
+const monorepoRoot = fs.existsSync(path.join(cwd, 'pnpm-workspace.yaml'))
+  ? cwd
+  : path.resolve(cwd, '../../');
+const useStandaloneOutput =
+  process.env.VERCEL !== '1' || process.env.NEXT_OUTPUT_STANDALONE === 'true';
 
 const nextConfig: NextConfig = {
-  output: 'standalone',
+  ...(useStandaloneOutput
+    ? { output: 'standalone', outputFileTracingRoot: monorepoRoot }
+    : {}),
   transpilePackages: ['@sdicusasa/shared'],
   serverExternalPackages: ['pg', 'cloudinary'],
   turbopack: {
-    root: path.resolve(process.cwd(), '../../'),
+    root: monorepoRoot,
   },
   images: {
     remotePatterns: [

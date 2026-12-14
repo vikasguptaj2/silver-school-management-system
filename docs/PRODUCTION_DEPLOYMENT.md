@@ -79,8 +79,10 @@ node scripts/verify-live-supabase.mjs
 ## 5. Primary Hosting: Vercel (`apps/web/vercel.json`)
 
 1. **Monorepo Build Settings**:
-   - **Root Directory:** `apps/web` (or run root `pnpm install --frozen-lockfile` + `pnpm build` when building from repository root). `apps/web/next.config.ts` compiles workspace `@sdicusasa/shared` directly (`transpilePackages`) and `package.json` pins `"engines": { "node": "22.x" }`.
+   - **Root Directory:** `apps/web` (or run root `pnpm install --frozen-lockfile` + `pnpm build` when building from repository root). `apps/web/next.config.ts` compiles workspace `@sdicusasa/shared` directly (`transpilePackages`) and `package.json` pins `"engines": { "node": "22.x" }` (also captured in `.nvmrc`; on Vercel, standalone output tracing is disabled automatically when `VERCEL=1` to avoid Next.js 16 monorepo path-doubling).
+   - **Package Manager (`pnpm@11.24.0`):** Because `pnpm-lock.yaml` uses `lockfileVersion: '9.0'` with pnpm 11 `packageManagerDependencies` and `allowBuilds`, set **`ENABLE_EXPERIMENTAL_COREPACK=1`** in Vercel Environment Variables and select **Node.js Version: `22.x`** in Vercel Project Settings -> Build & Deployment.
    - Set **every** required server variable in Vercel -> Project -> Settings -> Environment Variables (never commit `.env*` files):
+     - `ENABLE_EXPERIMENTAL_COREPACK=1` (ensures Vercel uses `pnpm@11.24.0` from `packageManager`)
      - `APP_ENV` (`staging` / `demo` / `production`), `NEXT_PUBLIC_APP_URL` (exact deployed HTTPS origin, required for CSRF origin checks and secure cookies)
      - `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `DATABASE_URL` (Supabase Transaction Pooler `:6543`), `DATABASE_SSL_MODE=verify-full`
      - `DATABASE_SSL_CA`: Paste the **full PEM content** of `prod-ca-2021.crt` (starting with `-----BEGIN CERTIFICATE-----`) directly in Vercel; do **not** put Windows-specific file paths in Vercel environment variables.
