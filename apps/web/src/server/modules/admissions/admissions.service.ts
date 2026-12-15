@@ -2425,6 +2425,7 @@ export async function provisionEnrolledStudentAccount(params: {
       fullName: `${info.first_name} ${info.last_name}`,
       phone: info.contact_phone,
       role: 'student',
+      existingUserId: info.profile_id,
       initialPassword: params.initialPassword,
       loginIdentifiers: [{ value: info.admission_number, type: 'admission_number' }],
     });

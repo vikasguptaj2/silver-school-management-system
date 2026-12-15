@@ -32,18 +32,18 @@ Hosted Supabase connection strings (`postgres` via `:5432` or `:6543` Supavisor)
 - **Verified Expiring Document Delivery:** Private documents (`delivery_mode = 'authenticated'`) require `/api/v1/media/[id]/access` short-lived HMAC-signed stream URLs (`DOCUMENT_ACCESS_TTL_SECONDS = 120`, `Cache-Control: private, no-store`). See [DOCUMENT_MANAGEMENT_ARCHITECTURE.md](./DOCUMENT_MANAGEMENT_ARCHITECTURE.md).
 - **Single Compact Session Authority:** Browser sessions use one HttpOnly `sms_session` cookie (`~200` bytes) backed by `public.user_sessions`. Supabase browser JWTs (`sb-*-auth-token*`) are never persisted or accepted as fallbacks.
 
-## 4. Concrete Transition Plan to a Least-Privilege `NOBYPASSRLS` Runtime Role
+## 4. Concrete Transition Plan & Isolated Rehearsal (`NOBYPASSRLS`)
 
-When ready to remove `BYPASSRLS` from the Next.js server runtime connection string in `production`, execute these four sequential engineering steps (never change runtime credentials on a live DB without staging rehearsal first):
+When ready to remove `BYPASSRLS` from the Next.js server runtime connection string in `production`, use [`supabase/staging_nobypassrls_rehearsal.sql`](../supabase/staging_nobypassrls_rehearsal.sql) and verify via [`scripts/rehearse-nobypassrls-runtime.mjs`](../scripts/rehearse-nobypassrls-runtime.mjs) against a disposable local or isolated staging database first (never change runtime credentials on a live DB without staging rehearsal first):
 
 1. **Create Dedicated Role (`sms_app_runtime`):**
    Provision a dedicated non-superuser PostgreSQL role with `NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`, grant `USAGE ON SCHEMA public, app_security`, grant `anon, authenticated TO sms_app_runtime` (preserving `SET LOCAL ROLE authenticated` / `anon` in `withRlsTransaction`), and reserve `postgres` exclusively for migrations and `provision-admin.mjs`.
-2. **Isolate Pre-Auth & Cross-Tenant Helpers Behind Scoped `SECURITY DEFINER` RPCs:**
+2. **Isolate Pre-Auth, Public & Cross-Tenant Helpers Behind Scoped `SECURITY DEFINER` RPCs:**
    Move the narrow unauthenticated or worker queries onto tightly scoped `SECURITY DEFINER` functions (with pinned `SET search_path = public, auth, pg_catalog` and `REVOKE ALL FROM PUBLIC, anon, authenticated; GRANT EXECUTE TO sms_app_runtime`):
-   - **Pre-Auth & Session Engine:** `login_identifiers` alias lookup, `profiles` login verification, `user_sessions` create/validate/touch/revoke, `rate_limit_buckets` sliding-window counters.
-   - **Public Admissions & Sequences:** active `schools` / `school_settings` / `document_requirements` lookup, `admission_drafts` issue/verify, public `admissions` submission + `app_next_sequence_number`.
-   - **Cron Background Workers:** `outbox_events` claim/lease/complete and `job_runs` insert.
-3. **Switch `withTransaction` Domain Writes to Scoped JWT Context or Role-Validated RPCs:**
-   Set `request.jwt.claim.sub` + `SET LOCAL ROLE authenticated` inside authenticated `withTransaction` mutations once explicit `INSERT`/`UPDATE` service policies (or security-definer domain wrappers) are enabled exclusively for server-side controlled roles.
+   - **Pre-Auth & Session Engine (`auth.service.ts`, `pool.ts`):** `login_identifiers` alias lookup, `profiles` lookup/update, `school_memberships`/`schools` context check, `user_sessions` create/validate/touch/switch/revoke, `rate_limit_buckets` sliding-window counters, `idempotency_keys` claim/complete.
+   - **Public Website & Admissions (`media.service.ts`, `admissions.service.ts`, `ops.service.ts`):** route public reads (`notices`, `events`, `gallery_*`, `school_settings`) through `SET LOCAL ROLE anon`; wrap unauthenticated `admission_drafts`, public `admissions` INSERT, `contact_inquiries`, and `app_next_sequence_number` behind validated RPCs.
+   - **Cron Background Workers & Webhooks (`/api/cron/*`, `/api/webhooks/razorpay`):** wrap `job_runs`, `outbox_events` claim/lease/complete, `payment_webhook_events` ingest, `cleanupExpiredDraftsAndOrphanMedia`, and `reconcileStaleUpiPaymentsJob` inside dedicated `SECURITY DEFINER` worker functions granted strictly to `sms_app_runtime`.
+3. **Switch `withTransaction` Domain Writes to Scoped JWT Context + Server-Role Policies:**
+   Propagate `request.jwt.claim.sub` and transaction GUC markers inside authenticated `withTransaction` mutations under narrow `TO sms_app_runtime` policies (preserving zero direct writes for `anon` and `authenticated`).
 4. **Staging Verification Gate:**
-   Run `node scripts/verify-live-supabase.mjs` against staging and confirm `Runtime DB role: sms_app_runtime (super=false, bypassrls=false)`, followed by full E2E and `scripts/verify-school-lifecycle.mjs`, before swapping production `DATABASE_URL`.
+   Run `node scripts/rehearse-nobypassrls-runtime.mjs` and `node scripts/verify-live-supabase.mjs` against staging and confirm `sms_app_runtime` has `rolsuper=false` and `rolbypassrls=false`, followed by full E2E and `scripts/verify-school-lifecycle.mjs`, before swapping production `DATABASE_URL`.

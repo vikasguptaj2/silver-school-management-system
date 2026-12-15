@@ -900,4 +900,37 @@ describe('Three Login Options Role Validation, Temp Credentials & Razorpay Defer
     expect(prevNorm.periodKey).toBe('2025-04');
     expect(isStructureCompatibleWithPeriod('monthly', prevNorm.periodKey)).toBe(true);
   });
+
+  it('verifies Migration 012 rollover graduation fix, staging NOBYPASSRLS plan, and deployment doc parity', () => {
+    const repoRootDir = path.resolve(process.cwd(), '..', '..');
+    const mig12Path = path.join(
+      repoRootDir,
+      'supabase',
+      'migrations',
+      '202612150001_sms2_graduation_rollover.sql'
+    );
+    const rehearsalSqlPath = path.join(repoRootDir, 'supabase', 'staging_nobypassrls_rehearsal.sql');
+    const prodDocPath = path.join(repoRootDir, 'docs', 'PRODUCTION_DEPLOYMENT.md');
+    const demoGuidePath = path.join(repoRootDir, 'docs', 'CLIENT_DEMO_WALKTHROUGH.md');
+
+    const mig12Sql = fs.readFileSync(mig12Path, 'utf8');
+    expect(mig12Sql).toContain('CREATE OR REPLACE FUNCTION public.app_activate_academic_session');
+    expect(mig12Sql).toContain("to_status = 'graduated_prepared'");
+    expect(mig12Sql).toContain("SET status = 'graduated'");
+    expect(mig12Sql).toContain("identity_status = 'graduated'");
+    expect(mig12Sql).toContain('REVOKE ALL ON FUNCTION public.app_activate_academic_session(uuid, uuid, uuid) FROM PUBLIC, anon, authenticated');
+
+    const rehearsalSql = fs.readFileSync(rehearsalSqlPath, 'utf8');
+    expect(rehearsalSql).toContain('NOBYPASSRLS');
+    expect(rehearsalSql).toContain('GRANT anon, authenticated TO sms_app_runtime');
+    expect(rehearsalSql).toContain('Do NOT weaken any anon or authenticated RLS policy');
+
+    const prodDoc = fs.readFileSync(prodDocPath, 'utf8');
+    expect(prodDoc).toContain('202612150001_sms2_graduation_rollover.sql');
+    expect(prodDoc).toContain('Node.js');
+
+    const demoGuide = fs.readFileSync(demoGuidePath, 'utf8');
+    expect(demoGuide).toContain('/admin/setup');
+    expect(demoGuide).toContain('/admin/promotion');
+  });
 });

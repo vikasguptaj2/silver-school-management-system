@@ -45,6 +45,7 @@ interface BulkImportPreview {
   validRows?: number;
   totalRows?: number;
   failedRows?: number;
+  errorReportJson?: Array<{ rowNumber?: number; message?: string }>;
 }
 
 export default function AdminStudentsPage() {
@@ -122,6 +123,7 @@ export default function AdminStudentsPage() {
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [importCsvText, setImportCsvText] = useState('');
   const [importSectionId, setImportSectionId] = useState('');
+  const [importProvisionAccounts, setImportProvisionAccounts] = useState(false);
   const [importPreview, setImportPreview] = useState<BulkImportPreview | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -614,7 +616,7 @@ export default function AdminStudentsPage() {
       const res = await api.students.bulkImport({
         academicSessionId: activeSess.id,
         dryRun,
-        provisionAccounts: true,
+        provisionAccounts: importProvisionAccounts,
         rows,
       });
       setImportPreview(res.data);
@@ -1228,9 +1230,32 @@ export default function AdminStudentsPage() {
             placeholder="Rohan, Sharma, 2013-06-15, male, 9876543210, 14"
             className="w-full p-3 rounded-xl border border-slate-200 font-mono text-xs"
           />
+          <label className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={importProvisionAccounts}
+              onChange={(e) => setImportProvisionAccounts(e.target.checked)}
+              className="mt-0.5 rounded border-amber-400"
+            />
+            <span>
+              <strong>Provision student portal login accounts now</strong> (optional; applies only to newly created student records and never alters existing accounts or passwords)
+            </span>
+          </label>
           {importPreview && (
-            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-              Preview: Valid {importPreview.validRows ?? 0} / Total {importPreview.totalRows ?? 0} • Errors: {importPreview.failedRows ?? 0}
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+              <div className="font-medium text-slate-800">
+                Preview: Valid {importPreview.validRows ?? 0} / Total {importPreview.totalRows ?? 0} • Errors: {importPreview.failedRows ?? 0}
+              </div>
+              {Array.isArray(importPreview.errorReportJson) && importPreview.errorReportJson.length > 0 && (
+                <ul className="max-h-36 overflow-y-auto space-y-1 text-red-700 list-disc pl-4">
+                  {importPreview.errorReportJson.map((errItem, idx) => (
+                    <li key={`${errItem.rowNumber ?? idx}-${idx}`}>
+                      {errItem.rowNumber ? `Row ${errItem.rowNumber}: ` : ''}
+                      {errItem.message || 'Validation error'}
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           )}
           <div className="flex justify-end gap-2">

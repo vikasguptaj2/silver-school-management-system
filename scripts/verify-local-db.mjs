@@ -245,6 +245,32 @@ async function main() {
           [SCHOOL_A, oldEnr.student_id, futSess.rows[0].id, futOff.rows[0].id, futSec.rows[0].id, oldEnr.id]
         );
 
+        // Also stage a draft rollover graduation for a second active student to verify Migration 012 finalization
+        const gradEnrRes = await client.query(
+          `SELECT id, student_id, class_offering_id, section_id, status
+           FROM public.student_enrollments
+           WHERE school_id = $1 AND status = 'active' AND student_id <> $2
+           LIMIT 1`,
+          [SCHOOL_A, oldEnr.student_id]
+        );
+        const gradEnr = gradEnrRes.rows[0] ?? null;
+        if (gradEnr) {
+          await client.query(
+            `INSERT INTO public.enrollment_events (
+               school_id, enrollment_id, event_type, effective_date,
+               from_offering_id, from_section_id, from_status, to_status, reason, actor_id
+             ) VALUES ($1, $2, 'prepared', '2098-04-01'::date, $3, $4, $5, 'graduated_prepared', 'Scheduled rollover graduation check', $6)`,
+            [
+              SCHOOL_A,
+              gradEnr.id,
+              gradEnr.class_offering_id,
+              gradEnr.section_id,
+              gradEnr.status,
+              'aaaaaaaa-0001-0001-0001-000000000001',
+            ]
+          );
+        }
+
         await client.query(
           `SELECT public.app_activate_academic_session($1, $2, $3)`,
           [SCHOOL_A, futSess.rows[0].id, 'aaaaaaaa-0001-0001-0001-000000000001']
@@ -263,6 +289,20 @@ async function main() {
         assert(row.prep_enr_status === 'active', `Expected prepared enrollment active, got ${row.prep_enr_status}`);
         assert(row.old_sess_status === 'closing', `Expected old session closing, got ${row.old_sess_status}`);
         assert(row.settings_sess === '2098-99', `Expected settings academicSession synced to 2098-99, got ${row.settings_sess}`);
+
+        if (gradEnr) {
+          const gradCheck = await client.query(
+            `SELECT
+               (SELECT status FROM public.student_enrollments WHERE id = $1) AS enr_status,
+               (SELECT identity_status FROM public.students WHERE id = $2) AS stu_status,
+               (SELECT count(*)::int FROM public.enrollment_events WHERE enrollment_id = $1 AND event_type = 'graduated') AS grad_events`,
+            [gradEnr.id, gradEnr.student_id]
+          );
+          const gRow = gradCheck.rows[0];
+          assert(gRow.enr_status === 'graduated', `Expected scheduled rollover enrollment graduated, got ${gRow.enr_status}`);
+          assert(gRow.stu_status === 'graduated', `Expected scheduled rollover student graduated, got ${gRow.stu_status}`);
+          assert(Number(gRow.grad_events) === 1, `Expected 1 graduated event after rollover, got ${gRow.grad_events}`);
+        }
       }
       await client.query('ROLLBACK');
     } catch (err) {

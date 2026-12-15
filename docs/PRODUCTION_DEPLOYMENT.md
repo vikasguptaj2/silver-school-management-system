@@ -36,9 +36,9 @@
 
 ---
 
-## 3. Canonical Database Migrations (All 11 Ordered Files)
+## 3. Canonical Database Migrations (All 12 Ordered Files)
 
-Apply all **eleven canonical migration files** in order on your isolated target Supabase project (never run `supabase/local_postgres_init.sql` or `supabase/seed.sql` against hosted/production Supabase):
+Apply all **twelve canonical migration files** in order on your isolated target Supabase project (never run `supabase/local_postgres_init.sql` or `supabase/seed.sql` against hosted/production Supabase):
 
 1. `supabase/migrations/202612080001_sms2_core_schema.sql`
 2. `supabase/migrations/202612080002_sms2_finance_media_ops.sql`
@@ -51,6 +51,7 @@ Apply all **eleven canonical migration files** in order on your isolated target 
 9. `supabase/migrations/202612140002_sms2_security_boundary_audit.sql`
 10. `supabase/migrations/202612140003_sms2_razorpay_production_hardening.sql`
 11. `supabase/migrations/202612140004_sms2_refund_env_and_audit_integrity.sql`
+12. `supabase/migrations/202612150001_sms2_graduation_rollover.sql`
 
 Remote Supabase CLI push example (Windows PowerShell 5.1; supports `--remote` when PAT is set or `--db-url $dbUrl` direct connection):
 
@@ -124,17 +125,19 @@ Before production launch or major annual upgrades, rehearse backup restoration i
 1. **Snapshot / Backup Export:** Confirm automated daily backups + PITR are active in Supabase Dashboard -> Database -> Backups, and export a manual logical verification backup (`pg_dump --format=custom --no-owner --no-acl --file=backup_staging.dump "$SOURCE_DB_URL"`).
 2. **Isolated Target Restore:** Create an empty disposable database (isolated local Postgres container or temporary staging Supabase project) with SSL configured, and restore (`pg_restore --no-owner --no-acl --dbname="$RECOVERY_DB_URL" backup_staging.dump`).
 3. **Verify Integrity & Row Parity:** Run migration/security checks and row-count queries against `$RECOVERY_DB_URL`:
-   - Confirm `supabase_migrations.schema_migrations` lists all 11 canonical versions (`202612080001` through `202612140004`).
+   - Confirm `supabase_migrations.schema_migrations` lists all 12 canonical versions (`202612080001` through `202612150001`).
    - Confirm all `public` tables have `relrowsecurity = true` (`verify-live-supabase.mjs` / `verify-local-db.mjs`).
    - Spot-check record parity across `schools`, `academic_sessions`, `students`, `student_enrollments`, `fee_payments`, `receipts`, `report_cards`, `media_assets`, and verify sample private document stream tokens and official fee receipt rendering against an isolated app instance pointed at `$RECOVERY_DB_URL`.
 4. **Tear Down Disposal Target:** Drop or delete the disposable recovery instance after recording the rehearsal date, duration, RTO/RPO, and verifier output in release notes.
 
 ---
 
-## 8. Commercial Razorpay UPI Go-Live Reference
+## 8. Secret Rotation & Commercial Go-Live Checklist
 
-Refer to [PAYMENT_STATE_MACHINE_AND_RAZORPAY_RUNBOOK.md](./PAYMENT_STATE_MACHINE_AND_RAZORPAY_RUNBOOK.md) and [DATABASE_SECURITY_MODEL.md](./DATABASE_SECURITY_MODEL.md) for:
-- Payment/Refund state machines & async `refund.processed` / `refund.failed` handling
-- Public website merchant compliance URLs (`/privacy`, `/terms`, `/refund-policy`, `/about`, `/contact`)
-- Webhook configuration, secret rotation (`RAZORPAY_PREVIOUS_WEBHOOK_SECRET`), and Test Mode verification script (`scripts/verify-razorpay-testmode.mjs`)
-- Staging `NOBYPASSRLS` (`sms_app_runtime`) database user transition steps prior to production cutover
+1. **Runtime Parity (Local & CI):** Keep Node `22.x` LTS aligned with `.nvmrc` and `package.json` (`engines.node: "22.x"`). Note any host running Node 24 (`[WARN] Unsupported engine`) is strictly non-parity for release sign-off until tested on Node `22.x`.
+2. **Pre-Commercial Credential Rotation:** Rotate before production cutover without breaking active data:
+   - `AUTH_COOKIE_SECRET` (>= 32 cryptographic random bytes; invalidates existing active cookie signatures cleanly so staff re-authenticate).
+   - `CRON_SECRET` (>= 32 cryptographic random bytes).
+   - `CLOUDINARY_API_SECRET` & `SUPABASE_SECRET_KEY` (only via Vercel Environment Variables + synchronized hosting secrets).
+   - `RAZORPAY_WEBHOOK_SECRET` with 24–48 hour overlap using `RAZORPAY_PREVIOUS_WEBHOOK_SECRET`.
+3. **Commercial Razorpay UPI Go-Live Reference:** Refer to [PAYMENT_STATE_MACHINE_AND_RAZORPAY_RUNBOOK.md](./PAYMENT_STATE_MACHINE_AND_RAZORPAY_RUNBOOK.md), [DATABASE_SECURITY_MODEL.md](./DATABASE_SECURITY_MODEL.md), and [CLIENT_DEMO_WALKTHROUGH.md](./CLIENT_DEMO_WALKTHROUGH.md).

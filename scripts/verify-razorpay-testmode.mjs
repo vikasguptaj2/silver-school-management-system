@@ -6,9 +6,9 @@ import { extractSupabaseUrlProjectRef } from './lib/demo-seed-guard.mjs';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 
-function parseArgs() {
+export function parseArgs(argv = process.argv.slice(2)) {
   const args = {};
-  for (const token of process.argv.slice(2)) {
+  for (const token of argv) {
     if (!token.startsWith('--')) continue;
     const eq = token.indexOf('=');
     if (eq === -1) args[token.slice(2)] = 'true';
@@ -17,7 +17,7 @@ function parseArgs() {
   return args;
 }
 
-async function loadLocalEnvIfUnset() {
+export async function loadLocalEnvIfUnset(env = process.env) {
   const candidates = [
     path.join(repoRoot, 'apps', 'web', '.env.local'),
     path.join(repoRoot, '.env.local'),
@@ -35,7 +35,7 @@ async function loadLocalEnvIfUnset() {
         if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
           val = val.slice(1, -1);
         }
-        if (!(key in process.env)) process.env[key] = val;
+        if (!(key in env)) env[key] = val;
       }
       break;
     } catch {
@@ -77,8 +77,9 @@ async function promptLine(question, { hidden = false } = {}) {
 }
 
 class SessionClient {
-  constructor(baseUrl) {
+  constructor(baseUrl, fetchImpl = globalThis.fetch) {
     this.baseUrl = baseUrl.replace(/\/$/, '');
+    this.fetchImpl = fetchImpl;
     this.jar = new Map();
   }
 
@@ -87,7 +88,7 @@ class SessionClient {
       .map(([k, v]) => `${k}=${v}`)
       .join('; ');
     const method = (options.method || 'GET').toUpperCase();
-    const res = await fetch(`${this.baseUrl}${routePath}`, {
+    const res = await this.fetchImpl(`${this.baseUrl}${routePath}`, {
       ...options,
       method,
       headers: {
@@ -97,7 +98,8 @@ class SessionClient {
         ...(options.headers || {}),
       },
     });
-    const setCookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+    const setCookies =
+      res.headers && typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
     for (const raw of setCookies) {
       const [nv] = raw.split(';').map((p) => p.trim());
       const eq = nv.indexOf('=');
@@ -118,21 +120,41 @@ class SessionClient {
   }
 }
 
-const STAGES = [
+export const STAGES = [
   { id: 1, key: 'config_smoke', label: 'Config, health & merchant compliance smoke' },
   { id: 2, key: 'auth_finance', label: 'Authenticated finance reconciliation & school isolation' },
   { id: 3, key: 'order_creation', label: 'Sandbox UPI order creation' },
   { id: 4, key: 'supervised_checkout', label: 'Supervised test-mode checkout completion' },
   { id: 5, key: 'captured_verify', label: 'Server capture signature verify & ledger post' },
-  { id: 6, key: 'webhook_delivery', label: 'Signed webhook delivery & replay idempotency' },
+  { id: 6, key: 'synthetic_webhook_replay', label: 'Synthetic signed-webhook & replay verification' },
   { id: 7, key: 'receipt_generation', label: 'Official receipt generation & integrity' },
   { id: 8, key: 'refund_completion', label: 'Full/partial sandbox refund completion' },
   { id: 9, key: 'ledger_reconciliation', label: 'Ledger reconciliation & estimated net proceeds' },
 ];
 
-async function main() {
-  const args = parseArgs();
-  await loadLocalEnvIfUnset();
+export const PROVIDER_WEBHOOK_DELIVERY_STAGE = {
+  key: 'provider_webhook_delivery',
+  label: 'Provider Razorpay Dashboard -> payment_webhook_events delivery',
+};
+
+function isValidProviderWebhookEventId(value) {
+  const id = String(value || '').trim();
+  if (!id || !id.startsWith('evt_')) return false;
+  if (id.startsWith('evt_sandbox_') || id.startsWith('evt_probe_')) return false;
+  return id.length >= 10;
+}
+
+export async function runSandboxVerification(options = {}) {
+  const args = options.args ?? parseArgs();
+  const env = options.env ?? process.env;
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const promptFn = options.promptFn ?? promptLine;
+  const log = options.log ?? console.log;
+  const throwOnFailure = options.throwOnFailure ?? true;
+
+  if (options.loadLocalEnv) {
+    await loadLocalEnvIfUnset(env);
+  }
 
   if ('admin-password' in args || 'password' in args) {
     throw new Error(
@@ -141,16 +163,17 @@ async function main() {
   }
 
   const smokeOnly = args['smoke-only'] === 'true';
-  const baseUrl = String(args['base-url'] || process.env.NEXT_PUBLIC_APP_URL || 'http://127.0.0.1:3000').replace(/\/$/, '');
+  const baseUrl = String(args['base-url'] || env.NEXT_PUBLIC_APP_URL || 'http://127.0.0.1:3000').replace(/\/$/, '');
   const requestedProjectRef = String(args['project-ref'] || '').trim().toLowerCase();
   const requestedSchoolCode = String(args['school-code'] || '').trim().toUpperCase();
-  const keyId = (process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID || '').trim();
-  const appEnv = (process.env.APP_ENV || 'local').trim().toLowerCase();
-  const configuredRef = extractSupabaseUrlProjectRef(process.env.NEXT_PUBLIC_SUPABASE_URL || '');
+  const authorizeSandboxWrites = args['authorize-sandbox-writes'] === 'true';
+  const keyId = (env.NEXT_PUBLIC_RAZORPAY_KEY_ID || '').trim();
+  const appEnv = (env.APP_ENV || 'local').trim().toLowerCase();
+  const configuredRef = extractSupabaseUrlProjectRef(env.NEXT_PUBLIC_SUPABASE_URL || '');
 
   assert(appEnv !== 'production', 'verify-razorpay-testmode.mjs cannot run against APP_ENV=production');
   assert(!keyId.startsWith('rzp_live_'), 'Live Razorpay key detected; only rzp_test_* is allowed in sandbox verification');
-  if (requestedProjectRef && configuredRef && requestedProjectRef !== configuredRef) {
+  if (requestedProjectRef && requestedProjectRef !== 'local' && configuredRef && requestedProjectRef !== configuredRef) {
     throw new Error(
       `ISOLATED TARGET MISMATCH: --project-ref (${requestedProjectRef}) !== configured NEXT_PUBLIC_SUPABASE_URL ref (${configuredRef}).`
     );
@@ -161,20 +184,48 @@ async function main() {
   );
   const recordStage = (key, status, detail) => {
     stageResults[key] = { ...stageResults[key], status, detail };
-    console.log(`  [${status}] Stage ${stageResults[key].id}/9 (${stageResults[key].label}): ${detail}`);
+    log(`  [${status}] Stage ${stageResults[key].id}/9 (${stageResults[key].label}): ${detail}`);
   };
 
-  console.log(`\nRunning 9-Stage Razorpay Sandbox Verification against ${baseUrl} (mode=${smokeOnly ? 'smoke-only' : 'full'})...\n`);
+  let providerWebhookDelivery = {
+    ...PROVIDER_WEBHOOK_DELIVERY_STAGE,
+    status: 'NOT_VERIFIED',
+    detail:
+      'Synthetic HMAC webhook tests do not verify live Razorpay Dashboard webhook delivery. Confirm event delivery in Razorpay Dashboard & payment_webhook_events and supply --provider-webhook-verified=true --provider-webhook-event-id=<evt_...> if corroborated.',
+  };
 
-  const anon = new SessionClient(baseUrl);
+  log(`\nRunning 9-Stage Razorpay Sandbox Verification against ${baseUrl} (mode=${smokeOnly ? 'smoke-only' : 'full'})...\n`);
+
+  const anon = new SessionClient(baseUrl, fetchImpl);
   let healthData = null;
+  let stage1Passed = false;
 
   // Stage 1: Config, health & merchant compliance smoke
   try {
     const health = await anon.call('/api/v1/health');
     assert(health.status === 200, `/api/v1/health returned HTTP ${health.status}`);
-    healthData = health.body?.data;
-    assert(healthData?.appEnv !== 'production', 'Target reports appEnv=production');
+    healthData = health.body?.data ?? null;
+    assert(healthData && typeof healthData === 'object', '/api/v1/health response missing data payload');
+    assert(healthData.appEnv !== 'production', 'Target reports appEnv=production');
+    assert(healthData.database === 'connected', `Target database is '${healthData.database || 'unknown'}'`);
+    assert(healthData.databaseTls?.verified !== false, 'Target database TLS verification is disabled');
+    assert(healthData.integrations?.razorpayMode !== 'live', 'Target reports razorpayMode=live');
+
+    if (requestedProjectRef) {
+      const expectedIdentity = requestedProjectRef === 'local' ? 'local' : `supabase:${requestedProjectRef}`;
+      assert(
+        healthData.databaseIdentity === expectedIdentity,
+        `Target databaseIdentity mismatch: expected ${expectedIdentity}, got ${healthData.databaseIdentity || 'null'}`
+      );
+    }
+
+    if (requestedSchoolCode) {
+      const targetSchoolCode = String(healthData.schoolCode || '').toUpperCase();
+      assert(
+        targetSchoolCode === requestedSchoolCode,
+        `Target schoolCode mismatch: expected ${requestedSchoolCode}, got ${targetSchoolCode || 'null'}`
+      );
+    }
 
     for (const policyRoute of ['/privacy', '/terms', '/refund-policy', '/about', '/contact']) {
       const r = await anon.call(policyRoute);
@@ -196,26 +247,36 @@ async function main() {
       `Expected 401/503 on tampered webhook, got HTTP ${badWebhook.status}`
     );
 
+    stage1Passed = true;
     recordStage(
       'config_smoke',
       'PASSED',
-      `appEnv=${healthData.appEnv}, onlinePaymentActivated=${healthData.integrations?.onlinePaymentActivated}, webhookGuard=${badWebhook.status}`
+      `appEnv=${healthData.appEnv}, db=${healthData.databaseIdentity || 'unknown'}, school=${healthData.schoolCode || 'unknown'}, razorpayMode=${healthData.integrations?.razorpayMode ?? 'unset'}, onlinePaymentActivated=${healthData.integrations?.onlinePaymentActivated}, webhookGuard=${badWebhook.status}`
     );
   } catch (err) {
+    stage1Passed = false;
     recordStage('config_smoke', 'FAILED', err instanceof Error ? err.message : String(err));
   }
 
   // Stage 2: Authenticated Finance Read & Target Isolation
-  const admin = new SessionClient(baseUrl);
+  // loggedIn remains false until login + /auth/me + school verification + reconciliations ALL pass.
+  const admin = new SessionClient(baseUrl, fetchImpl);
+  let sessionOpened = false;
   let loggedIn = false;
-  const adminEmail = String(args['admin-email'] || process.env.E2E_ADMIN_EMAIL || '').trim();
-  let adminPassword = String(process.env.E2E_ADMIN_PASSWORD || '');
+  const adminEmail = String(args['admin-email'] || env.E2E_ADMIN_EMAIL || '').trim();
+  let adminPassword = String(env.E2E_ADMIN_PASSWORD || '');
 
-  if (adminEmail && !adminPassword && !smokeOnly && process.stdin.isTTY) {
-    adminPassword = await promptLine(`Enter password for ${adminEmail}: `, { hidden: true });
+  if (stage1Passed && adminEmail && !adminPassword && !smokeOnly && process.stdin.isTTY) {
+    adminPassword = await promptFn(`Enter password for ${adminEmail}: `, { hidden: true });
   }
 
-  if (!adminEmail || !adminPassword) {
+  if (!stage1Passed) {
+    recordStage(
+      'auth_finance',
+      smokeOnly ? 'SKIPPED' : 'NOT_VERIFIED',
+      'Blocked because Stage 1 config/health/compliance verification failed.'
+    );
+  } else if (!adminEmail || !adminPassword) {
     recordStage(
       'auth_finance',
       smokeOnly ? 'SKIPPED' : 'NOT_VERIFIED',
@@ -235,11 +296,12 @@ async function main() {
         }),
       });
       assert(login.status === 200, `Admin login failed (${login.status})`);
-      loggedIn = true;
+      sessionOpened = true;
 
       const me = await admin.call('/api/v1/auth/me');
       assert(me.status === 200, `/api/v1/auth/me returned ${me.status}`);
       const activeSchoolCode = String(me.body?.data?.user?.schoolCode || '').toUpperCase();
+      assert(Boolean(activeSchoolCode), 'Authenticated actor has no active schoolCode');
       if (requestedSchoolCode) {
         assert(
           activeSchoolCode === requestedSchoolCode,
@@ -250,17 +312,19 @@ async function main() {
       const recon = await admin.call('/api/v1/fees/reconciliations');
       assert(recon.status === 200 && recon.body?.data?.upiSummary !== undefined, 'GET /api/v1/fees/reconciliations failed');
       const s = recon.body.data.upiSummary;
+      loggedIn = true;
       recordStage(
         'auth_finance',
         'PASSED',
-        `School=${activeSchoolCode || 'resolved'}, gross=${s.grossPaise}, estProceeds=${s.estimatedNetProceedsAfterRefundsPaise ?? s.netSettlementPaise}`
+        `School=${activeSchoolCode}, gross=${s.grossPaise}, estProceeds=${s.estimatedNetProceedsAfterRefundsPaise ?? s.netSettlementPaise}`
       );
     } catch (err) {
+      loggedIn = false;
       recordStage('auth_finance', 'FAILED', err instanceof Error ? err.message : String(err));
     }
   }
 
-  // Remaining Stages 3..9
+  // Remaining Stages 3..9 — Strict pre-write gates prevent ALL financial mutations if any gate fails.
   const studentId = String(args['student-id'] || '').trim();
   const studentFeeId = String(args['student-fee-id'] || '').trim();
   const amountPaise = Number(args['amount-paise'] || '100');
@@ -272,12 +336,43 @@ async function main() {
     }
   };
 
+  const expectedDbIdentity = requestedProjectRef === 'local' ? 'local' : `supabase:${requestedProjectRef}`;
+
   if (smokeOnly) {
     markRemaining('Skipped intentionally because --smoke-only=true.', 'SKIPPED');
+  } else if (!stage1Passed) {
+    markRemaining('Blocked: Stage 1 config/health/compliance verification failed.', 'NOT_VERIFIED');
   } else if (!loggedIn) {
-    markRemaining('Requires completed Stage 2 authentication.', 'NOT_VERIFIED');
+    markRemaining(
+      stageResults.auth_finance.status === 'FAILED'
+        ? 'Blocked: Stage 2 authentication/school/reconciliation verification failed.'
+        : 'Requires completed Stage 2 authentication & finance verification.',
+      'NOT_VERIFIED'
+    );
   } else if (!requestedProjectRef || !requestedSchoolCode) {
     markRemaining('Requires explicit --project-ref=<ref> and --school-code=<code> for sandbox writes.', 'FAILED');
+  } else if (!authorizeSandboxWrites) {
+    markRemaining(
+      'Requires explicit --authorize-sandbox-writes=true flag before executing sandbox financial writes.',
+      'FAILED'
+    );
+  } else if (healthData?.appEnv === 'production') {
+    markRemaining('Blocked: Target /api/v1/health reports appEnv=production.', 'FAILED');
+  } else if (healthData?.databaseIdentity !== expectedDbIdentity) {
+    markRemaining(
+      `Blocked: Target databaseIdentity (${healthData?.databaseIdentity || 'null'}) does not match --project-ref (${expectedDbIdentity}).`,
+      'FAILED'
+    );
+  } else if (String(healthData?.schoolCode || '').toUpperCase() !== requestedSchoolCode) {
+    markRemaining(
+      `Blocked: Target schoolCode (${healthData?.schoolCode || 'null'}) does not match --school-code (${requestedSchoolCode}).`,
+      'FAILED'
+    );
+  } else if (healthData?.integrations?.razorpayMode !== 'test') {
+    markRemaining(
+      `Blocked: Target razorpayMode is '${healthData?.integrations?.razorpayMode ?? 'unset'}' (must be 'test' for sandbox writes).`,
+      'FAILED'
+    );
   } else if (!healthData?.integrations?.onlinePaymentActivated) {
     markRemaining('ENABLE_ONLINE_PAYMENT is disabled on target server (cash-only mode active).', 'NOT_VERIFIED');
   } else if (!studentId || !studentFeeId) {
@@ -300,13 +395,13 @@ async function main() {
       recordStage('order_creation', 'FAILED', err instanceof Error ? err.message : String(err));
     }
 
-    let checkoutPaymentId = String(args['razorpay-payment-id'] || process.env.E2E_RAZORPAY_PAYMENT_ID || '').trim();
-    let checkoutSignature = String(args['razorpay-signature'] || process.env.E2E_RAZORPAY_SIGNATURE || '').trim();
+    let checkoutPaymentId = String(args['razorpay-payment-id'] || env.E2E_RAZORPAY_PAYMENT_ID || '').trim();
+    let checkoutSignature = String(args['razorpay-signature'] || env.E2E_RAZORPAY_SIGNATURE || '').trim();
 
     if (createdOrder && (!checkoutPaymentId || !checkoutSignature) && args['interactive'] === 'true' && process.stdin.isTTY) {
-      console.log(`\n  Interactive Checkout Instructions: complete Razorpay test UPI payment for order ${createdOrder.orderId} (${amountPaise} paise).`);
-      checkoutPaymentId = await promptLine('  Enter resulting razorpay_payment_id (pay_...): ');
-      checkoutSignature = await promptLine('  Enter resulting razorpay_signature: ');
+      log(`\n  Interactive Checkout Instructions: complete Razorpay test UPI payment for order ${createdOrder.orderId} (${amountPaise} paise).`);
+      checkoutPaymentId = await promptFn('  Enter resulting razorpay_payment_id (pay_...): ');
+      checkoutSignature = await promptFn('  Enter resulting razorpay_signature: ');
     }
 
     if (!createdOrder || !checkoutPaymentId || !checkoutSignature) {
@@ -338,8 +433,8 @@ async function main() {
         recordStage('captured_verify', 'FAILED', err instanceof Error ? err.message : String(err));
       }
 
-      // Stage 6: Live Signed Webhook Delivery (if webhook secret configured locally for sandbox script)
-      const webhookSecret = (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
+      // Stage 6: Synthetic Signed-Webhook & Replay Verification (explicitly distinct from live provider delivery)
+      const webhookSecret = (env.RAZORPAY_WEBHOOK_SECRET || '').trim();
       if (postedPayment && webhookSecret) {
         try {
           const whPayload = JSON.stringify({
@@ -372,13 +467,17 @@ async function main() {
             headers: { 'x-razorpay-signature': whSig, 'x-razorpay-event-id': whEvtId },
             body: whPayload,
           });
-          assert(wh1.status === 200 && wh2.status === 200 && wh2.body?.data?.duplicate === true, 'Webhook idempotency check failed');
-          recordStage('webhook_delivery', 'PASSED', `Delivered and idempotently deduplicated (${whEvtId})`);
+          assert(wh1.status === 200 && wh2.status === 200 && wh2.body?.data?.duplicate === true, 'Synthetic webhook replay idempotency check failed');
+          recordStage('synthetic_webhook_replay', 'PASSED', `Synthetic HMAC webhook accepted and replayed idempotently (${whEvtId})`);
         } catch (err) {
-          recordStage('webhook_delivery', 'FAILED', err instanceof Error ? err.message : String(err));
+          recordStage('synthetic_webhook_replay', 'FAILED', err instanceof Error ? err.message : String(err));
         }
       } else {
-        recordStage('webhook_delivery', 'NOT_VERIFIED', 'Requires captured payment and RAZORPAY_WEBHOOK_SECRET to verify live webhook delivery.');
+        recordStage(
+          'synthetic_webhook_replay',
+          'NOT_VERIFIED',
+          'Requires captured payment and RAZORPAY_WEBHOOK_SECRET for synthetic HMAC & replay verification.'
+        );
       }
 
       // Stage 7: Official Receipt Generation
@@ -435,39 +534,75 @@ async function main() {
     }
   }
 
-  if (loggedIn) {
+  // Independent tracking of real Razorpay Dashboard -> payment_webhook_events delivery.
+  // Never marked PASSED by synthetic HMAC tests.
+  if (stage1Passed && loggedIn && args['provider-webhook-verified'] === 'true') {
+    const providerEventId = String(args['provider-webhook-event-id'] || '').trim();
+    if (isValidProviderWebhookEventId(providerEventId)) {
+      providerWebhookDelivery = {
+        ...PROVIDER_WEBHOOK_DELIVERY_STAGE,
+        status: 'PASSED',
+        detail: `Operator confirmed Razorpay Dashboard event ${providerEventId} in payment_webhook_events.`,
+      };
+    } else {
+      providerWebhookDelivery = {
+        ...PROVIDER_WEBHOOK_DELIVERY_STAGE,
+        status: 'FAILED',
+        detail: 'Invalid or synthetic --provider-webhook-event-id supplied; real provider evt_... ID required.',
+      };
+    }
+  }
+
+  if (sessionOpened) {
     await admin.call('/api/v1/auth/logout', { method: 'POST', body: JSON.stringify({}) }).catch(() => undefined);
   }
 
   const allStatuses = STAGES.map((st) => stageResults[st.key].status);
   const passedCount = allStatuses.filter((s) => s === 'PASSED').length;
-  const failedCount = allStatuses.filter((s) => s === 'FAILED').length;
+  const failedCount = allStatuses.filter((s) => s === 'FAILED').length + (providerWebhookDelivery.status === 'FAILED' ? 1 : 0);
   const skippedCount = allStatuses.filter((s) => s === 'SKIPPED').length;
   const notVerifiedCount = allStatuses.filter((s) => s === 'NOT_VERIFIED').length;
 
-  console.log('\n=== Razorpay 9-Stage Sandbox Verification Summary ===');
+  log('\n=== Razorpay 9-Stage Sandbox Verification Summary ===');
   for (const st of STAGES) {
     const r = stageResults[st.key];
-    console.log(`   Stage ${st.id}/9 [${r.status.padEnd(12)}] ${st.label}`);
+    log(`   Stage ${st.id}/9 [${r.status.padEnd(12)}] ${st.label}`);
   }
-  console.log(`   Totals: PASSED=${passedCount}, FAILED=${failedCount}, SKIPPED=${skippedCount}, NOT_VERIFIED=${notVerifiedCount}`);
+  log(`   Provider Delivery [${providerWebhookDelivery.status.padEnd(12)}] ${providerWebhookDelivery.label}`);
+  log(`   Totals: PASSED=${passedCount}, FAILED=${failedCount}, SKIPPED=${skippedCount}, NOT_VERIFIED=${notVerifiedCount}`);
 
-  if (failedCount > 0) {
-    throw new Error(`RAZORPAY SANDBOX VERIFICATION FAILED (${failedCount} stage(s) failed).`);
+  const result = {
+    stage1Passed,
+    loggedIn,
+    stageResults,
+    providerWebhookDelivery,
+    summary: { passedCount, failedCount, skippedCount, notVerifiedCount },
+  };
+
+  if (throwOnFailure) {
+    if (failedCount > 0) {
+      throw new Error(`RAZORPAY SANDBOX VERIFICATION FAILED (${failedCount} check(s) failed).`);
+    }
+    if (smokeOnly) {
+      log('\nRAZORPAY TEST-MODE SMOKE CHECK PASSED (FULL 9-STAGE SANDBOX E2E & PROVIDER DELIVERY: NOT_VERIFIED).\n');
+      return result;
+    }
+    if (passedCount !== STAGES.length) {
+      throw new Error(
+        `RAZORPAY 9-STAGE SANDBOX VERIFICATION INCOMPLETE (${passedCount}/9 PASSED, ${skippedCount} SKIPPED, ${notVerifiedCount} NOT_VERIFIED).`
+      );
+    }
+    log('\nRAZORPAY 9-STAGE SANDBOX VERIFICATION PASSED (ALL 9 SANDBOX STAGES VERIFIED).\n');
   }
-  if (smokeOnly) {
-    console.log('\nRAZORPAY TEST-MODE SMOKE CHECK PASSED (FULL 9-STAGE SANDBOX E2E: NOT_VERIFIED).\n');
-    return;
-  }
-  if (passedCount !== STAGES.length) {
-    throw new Error(
-      `RAZORPAY 9-STAGE SANDBOX VERIFICATION INCOMPLETE (${passedCount}/9 PASSED, ${skippedCount} SKIPPED, ${notVerifiedCount} NOT_VERIFIED).`
-    );
-  }
-  console.log('\nRAZORPAY 9-STAGE SANDBOX VERIFICATION PASSED (ALL 9 STAGES VERIFIED).\n');
+
+  return result;
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : err);
-  process.exit(1);
-});
+const currentFile = path.resolve(import.meta.filename);
+const invokedFile = process.argv[1] ? path.resolve(process.argv[1]) : '';
+if (invokedFile && invokedFile.toLowerCase() === currentFile.toLowerCase()) {
+  runSandboxVerification({ loadLocalEnv: true, throwOnFailure: true }).catch((err) => {
+    console.error(err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
+}

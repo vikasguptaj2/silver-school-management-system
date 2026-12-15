@@ -965,22 +965,205 @@ export async function bulkImportStudents(params: {
     });
   }
 
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+  const distinctSectionIds = Array.from(
+    new Set(params.rows.map((r) => (r.sectionId || '').trim()).filter((id) => UUID_RE.test(id)))
+  );
+  const distinctAdmNorms = Array.from(
+    new Set(params.rows.map((r) => (r.admissionNumber || '').trim().toLowerCase()).filter(Boolean))
+  );
+  const distinctDobs = Array.from(
+    new Set(params.rows.map((r) => (r.dateOfBirth || '').trim()).filter((d) => DATE_RE.test(d)))
+  );
+
+  const [secMetaRes, occupiedRollsRes, existingAdmRes, existingIdentityRes] = await Promise.all([
+    distinctSectionIds.length > 0
+      ? dbQuery<{
+          section_id: string;
+          section_name: string;
+          section_status: string;
+          capacity: number | null;
+          academic_session_id: string;
+          class_name: string;
+          occupied_count: number;
+        }>(
+          `SELECT sec.id AS section_id,
+                  sec.name AS section_name,
+                  sec.status AS section_status,
+                  sec.capacity,
+                  co.academic_session_id,
+                  c.display_name AS class_name,
+                  (SELECT count(*)::int
+                   FROM public.student_enrollments se2
+                   WHERE se2.school_id = sec.school_id
+                     AND se2.section_id = sec.id
+                     AND se2.status IN ('prepared', 'active')) AS occupied_count
+           FROM public.sections sec
+           JOIN public.class_offerings co ON co.id = sec.class_offering_id
+           JOIN public.classes c ON c.id = co.class_id
+           WHERE sec.school_id = $1 AND sec.id = ANY($2::uuid[])`,
+          [params.actor.schoolId, distinctSectionIds]
+        ).then((r) => r.rows)
+      : Promise.resolve(
+          [] as Array<{
+            section_id: string;
+            section_name: string;
+            section_status: string;
+            capacity: number | null;
+            academic_session_id: string;
+            class_name: string;
+            occupied_count: number;
+          }>
+        ),
+    distinctSectionIds.length > 0
+      ? dbQuery<{ section_id: string; roll_norm: string }>(
+          `SELECT section_id, lower(trim(roll_number)) AS roll_norm
+           FROM public.student_enrollments
+           WHERE school_id = $1
+             AND section_id = ANY($2::uuid[])
+             AND status IN ('prepared', 'active')
+             AND roll_number IS NOT NULL
+             AND trim(roll_number) <> ''`,
+          [params.actor.schoolId, distinctSectionIds]
+        ).then((r) => r.rows)
+      : Promise.resolve([] as Array<{ section_id: string; roll_norm: string }>),
+    distinctAdmNorms.length > 0
+      ? dbQuery<{ adm_norm: string; admission_number: string }>(
+          `SELECT lower(trim(admission_number)) AS adm_norm, admission_number
+           FROM public.students
+           WHERE school_id = $1 AND lower(trim(admission_number)) = ANY($2::text[])`,
+          [params.actor.schoolId, distinctAdmNorms]
+        ).then((r) => r.rows)
+      : Promise.resolve([] as Array<{ adm_norm: string; admission_number: string }>),
+    distinctDobs.length > 0
+      ? dbQuery<{ admission_number: string; fn_norm: string; ln_norm: string; dob_str: string }>(
+          `SELECT admission_number,
+                  lower(trim(first_name)) AS fn_norm,
+                  lower(trim(last_name)) AS ln_norm,
+                  to_char(date_of_birth, 'YYYY-MM-DD') AS dob_str
+           FROM public.students
+           WHERE school_id = $1 AND date_of_birth = ANY($2::date[])`,
+          [params.actor.schoolId, distinctDobs]
+        ).then((r) => r.rows)
+      : Promise.resolve([] as Array<{ admission_number: string; fn_norm: string; ln_norm: string; dob_str: string }>),
+  ]);
+
+  const secMetaById = new Map(secMetaRes.map((s) => [s.section_id, s]));
+  const remainingSeatsBySection = new Map<string, number>();
+  for (const s of secMetaRes) {
+    if (s.capacity !== null && s.capacity !== undefined) {
+      remainingSeatsBySection.set(s.section_id, Math.max(0, Number(s.capacity) - Number(s.occupied_count)));
+    }
+  }
+  const occupiedRollsBySection = new Map<string, Set<string>>();
+  for (const r of occupiedRollsRes) {
+    const set = occupiedRollsBySection.get(r.section_id) ?? new Set<string>();
+    set.add(r.roll_norm);
+    occupiedRollsBySection.set(r.section_id, set);
+  }
+  const existingAdmMap = new Map(existingAdmRes.map((a) => [a.adm_norm, a.admission_number]));
+  const existingIdentityMap = new Map<string, string>();
+  for (const st of existingIdentityRes) {
+    existingIdentityMap.set(`${st.fn_norm}|${st.ln_norm}|${st.dob_str}`, st.admission_number);
+  }
+
   const seenAdm = new Set<string>();
+  const seenIdentity = new Set<string>();
   const rowErrors: { rowNumber: number; message: string }[] = [];
   const validRows: BulkStudentRowInput[] = [];
 
   for (const r of params.rows) {
-    if (!r.firstName || !r.lastName || !r.sectionId) {
+    if (!r.firstName?.trim() || !r.lastName?.trim() || !r.sectionId?.trim()) {
       rowErrors.push({ rowNumber: r.rowNumber, message: 'Missing required name or section.' });
       continue;
     }
+    if (!DATE_RE.test((r.dateOfBirth || '').trim())) {
+      rowErrors.push({ rowNumber: r.rowNumber, message: 'Invalid dateOfBirth (expected YYYY-MM-DD).' });
+      continue;
+    }
+
     if (r.admissionNumber) {
       const norm = r.admissionNumber.trim().toLowerCase();
       if (seenAdm.has(norm)) {
         rowErrors.push({ rowNumber: r.rowNumber, message: `Duplicate admission number ${r.admissionNumber} in CSV.` });
         continue;
       }
+      const existingAdm = existingAdmMap.get(norm);
+      if (existingAdm) {
+        rowErrors.push({
+          rowNumber: r.rowNumber,
+          message: `Admission number '${existingAdm}' already exists in school directory (existing record preserved).`,
+        });
+        continue;
+      }
       seenAdm.add(norm);
+    }
+
+    const identityKey = `${r.firstName.trim().toLowerCase()}|${r.lastName.trim().toLowerCase()}|${r.dateOfBirth.trim()}`;
+    if (seenIdentity.has(identityKey)) {
+      rowErrors.push({
+        rowNumber: r.rowNumber,
+        message: `Duplicate student '${r.firstName} ${r.lastName}' (${r.dateOfBirth}) within CSV.`,
+      });
+      continue;
+    }
+    const existingStudentAdm = existingIdentityMap.get(identityKey);
+    if (existingStudentAdm) {
+      rowErrors.push({
+        rowNumber: r.rowNumber,
+        message: `Student '${r.firstName} ${r.lastName}' (${r.dateOfBirth}) already exists (${existingStudentAdm}); skipping duplicate creation.`,
+      });
+      continue;
+    }
+
+    const secMeta = secMetaById.get(r.sectionId.trim());
+    if (!secMeta) {
+      rowErrors.push({ rowNumber: r.rowNumber, message: 'Selected section not found in this school.' });
+      continue;
+    }
+    if (secMeta.academic_session_id !== params.academicSessionId) {
+      rowErrors.push({
+        rowNumber: r.rowNumber,
+        message: `Section '${secMeta.class_name} - ${secMeta.section_name}' does not belong to target academic session.`,
+      });
+      continue;
+    }
+    if (secMeta.section_status !== 'active') {
+      rowErrors.push({
+        rowNumber: r.rowNumber,
+        message: `Section '${secMeta.class_name} - ${secMeta.section_name}' is inactive.`,
+      });
+      continue;
+    }
+
+    const remainingSeats = remainingSeatsBySection.get(secMeta.section_id);
+    if (remainingSeats !== undefined && remainingSeats <= 0) {
+      rowErrors.push({
+        rowNumber: r.rowNumber,
+        message: `Section '${secMeta.class_name} - ${secMeta.section_name}' is full (capacity ${secMeta.capacity}).`,
+      });
+      continue;
+    }
+
+    if (r.rollNumber?.trim()) {
+      const rollNorm = r.rollNumber.trim().toLowerCase();
+      const secRolls = occupiedRollsBySection.get(secMeta.section_id) ?? new Set<string>();
+      if (secRolls.has(rollNorm)) {
+        rowErrors.push({
+          rowNumber: r.rowNumber,
+          message: `Roll number '${r.rollNumber.trim()}' is already assigned or duplicated in section '${secMeta.class_name} - ${secMeta.section_name}'.`,
+        });
+        continue;
+      }
+      secRolls.add(rollNorm);
+      occupiedRollsBySection.set(secMeta.section_id, secRolls);
+    }
+
+    seenIdentity.add(identityKey);
+    if (remainingSeats !== undefined) {
+      remainingSeatsBySection.set(secMeta.section_id, remainingSeats - 1);
     }
     validRows.push(r);
   }

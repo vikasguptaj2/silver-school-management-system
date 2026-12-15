@@ -1,11 +1,13 @@
 import { NextRequest } from 'next/server';
 import { dbQuery, hasConfiguredSslCa } from '@/server/db/pool';
 import {
+  getRazorpayKeyEnvironment,
   getServerEnv,
   isCloudinaryConfigured,
   isLocalIsolatedDatabaseUrl,
   isOnlinePaymentActivated,
   isRazorpayConfigured,
+  isRazorpayWebhookConfigured,
   isSupabaseAuthConfigured,
 } from '@/server/config/env';
 import { getRequestId, jsonOk, toErrorResponse } from '@/server/observability/http';
@@ -63,6 +65,8 @@ export async function GET(req: NextRequest) {
           cloudinary: isCloudinaryConfigured(),
           cloudinaryFolderMode: env.CLOUDINARY_FOLDER_MODE,
           razorpayConfigured: isRazorpayConfigured(),
+          razorpayMode: getRazorpayKeyEnvironment(),
+          razorpayWebhookConfigured: isRazorpayWebhookConfigured(),
           onlinePaymentActivated: isOnlinePaymentActivated(),
         },
       },
